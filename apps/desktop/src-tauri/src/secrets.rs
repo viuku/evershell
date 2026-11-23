@@ -242,6 +242,14 @@ impl Secrets {
         Ok(Some(vault::sync::key_check(&key, &id)))
     }
 
+    /// 服务器指纹每一行的同步记录 id（带钥匙的哈希，算法见 `vault::sync::known_host_ids`），和输入一一对应。
+    /// 本机没有保险箱钥匙时报错，不新建：新建的钥匙和云端对不上，算出的 id 也对不上
+    pub fn known_host_ids(&self, lines: &[String]) -> Result<Vec<String>, String> {
+        let mut inner = self.lock();
+        let opened = inner.open(false)?.ok_or(NO_VAULT_KEY)?;
+        Ok(vault::sync::known_host_ids(&opened.key, lines.iter().map(String::as_str)))
+    }
+
     /// 同步加解密普通记录用的记录钥匙。本机没有保险箱钥匙时报错，不新建
     pub fn record_key(&self) -> Result<RecordKey, String> {
         let mut inner = self.lock();
@@ -912,6 +920,28 @@ mod tests {
         let reopened = Secrets::new(dir.vault(), keychain);
         assert_eq!(reopened.get("a").unwrap().as_deref(), Some("x"));
         assert_eq!(dir.files(), ["vault.json"]);
+    }
+
+    #[test]
+    fn known_host_ids_need_the_vault_key_and_follow_it() {
+        let dir = TempDir::new("known-host-ids");
+        let keychain = MemoryKeychain::default();
+        let secrets = Secrets::new(dir.vault(), keychain.clone());
+        let lines = vec!["web.example ssh-ed25519 AAAA".to_owned(), "[192.0.2.7]:2222 ssh-ed25519 BBBB".to_owned()];
+        assert!(secrets.known_host_ids(&lines).is_err(), "没有钥匙时报错");
+        assert!(keychain.items().is_empty(), "没有钥匙时不新建");
+
+        let key = secrets.ensure_key().unwrap();
+        let ids = secrets.known_host_ids(&lines).unwrap();
+        assert_eq!(ids, vault::sync::known_host_ids(&key, lines.iter().map(String::as_str)));
+        assert!(secrets.known_host_ids(&[]).unwrap().is_empty());
+
+        // 换成云端的钥匙后跟着变：同一账号的设备用的都是云端那把，同一行 id 相同
+        let cloud = VaultKey::generate().unwrap();
+        secrets.adopt_key(cloud.clone()).unwrap();
+        let after = secrets.known_host_ids(&lines).unwrap();
+        assert_ne!(after, ids);
+        assert_eq!(after, vault::sync::known_host_ids(&cloud, lines.iter().map(String::as_str)));
     }
 
     #[test]

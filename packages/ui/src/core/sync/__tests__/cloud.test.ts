@@ -3,6 +3,7 @@ import * as account from '../account';
 import { compareEntry, describeOverwrite, keyFingerprint, keyTypeName, overwritePlan, secretLabel, splitKnownHost } from '../cloud';
 import type { CompareEntry } from '../engine';
 import { formatHlc } from '../hlc';
+import { legacyKnownHostId } from '../known-host-ids';
 import { FakeClock, MockSyncServer, PASSWORD, folder, loginClient, makeClient, registerClient, server, serverRecords, snippet, view, type TestClient } from './helpers';
 
 // 云端数据窗口（docs/specs/sync-admin.md「客户端」）：读取和比较、两种覆盖、清空云端
@@ -218,6 +219,29 @@ describe('两台设备', () => {
     await a.engine.syncNow();
     expect(serverRecords(srv, 'ops', 'server').map((r) => r.id).sort()).toEqual(['srv_1', 'srv_2']);
     expect(serverRecords(srv, 'ops', 'secret').map((r) => r.id)).toEqual(['srv_1.password']);
+  });
+
+  it('云端还有老 id 的服务器指纹（没升级的设备传的）：换算成新 id 显示；覆盖本机时写进本机，之后按新 id 传上去', async () => {
+    const line = 'old.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
+    const id = await legacyKnownHostId(line);
+    const hlc = formatHlc(clock.t, 0, DEV_A);
+    const [data] = await a.platform.seal([{ aad: { account: 'ops', collection: 'known-host', id, hlc, deleted: false }, plain: JSON.stringify({ line }) }]);
+    const acc = srv.accounts.get('ops')!;
+    acc.records.set(`known-host/${id}`, { collection: 'known-host', id, hlc, deleted: false, data: data!, seq: ++acc.seq });
+    clock.advance(10);
+
+    const data1 = await account.loadCloud(b.engine);
+    const kh = data1.categories.find((c) => c.key === 'known-host')!;
+    expect(kh.items.find((i) => i.fields[0] === 'old.example')?.compare).toBe('cloudOnly');
+    expect(data1.pullPlan.added).toBe(1);
+
+    await account.overwriteLocal(b.engine);
+    expect(await b.knownHosts.lines()).toContain(line);
+    clock.advance(10);
+    await b.engine.syncNow();
+    // 传上去的是新 id（32 位），不再写老 id
+    const ids = serverRecords(srv, 'ops', 'known-host').filter((r) => !r.deleted).map((r) => r.id);
+    expect(ids.filter((x) => x.length === 32)).toHaveLength(2);
   });
 
   it('同时发起两次读取（读到一半关掉又打开）：后一次排队，不报错', async () => {

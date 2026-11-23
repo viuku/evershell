@@ -2,9 +2,17 @@ import { isDeviceId, isHlc, type ClockState } from './hlc';
 import type { Ledger, LedgerEntry } from './ledger';
 
 // 本机的同步状态，存在 evershell.sync.v1（docs/specs/sync.md「本机存储」）。没开同步时没有这个键，退出登录时删掉。
-// 读到更高的 version 不同步、不写回（docs/handbook/data.md 的格式规则）。
+// 读到更高的 version 不同步、不写回（docs/handbook/data.md 的格式规则）。键名里的 v1 是当初起的名字，格式版本看 version。
+//
+// 版本：
+// - 1：服务器指纹（known-host）的记录 id 是那一行不带钥匙的 SHA-256 前 16 位，能反查出服务器地址。
+// - 2（2026-11-23）：指纹的记录 id 改成带钥匙的（SyncPlatform.knownHostIds）。从 1 升上来时游标归零、
+//   记下 knownHostsRekey，下一轮扫描时把账本里的指纹账目挪到新 id（docs/specs/sync.md「老 id 怎么迁移」）。
 
 export const STATE_KEY = 'evershell.sync.v1';
+/** 第 1 版升第 2 版前原样备份在这里，只备份一次 */
+export const STATE_BACKUP_V1_KEY = 'evershell.sync.v1.before-v2';
+export const STATE_VERSION = 2;
 /** 登录令牌存在保险箱的这个条目里；sync. 开头的条目本身不同步 */
 export const SESSION_SECRET = 'sync.session';
 
@@ -14,8 +22,8 @@ export interface Marks {
   'recents-cleared'?: number;
 }
 
-export interface SyncStateV1 {
-  version: 1;
+export interface SyncStateData {
+  version: 2;
   server: string;
   /** 规范化后的账号名（去掉首尾空白、转小写） */
   account: string;
@@ -37,15 +45,17 @@ export interface SyncStateV1 {
   vaultReset: boolean;
   /** 见过的最大的远端时间戳：拨回时钟时不拨到它以下，本机之后的改动才一定比已经拉到的新 */
   maxSeen: string | null;
+  /** 从第 1 版升上来、账本里的指纹账目还是老 id：下一轮扫描时挪到新 id，做完清掉 */
+  knownHostsRekey: boolean;
 }
 
 /** 'future' 表示是更新版本的 EverShell 写的，看不懂，也不能覆盖 */
-export type LoadedState = SyncStateV1 | 'future' | null;
+export type LoadedState = SyncStateData | 'future' | null;
 
 /** 引擎读写同步状态的地方：正式用 PersistentStore，测试用内存 */
 export interface StateHolder {
   load(): LoadedState;
-  save(state: SyncStateV1): void;
+  save(state: SyncStateData): void;
   clear(): void;
 }
 
@@ -82,17 +92,19 @@ export function normalizeState(raw: unknown): LoadedState {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   const version = num(r.version);
-  if (version !== null && version > 1) return 'future';
-  if (version !== 1) return null;
+  if (version !== null && version > STATE_VERSION) return 'future';
+  if (version !== 1 && version !== 2) return null;
   if (typeof r.server !== 'string' || typeof r.account !== 'string' || !isDeviceId(r.deviceId)) return null;
   const clock = (r.clock ?? {}) as Record<string, unknown>;
+  // 第 1 版：游标归零（旧版本时核对失败没收下的新 id 指纹，这次从头拉一遍收下），指纹账目等下一轮挪到新 id
+  const fromV1 = version === 1;
   return {
-    version: 1,
+    version: 2,
     server: r.server,
     account: r.account,
     deviceId: r.deviceId,
     deviceName: typeof r.deviceName === 'string' ? r.deviceName : '',
-    cursor: Math.max(0, num(r.cursor) ?? 0),
+    cursor: fromV1 ? 0 : Math.max(0, num(r.cursor) ?? 0),
     clock: { ms: num(clock.ms) ?? 0, c: num(clock.c) ?? 0 },
     ledger: normalizeLedger(r.ledger),
     pending: Array.isArray(r.pending) ? r.pending.filter((p): p is string => typeof p === 'string') : [],
@@ -103,7 +115,19 @@ export function normalizeState(raw: unknown): LoadedState {
     collectionsVersion: num(r.collectionsVersion) ?? 0,
     vaultReset: r.vaultReset === true,
     maxSeen: isHlc(r.maxSeen) ? r.maxSeen : null,
+    knownHostsRekey: fromV1 || r.knownHostsRekey === true,
   };
+}
+
+/** 存着的是不是第 1 版：升级前要先原样备份 */
+export function isStateV1(raw: unknown): boolean {
+  return !!raw && typeof raw === 'object' && (raw as Record<string, unknown>).version === 1;
+}
+
+/** 读存着的同步状态。第 1 版先交给 backup 原样存一份再升级（data.md 的迁移规则）；backup 自己管只备份一次 */
+export function loadStoredState(raw: unknown, backup: (json: string) => void): LoadedState {
+  if (isStateV1(raw)) backup(JSON.stringify(raw));
+  return normalizeState(raw);
 }
 
 export function newState(opts: {
@@ -113,9 +137,9 @@ export function newState(opts: {
   deviceName: string;
   keyCheck: string | null;
   collectionsVersion: number;
-}): SyncStateV1 {
+}): SyncStateData {
   return {
-    version: 1,
+    version: 2,
     ...opts,
     cursor: 0,
     clock: { ms: 0, c: 0 },
@@ -126,6 +150,7 @@ export function newState(opts: {
     secretsResync: false,
     vaultReset: false,
     maxSeen: null,
+    knownHostsRekey: false,
   };
 }
 
@@ -142,7 +167,7 @@ export class MemoryStateHolder implements StateHolder {
     }
   }
 
-  save(state: SyncStateV1): void {
+  save(state: SyncStateData): void {
     this.json = JSON.stringify(state);
   }
 
