@@ -1,4 +1,4 @@
-import { SyncClient, classify, messageFor, normalizeAccount, normalizeServer, userError, type PulledRecord } from './client';
+import { SyncClient, classify, messageFor, normalizeAccount, normalizeServer, reasonFor, userError, type PulledRecord } from './client';
 import { COLLECTIONS_VERSION, type SyncStores } from './collections';
 import { digest } from './digest';
 import { HybridClock, newDeviceId } from './hlc';
@@ -15,6 +15,14 @@ import { buildCloudData, overwritePlan, type CloudData, type OverwriteCounts } f
 
 /** 退出登录时最多等服务器多久，连不上也照样退出 */
 const LOGOUT_TIMEOUT_MS = 5_000;
+/** 本机名称最多几个字符（按 Unicode 字符数，和服务器的检查一致，docs/specs/sync.md「接口（v1）」） */
+export const DEVICE_NAME_MAX = 64;
+const CONTROL = /\p{Cc}/gu;
+
+/** 系统给的电脑名称整理成服务器收的样子：去掉控制字符和首尾空白，超长的截到 64 个字符 */
+export function cleanDeviceName(name: string): string {
+  return [...name.replace(CONTROL, '').trim()].slice(0, DEVICE_NAME_MAX).join('').trim();
+}
 
 function ensureIdle(engine: SyncEngine): void {
   if (engine.active) throw new SyncError('state', '云同步已开启，请先退出登录');
@@ -28,7 +36,7 @@ function requireSession(engine: SyncEngine, op: string) {
 
 async function deviceName(engine: SyncEngine): Promise<string> {
   try {
-    return (await engine.platform.deviceName()).trim() || '未命名设备';
+    return cleanDeviceName(await engine.platform.deviceName()) || '未命名设备';
   } catch {
     return '未命名设备';
   }
@@ -141,8 +149,10 @@ export async function login(
     return abandon(e);
   }
 
-  // 第 2 步：解密。解不开的跳过，开启后状态显示同步失败
-  let bad = 0;
+  // 第 2 步：解密。解不开的跳过、记进同步状态，开启后状态显示同步失败（重启后也是）
+  const bad: { collection: string; id: string; hlc: string; seq: number }[] = [];
+  const seqOf = new Map(records.map((r) => [pendingKey(r.collection, r.id), r.seq]));
+  const badCloud = (c: CloudRecord) => ({ collection: c.collection, id: c.id, hlc: c.hlc, seq: seqOf.get(pendingKey(c.collection, c.id)) ?? 0 });
   const cloud: CloudRecord[] = [];
   const plain = records.filter((r) => r.collection !== 'secret' && !isLegacyKnownHost(r));
   // 老版本写的老 id 指纹换算成了新 id 的（待上传键）：服务器上还没有新 id 的那份，开启后上传
@@ -152,13 +162,13 @@ export async function login(
     plain.forEach((r, i) => {
       const v = values[i];
       if (v === 'skip') return;
-      if (v === null) bad++;
+      if (v === null) bad.push(r);
       else cloud.push({ collection: r.collection, id: r.id, hlc: r.hlc, deleted: r.deleted, value: r.deleted ? null : v, data: '' });
     });
     // 老 id 的指纹换算成新 id（墓碑拿本机现有的行来认），同一个新 id 留时间戳最大的
     const legacy = records.filter(isLegacyKnownHost);
-    const res = await aliasLegacyKnownHosts(engine.platform, account, legacy, legacy.length ? await engine.knownHosts.lines() : []);
-    bad += res.bad;
+    const res = await aliasLegacyKnownHosts(engine.platform, account, legacy, legacy.length ? await engine.readKnownHostLines() : []);
+    bad.push(...res.bad);
     for (const a of res.aliased) {
       const i = cloud.findIndex((c) => c.collection === 'known-host' && c.id === a.record.id);
       if (i >= 0 && cloud[i]!.hlc >= a.record.hlc) continue;
@@ -197,35 +207,34 @@ export async function login(
   let knownHostsWritten = false;
   let before: { stores: StoresSnapshot; knownHosts: string[] } | null = null;
   try {
-    const knownHostLines = await engine.knownHosts.lines();
+    const knownHostLines = await engine.readKnownHostLines();
     const knownHosts = new Map<string, string>();
     for (const [id, v] of await engine.knownHostSnapshot(knownHostLines)) knownHosts.set(id, v.line);
-    const local: LocalData = {
-      ...snapshotStores(s),
-      knownHosts,
-      secretIds: Object.keys(await engine.platform.secretDigests()).filter(syncableSecret),
-    };
-    plan = planFirstMerge(local, cloud, deviceId);
-    const localSecrets = new Set(local.secretIds);
+    const secretIds = Object.keys(await engine.platform.secretDigests()).filter(syncableSecret);
+    const localSecrets = new Set(secretIds);
 
     // 登录令牌先存：存不进保险箱就什么都还没动
     await engine.secrets.set(SESSION_SECRET, token);
     tokenSaved = true;
 
-    // 机密先挪（在平台那一头做完，原文不经过前端），再写前端数据
-    for (const m of plan.secretMoves) {
-      await engine.platform.moveSecret(m.from, m.to);
-      movedSecrets.push(m);
-    }
-
-    // 写进本机。同步还没开（没有同步状态），写入不会被当成本机改动
-    before = { stores: snapshotStores(s), knownHosts: knownHostLines };
+    // 读本机数据、算合并结果、写回本机，三步之间不能有 await：期间连接管理器窗口改了服务器、终端记了历史，
+    // 整份写回时会被盖掉，同步又还没开，之后也发现不了。写进去以后再改的，开启后的第一次扫描照常发现。
+    // 同步还没开（没有同步状态），这次写入不会被当成本机改动
+    const stores = snapshotStores(s);
+    plan = planFirstMerge({ ...stores, knownHosts, secretIds }, cloud, deviceId);
+    before = { stores, knownHosts: knownHostLines };
     s.hosts.set(plan.hosts);
     s.keys.set(plan.keys);
     s.snippets.set(plan.snippets);
     s.groups.set(plan.groups);
     s.history.set(plan.history);
     s.recents.set(plan.recents);
+
+    // 去重掉的服务器、私钥名下的机密挪到保留的那条名下（在平台那一头做，原文不经过前端）
+    for (const m of plan.secretMoves) {
+      await engine.platform.moveSecret(m.from, m.to);
+      movedSecrets.push(m);
+    }
     if (plan.knownHostsAdd.length || plan.knownHostsDrop.length) {
       const drop = new Set(plan.knownHostsDrop);
       knownHostsWritten = true;
@@ -242,7 +251,7 @@ export async function login(
       if (await engine.platform.openSecret(c.id, aadFor(account, 'secret', c.id, c.hlc, c.deleted), c.data)) {
         appliedSecrets.push(c);
         if (!c.deleted) createdSecrets.push(c.id);
-      } else bad++;
+      } else bad.push(badCloud(c));
     }
 
     // 账本照云端记录建：写进本机的和云端一致，不会再推；本机赢的、本机独有的照常比出来成为待上传
@@ -251,6 +260,7 @@ export async function login(
     state.marks = { ...plan.marks };
     state.maxSeen = maxSeen;
     state.pending = [...aliasedKeys];
+    for (const r of bad) state.undecryptable[pendingKey(r.collection, r.id)] = { hlc: r.hlc, seq: r.seq };
     for (const c of cloud) {
       if (c.collection === 'secret') continue;
       ledgerSet(state.ledger, c.collection, c.id, [c.hlc, c.deleted ? null : digest(c.value)]);
@@ -275,10 +285,12 @@ export async function login(
   // 开启成功以后：云端覆盖本机同 id 的机密（云端赢）、删掉本机重复的机密。出错不算登录失败，下一轮照常比
   try {
     const applied: CloudRecord[] = [];
+    const laterBad: ReturnType<typeof badCloud>[] = [];
     for (const c of laterSecrets) {
       if (await engine.platform.openSecret(c.id, aadFor(account, 'secret', c.id, c.hlc, c.deleted), c.data)) applied.push(c);
-      else bad++;
+      else laterBad.push(badCloud(c));
     }
+    engine.recordUndecryptable(laterBad);
     await engine.recordSecretsApplied(applied);
     for (const id of plan.secretDrops) await engine.secrets.remove(id);
   } catch (e) {
@@ -287,7 +299,6 @@ export async function login(
   await engine.scanAll().catch(() => {});
   // 换算来的老 id 指纹是云端本来就有的，不算“上传了本机的”
   const uploaded = engine.pendingCounts(aliasedKeys);
-  if (bad) engine.flagUndecryptable();
   await engine.syncNow();
   return { mode: 'login', uploaded, downloaded: plan.downloaded, merged: plan.merged };
 }
@@ -354,6 +365,7 @@ export async function logout(engine: SyncEngine): Promise<void> {
 export async function changePassword(engine: SyncEngine, password: string): Promise<void> {
   const st = requireSession(engine, '修改同步密码');
   if (password.length < 8) throw new SyncError('invalid', '同步密码至少需要 8 位');
+  if (engine.tokenUnreadable) throw userError('修改同步密码', new SyncError('keychain', reasonFor('keychain')));
   if (engine.needsRelogin || !engine.sessionToken) throw new SyncError('unauthorized', '修改同步密码失败：登录已失效，请重新登录');
   try {
     // 新盐、默认参数；包裹的还是同一把保险箱钥匙，所以数据不用重新加密
@@ -365,8 +377,12 @@ export async function changePassword(engine: SyncEngine, password: string): Prom
   }
 }
 
-/** 接口出错：令牌没了顺便把状态改成「需重新登录」 */
+/**
+ * 接口出错：令牌没了顺便把状态改成「需重新登录」。令牌只是暂时读不出来（请求根本没发出去）时报读不了保险箱，
+ * 不改状态，引擎会按退避重读
+ */
 function handle(engine: SyncEngine, op: string, e: unknown): SyncError {
+  if (engine.tokenUnreadable) return userError(op, new SyncError('keychain', reasonFor('keychain')));
   if (classify(e) === 'relogin') engine.markRelogin();
   return userError(op, e);
 }
@@ -395,6 +411,9 @@ export async function renameDevice(engine: SyncEngine, name: string): Promise<vo
   requireSession(engine, '重命名');
   const trimmed = name.trim();
   if (!trimmed) throw new SyncError('invalid', '请输入本机名称');
+  // 服务器也查这两条，查出来只会说「服务器拒绝处理该请求」，在本机先说清楚
+  if ([...trimmed].length > DEVICE_NAME_MAX) throw new SyncError('invalid', `本机名称不能超过 ${DEVICE_NAME_MAX} 个字符`);
+  if (new RegExp(CONTROL.source, 'u').test(trimmed)) throw new SyncError('invalid', '本机名称不能包含控制字符');
   try {
     await engine.client().renameDevice(trimmed);
   } catch (e) {
@@ -474,6 +493,7 @@ export async function clearCloud(engine: SyncEngine, password: string): Promise<
 }
 
 function cloudError(engine: SyncEngine, op: string, e: unknown): SyncError {
+  if (engine.tokenUnreadable) return userError(op, new SyncError('keychain', reasonFor('keychain')));
   if (classify(e) === 'relogin' && engine.session && !engine.needsRelogin) engine.markRelogin();
   return userError(op, e);
 }

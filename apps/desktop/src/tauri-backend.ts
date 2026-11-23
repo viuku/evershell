@@ -201,6 +201,7 @@ const secrets: SecretStore = {
   get: (id) => call<string | null>('secret_get', { id }),
   set: (id, secret) => call('secret_set', { id, secret }),
   remove: (id) => call('secret_remove', { id }),
+  setIf: (id, expected, secret) => call<boolean>('secret_set_if', { id, expected, secret }),
 };
 
 /**

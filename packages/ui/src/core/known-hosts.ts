@@ -55,6 +55,8 @@ export function withTrustOnce(knownHosts: string, trustOnce: string): string {
 
 /** 读改写的队列按保险箱算：会话、编辑连接、云同步各建了一个 KnownHostsStore，共用同一个队列才不会互相覆盖 */
 const chains = new WeakMap<SecretStore, Promise<unknown>>();
+/** 写的时候发现被别的窗口抢先改过，最多重做几次 */
+const MAX_ATTEMPTS = 10;
 
 export class KnownHostsStore {
   constructor(private readonly secrets: SecretStore) {}
@@ -90,9 +92,13 @@ export class KnownHostsStore {
     );
   }
 
-  /** 云同步用：全部非空行，原样（只去掉行尾的 \r） */
+  /**
+   * 云同步用：全部非空行，原样（只去掉行尾的 \r）。读不出来时抛错，不当成空的：
+   * 当成空的话，同步会以为指纹全删了、把删除发到别的设备上
+   */
   async lines(): Promise<string[]> {
-    return splitLines(await this.load());
+    if (!this.secrets.available) return splitLines(readText(LOCAL_KEY) ?? '');
+    return splitLines((await this.secrets.get(SECRET_ID)) ?? '');
   }
 
   /** 云同步用：整份改写所有行；和 trust / replace 排同一个队，不会互相覆盖 */
@@ -106,9 +112,24 @@ export class KnownHostsStore {
   // 两个标签同时确认指纹时，读改写要排队，免得后写的覆盖先写的
   private modify(edit: (text: string) => string): Promise<void> {
     const prev = chains.get(this.secrets) ?? Promise.resolve();
-    const next = prev.then(async () => this.save(edit(await this.load())));
+    const next = prev.then(() => this.commit(edit));
     chains.set(this.secrets, next.catch(() => {}));
     return next;
+  }
+
+  /**
+   * 读、改、写。上面的队列只管一个窗口，连接管理器窗口有它自己的：保险箱能「比较后写入」时，
+   * 写之前那条已经被别的窗口改过就按新内容重做，不把别人刚写的盖掉（不然同步会把丢掉的行当成删除发出去）。
+   * 这条路上读不出来直接报错、不写
+   */
+  private async commit(edit: (text: string) => string): Promise<void> {
+    const { secrets } = this;
+    if (!secrets.available || !secrets.setIf) return this.save(edit(await this.load()));
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      const raw = await secrets.get(SECRET_ID);
+      if (await secrets.setIf(SECRET_ID, raw, edit(raw ?? ''))) return;
+    }
+    throw new Error('无法保存服务器指纹：其他窗口正在修改，请稍后重试');
   }
 
   private async save(text: string): Promise<void> {
