@@ -2,7 +2,7 @@
 // 各自只提供“执行一条”“在一个事务里执行一批”两个动作（store-d1.ts、store-sqlite.ts），
 // 这样 vitest 用 node:sqlite 测到的就是 D1 上跑的同一套 SQL。
 
-import type { DeviceRow, PulledRecord, PushRecord, PushResult, Store } from './store.ts';
+import type { AdminAccount, AdminDevice, DeviceRow, DumpRow, PulledRecord, PushRecord, PushResult, Store } from './store.ts';
 
 export type SqlValue = string | number | null;
 export type Row = Record<string, SqlValue>;
@@ -15,6 +15,8 @@ export interface SqlDriver {
   all(stmt: Stmt): Promise<Row[]>;
   /** 在一个事务里依次执行，任何一条出错整批回滚；返回每条语句的结果行 */
   batch(stmts: Stmt[]): Promise<Row[][]>;
+  /** 数据库文件的字节数：D1 用查询结果的 meta.size_after，node:sqlite 用 page_count * page_size；拿不到给 null */
+  dbBytes(): Promise<number | null>;
 }
 
 /** 服务器替 history 集合只留最新的这么多条（按时间戳） */
@@ -25,6 +27,14 @@ const CHUNK_CHARS = 1_000_000;
 
 const q = (sql: string, ...params: SqlValue[]): Stmt => ({ sql, params });
 const num = (v: SqlValue | undefined): number => Number(v ?? 0);
+
+/** 还没跑 0002 迁移的库没有 settings 表（D1 报 “no such table: settings”，node:sqlite 一样） */
+const noSettingsTable = (e: unknown) => e instanceof Error && /no such table:? *settings/i.test(e.message);
+
+// 备份读的列，顺序和表结构一致；备份文件里的 INSERT 照这个顺序写
+const ACCOUNT_COLUMNS = 'id, name, verifier, salt, kdf, wrapped_key, seq, used_bytes, created_at';
+const SESSION_COLUMNS = 'token_hash, account_id, device_id, device_name, platform, created_at, last_seen_at';
+const RECORD_COLUMNS = 'account_id, collection, id, hlc, deleted, data, size, seq';
 
 // 推送的每条记录在 JSON 里的字段：c 集合、i id、h 时间戳、s 大小（以及写入时的 d 墓碑、x 数据）。
 // 用一个 JSON 参数配 json_each 一次处理一整批，不受 D1 每条语句 100 个参数的限制。
@@ -283,6 +293,120 @@ export function sqlStore(db: SqlDriver): Store {
       // 取完了就给账号当前的 seq：中间有被覆盖、被挤掉的记录留下的空号，客户端的游标也能一步跳到头
       const seq = more ? records[records.length - 1].seq : num(acc?.seq);
       return { records, seq, more };
+    },
+
+    async clearAccount(accountId) {
+      await db.batch([
+        q('DELETE FROM records WHERE account_id = ?1', accountId),
+        q('DELETE FROM sessions WHERE account_id = ?1', accountId),
+        q('UPDATE accounts SET seq = 0, used_bytes = 0 WHERE id = ?1', accountId),
+      ]);
+    },
+
+    async getSettings() {
+      let rows: Row[];
+      try {
+        rows = await db.all(q('SELECT key, value FROM settings'));
+      } catch (e) {
+        if (noSettingsTable(e)) return {};
+        throw e;
+      }
+      const out: Record<string, string> = {};
+      for (const r of rows) out[String(r.key)] = String(r.value);
+      return out;
+    },
+
+    async saveSettings(values) {
+      const stmts = Object.entries(values).map(([k, v]) =>
+        q('INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value', k, v),
+      );
+      try {
+        await db.batch(stmts);
+        return true;
+      } catch (e) {
+        if (noSettingsTable(e)) return false;
+        throw e;
+      }
+    },
+
+    dbBytes: () => db.dbBytes(),
+
+    async adminAccounts() {
+      // 两条放在同一个事务里读，设备和账号对得上；D1 上一整批只算一次查询
+      const [accounts, devices] = await db.batch([
+        q(`SELECT a.id, a.name, a.created_at, a.used_bytes,
+             (SELECT COUNT(*) FROM records AS r WHERE r.account_id = a.id) AS n
+           FROM accounts AS a ORDER BY a.created_at, a.id`),
+        // 正常一台设备只有一个令牌；万一有多个，取最近在线的那个（SQLite 的 MAX 让其他列取同一行）
+        q(`SELECT account_id, device_id, device_name, platform, created_at, MAX(last_seen_at) AS last_seen_at
+           FROM sessions GROUP BY account_id, device_id ORDER BY last_seen_at DESC`),
+      ]);
+      const byAccount = new Map<number, AdminDevice[]>();
+      for (const d of devices) {
+        const id = num(d.account_id);
+        let list = byAccount.get(id);
+        if (!list) byAccount.set(id, (list = []));
+        list.push({
+          id: String(d.device_id),
+          name: String(d.device_name),
+          platform: String(d.platform),
+          loginAt: num(d.created_at),
+          lastSeenAt: num(d.last_seen_at),
+        });
+      }
+      return accounts.map(
+        (a): AdminAccount => ({
+          id: num(a.id),
+          name: String(a.name),
+          createdAt: num(a.created_at),
+          usedBytes: num(a.used_bytes),
+          records: num(a.n),
+          devices: byAccount.get(num(a.id)) ?? [],
+        }),
+      );
+    },
+
+    async deleteAccount(accountId) {
+      await db.batch([
+        q('DELETE FROM records WHERE account_id = ?1', accountId),
+        q('DELETE FROM sessions WHERE account_id = ?1', accountId),
+        q('DELETE FROM login_failures WHERE account = (SELECT name FROM accounts WHERE id = ?1)', accountId),
+        q('DELETE FROM accounts WHERE id = ?1', accountId),
+      ]);
+    },
+
+    async clearLoginFailures(account) {
+      await db.all(q('DELETE FROM login_failures WHERE account = ?1', account));
+    },
+
+    async exportTables() {
+      const [accounts, sessions] = await db.batch([
+        q(`SELECT ${ACCOUNT_COLUMNS} FROM accounts ORDER BY id`),
+        q(`SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY account_id, created_at, token_hash`),
+      ]);
+      let settings: DumpRow[];
+      try {
+        settings = await db.all(q('SELECT key, value FROM settings ORDER BY key'));
+      } catch (e) {
+        if (!noSettingsTable(e)) throw e;
+        settings = [];
+      }
+      return { accounts, sessions, settings };
+    },
+
+    async exportRecords(after, limit) {
+      // 按主键的行值比较翻页，走主键索引（SQLite 文档「row values」的 scrolling window 写法）
+      if (!after) return db.all(q(`SELECT ${RECORD_COLUMNS} FROM records ORDER BY account_id, collection, id LIMIT ?1`, limit));
+      return db.all(
+        q(
+          `SELECT ${RECORD_COLUMNS} FROM records WHERE (account_id, collection, id) > (?1, ?2, ?3)
+           ORDER BY account_id, collection, id LIMIT ?4`,
+          after.accountId,
+          after.collection,
+          after.id,
+          limit,
+        ),
+      );
     },
   };
 }

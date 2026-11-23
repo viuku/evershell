@@ -15,5 +15,11 @@ export function d1Store(db: D1Database): Store {
       const out = await db.batch<Row>(stmts.map(prepare));
       return out.map((r) => r.results ?? []);
     },
+    async dbBytes() {
+      // D1 每个查询结果的 meta 里带着执行后的库大小，随便查一句就能拿到
+      const { meta } = await db.prepare('SELECT 1').all();
+      const size = (meta as { size_after?: unknown } | undefined)?.size_after;
+      return typeof size === 'number' && Number.isFinite(size) && size >= 0 ? size : null;
+    },
   });
 }

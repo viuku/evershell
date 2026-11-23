@@ -12,6 +12,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "-w", "@evershell/web", "--", "--port", "5174", "--strictPort"],
       "port": 5174
+    },
+    {
+      "name": "sync",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "services/sync", "run", "dev"],
+      "port": 8790
     }
   ]
 }

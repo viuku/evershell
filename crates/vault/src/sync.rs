@@ -38,14 +38,18 @@ const INFO_KEK: &[u8] = b"evershell/sync/v1/kek";
 const INFO_AUTH: &[u8] = b"evershell/sync/v1/auth";
 const INFO_RECORD: &[u8] = b"evershell/sync/v1/record";
 const INFO_DIGEST: &[u8] = b"evershell/sync/v1/digest";
+const INFO_KNOWN_HOST_ID: &[u8] = b"evershell/sync/v1/known-host-id";
 /// 校验值的输入前缀，后面接 `0x00` 和保险箱编号
 const KEY_CHECK_MSG: &[u8] = b"evershell/sync/v1/key-check";
 const WRAP_AAD_PREFIX: &[u8] = b"evershell/sync/v1/wrap";
 const RECORD_AAD_PREFIX: &[u8] = b"evershell/sync/v1/record";
 
-/// 服务器给的参数只在这个范围内才用，免得被设成能把内存吃光或算上几分钟的数
-const M_KIB_MIN: u32 = 8 * 1024;
+/// 服务器给的参数只在这个范围内才用。上限免得被设成能把内存吃光或算上几分钟的数；
+/// 下限就是默认值：被攻破的服务器给弱参数，客户端就会用它算出登录凭据交出去，服务器拿去离线猜同步密码
+/// 会便宜得多（规格「加密和钥匙」）。账号都是用默认值注册的，以后提高默认值时这里不能直接跟着提
+const M_KIB_MIN: u32 = 64 * 1024;
 const M_KIB_MAX: u32 = 1024 * 1024;
+const T_MIN: u32 = 3;
 const T_MAX: u32 = 10;
 const P_MAX: u32 = 4;
 
@@ -110,10 +114,14 @@ impl KdfParams {
             return Err(Error::UnsupportedKdf("仅支持 argon2id 算法".into()));
         }
         if !(M_KIB_MIN..=M_KIB_MAX).contains(&self.m_kib) {
-            return Err(Error::UnsupportedKdf("内存须在 8 MiB～1 GiB 之间".into()));
+            return Err(Error::UnsupportedKdf(format!(
+                "内存须在 {} MiB～{} GiB 之间",
+                M_KIB_MIN / 1024,
+                M_KIB_MAX / 1024 / 1024
+            )));
         }
-        if !(1..=T_MAX).contains(&self.t) {
-            return Err(Error::UnsupportedKdf(format!("轮数须在 1～{T_MAX} 之间")));
+        if !(T_MIN..=T_MAX).contains(&self.t) {
+            return Err(Error::UnsupportedKdf(format!("轮数须在 {T_MIN}～{T_MAX} 之间")));
         }
         if !(1..=P_MAX).contains(&self.p) {
             return Err(Error::UnsupportedKdf(format!("线程数须在 1～{P_MAX} 之间")));
@@ -169,6 +177,14 @@ pub fn derive(password: &str, salt: &[u8], params: &KdfParams) -> Result<Derived
         return Err(Error::EmptyPassword);
     }
     params.validate()?;
+    derive_unchecked(password, salt, params)
+}
+
+/// 不查参数范围的派生。只给测试用小参数（调试版里也很快）验算法，正式路径一律经 [`derive`]
+fn derive_unchecked(password: &str, salt: &[u8], params: &KdfParams) -> Result<Derived> {
+    if password.is_empty() {
+        return Err(Error::EmptyPassword);
+    }
     if !(SALT_LEN..=SALT_MAX_LEN).contains(&salt.len()) {
         return Err(Error::BadSalt);
     }
@@ -295,6 +311,23 @@ pub fn key_check(key: &VaultKey, vault_id: &str) -> String {
     mac_hex(mac)
 }
 
+/// 服务器指纹（`known-host` 集合）每一行的记录 id，和输入一一对应：
+/// `hex(HMAC-SHA256(K_kh, 那一行))` 的前 32 个字符，`K_kh = HKDF-SHA256(保险箱钥匙, "evershell/sync/v1/known-host-id")`。
+/// 记录 id 在服务器上是明文，不带钥匙的哈希能拿公开的全网扫描数据（IP + 主机公钥）逐行比对出连过哪些服务器；
+/// 带了钥匙，没有保险箱钥匙就算不出来。同一账号的设备共用保险箱钥匙，同一行在各设备上 id 照样相同（规格「记录 id 不泄露内容」）
+pub fn known_host_ids<'a>(key: &VaultKey, lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let id_key = expand(&key.0[..], INFO_KNOWN_HOST_ID);
+    let base = <Hmac<Sha256> as KeyInit>::new_from_slice(&id_key[..]).expect("HMAC 收任意长度的钥匙");
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut mac = base.clone();
+            mac.update(line.as_bytes());
+            mac_hex(mac)
+        })
+        .collect()
+}
+
 /// 新的保险箱编号：16 字节随机数，十六进制
 pub fn new_vault_id() -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -333,10 +366,10 @@ fn random_error(e: crate::Error) -> Error {
 mod tests {
     use super::*;
 
-    /// 测试用最小的允许参数，调试版里也很快
+    /// 测试用的小参数（8 MiB、1 轮），调试版里也很快。低于下限，只能走 derive_unchecked
     fn small() -> KdfParams {
         KdfParams {
-            m_kib: M_KIB_MIN,
+            m_kib: 8 * 1024,
             t: 1,
             ..KdfParams::default()
         }
@@ -362,7 +395,7 @@ mod tests {
     /// 否则已经注册的账号就再也登录不上了。常量用 Node 自带的 crypto.argon2Sync + hkdfSync 独立算过一遍
     #[test]
     fn derive_is_stable() {
-        let derived = derive("correct horse 电池", &SALT, &small()).unwrap();
+        let derived = derive_unchecked("correct horse 电池", &SALT, &small()).unwrap();
         assert_eq!(hex(&derived.kek.0[..]), KEK_HEX);
         assert_eq!(hex(&derived.auth_key[..]), AUTH_HEX);
         assert_eq!(derived.auth_key_base64(), B64.encode(&derived.auth_key[..]));
@@ -377,10 +410,10 @@ mod tests {
 
     #[test]
     fn derive_depends_on_password_salt_and_params() {
-        let base = derive("pw", &SALT, &small()).unwrap();
-        let other_pw = derive("pw2", &SALT, &small()).unwrap();
-        let other_salt = derive("pw", b"evershell-salt-2", &small()).unwrap();
-        let other_t = derive("pw", &SALT, &KdfParams { t: 2, ..small() }).unwrap();
+        let base = derive_unchecked("pw", &SALT, &small()).unwrap();
+        let other_pw = derive_unchecked("pw2", &SALT, &small()).unwrap();
+        let other_salt = derive_unchecked("pw", b"evershell-salt-2", &small()).unwrap();
+        let other_t = derive_unchecked("pw", &SALT, &KdfParams { t: 2, ..small() }).unwrap();
         for d in [&other_pw, &other_salt, &other_t] {
             assert_ne!(d.kek.0[..], base.kek.0[..]);
             assert_ne!(d.auth_key[..], base.auth_key[..]);
@@ -390,7 +423,7 @@ mod tests {
 
     #[test]
     fn wrap_roundtrip_and_binding() {
-        let derived = derive("pw", &SALT, &small()).unwrap();
+        let derived = derive_unchecked("pw", &SALT, &small()).unwrap();
         let key = VaultKey::generate().unwrap();
         let wrapped = wrap_key(&derived.kek, "Ops", &key).unwrap();
         assert!(!wrapped.contains(&*key.to_base64()));
@@ -399,7 +432,7 @@ mod tests {
         let back = unwrap_key(&derived.kek, "  ops ", &wrapped).unwrap();
         assert_eq!(*back.to_base64(), *key.to_base64());
 
-        let wrong_pw = derive("pw2", &SALT, &small()).unwrap();
+        let wrong_pw = derive_unchecked("pw2", &SALT, &small()).unwrap();
         assert!(matches!(unwrap_key(&wrong_pw.kek, "ops", &wrapped), Err(Error::WrongPassword)));
         assert!(matches!(unwrap_key(&derived.kek, "other", &wrapped), Err(Error::WrongPassword)));
         assert!(matches!(unwrap_key(&derived.kek, "ops", "%%%"), Err(Error::WrongPassword)));
@@ -470,7 +503,10 @@ mod tests {
             KdfParams { m_kib: M_KIB_MIN - 1, ..KdfParams::default() },
             KdfParams { m_kib: M_KIB_MAX + 1, ..KdfParams::default() },
             KdfParams { t: 0, ..KdfParams::default() },
+            KdfParams { t: T_MIN - 1, ..KdfParams::default() },
             KdfParams { t: 11, ..KdfParams::default() },
+            // 被攻破的服务器想降低强度时给的：以前的下限，也是测试用的小参数
+            small(),
             KdfParams { p: 0, ..KdfParams::default() },
             KdfParams { p: 5, ..KdfParams::default() },
         ];
@@ -478,13 +514,15 @@ mod tests {
             assert!(matches!(params.validate(), Err(Error::UnsupportedKdf(_))), "{params:?}");
             assert!(matches!(derive("pw", &SALT, params), Err(Error::UnsupportedKdf(_))), "{params:?}");
         }
-        // 边界值都收
+        // 边界值都收；下限就是默认值，现有账号（都用默认值注册）不受影响
         for params in [
             KdfParams { m_kib: M_KIB_MAX, t: 10, p: 4, ..KdfParams::default() },
-            KdfParams { m_kib: M_KIB_MIN, t: 1, p: 1, ..KdfParams::default() },
+            KdfParams { m_kib: M_KIB_MIN, t: T_MIN, p: 1, ..KdfParams::default() },
         ] {
             assert!(params.validate().is_ok(), "{params:?}");
         }
+        assert_eq!((M_KIB_MIN, T_MIN), (KdfParams::default().m_kib, KdfParams::default().t));
+        assert!(derive("pw", &SALT, &KdfParams::default()).is_ok());
     }
 
     #[test]
@@ -508,8 +546,9 @@ mod tests {
         assert!(matches!(decode_salt(&B64.encode([0u8; 8])), Err(Error::BadSalt)));
         assert!(matches!(decode_salt(&B64.encode([0u8; 65])), Err(Error::BadSalt)));
         assert!(matches!(decode_salt("%%%"), Err(Error::BadSalt)));
-        assert!(matches!(derive("pw", &[0u8; 8], &small()), Err(Error::BadSalt)));
-        assert!(matches!(derive("", &SALT, &small()), Err(Error::EmptyPassword)));
+        assert!(matches!(derive_unchecked("pw", &[0u8; 8], &small()), Err(Error::BadSalt)));
+        assert!(matches!(derive_unchecked("", &SALT, &small()), Err(Error::EmptyPassword)));
+        assert!(matches!(derive("", &SALT, &KdfParams::default()), Err(Error::EmptyPassword)));
     }
 
     fn owned(digests: BTreeMap<&str, String>) -> BTreeMap<String, String> {
@@ -575,6 +614,31 @@ mod tests {
     }
 
     const KEY_CHECK_HEX: &str = "a362fdf540a9155ae7ea6fd91ebb72bb";
+
+    /// 指纹 id 是各设备去重的依据，算法改了所有指纹都会在云端多出一份。常量用 Node 的 hkdfSync + createHmac 独立算过
+    #[test]
+    fn known_host_ids_are_stable_keyed_and_separate() {
+        let key = VaultKey(Zeroizing::new([7u8; KEY_LEN]));
+        let line = "web.example ssh-ed25519 AAAA";
+        let ids = known_host_ids(&key, [line, "other ssh-ed25519 BBBB", line]);
+        assert_eq!(ids[0], KNOWN_HOST_ID_HEX);
+        assert_eq!(ids[2], ids[0], "同一行 id 相同");
+        assert_ne!(ids[1], ids[0]);
+        assert!(ids.iter().all(|id| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())));
+        assert!(known_host_ids(&key, std::iter::empty()).is_empty());
+
+        // 带钥匙：换了钥匙就变；也不是不带钥匙的 SHA-256（老 id 就是它的前 16 位）
+        assert_ne!(known_host_ids(&VaultKey::generate().unwrap(), [line])[0], KNOWN_HOST_ID_HEX);
+        use sha2::Digest;
+        let plain = hex(&Sha256::digest(line.as_bytes()));
+        assert!(!KNOWN_HOST_ID_HEX.starts_with(&plain[..16]));
+        // 和摘要钥匙分开用途：同样的输入，结果不同
+        let mut digest = digest_mac(&key);
+        digest.update(line.as_bytes());
+        assert_ne!(mac_hex(digest), KNOWN_HOST_ID_HEX);
+    }
+
+    const KNOWN_HOST_ID_HEX: &str = "530b1aeac6bf63b099d6d6e45d000ea5";
 
     #[test]
     fn normalize() {

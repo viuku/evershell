@@ -1,12 +1,14 @@
 import { SyncClient, classify, messageFor, normalizeAccount, normalizeServer, userError, type PulledRecord } from './client';
-import { COLLECTIONS_VERSION, knownHostSnapshot, type SyncStores } from './collections';
+import { COLLECTIONS_VERSION, type SyncStores } from './collections';
 import { digest } from './digest';
 import { HybridClock, newDeviceId } from './hlc';
-import { ledgerSet } from './ledger';
+import { aliasLegacyKnownHosts } from './known-host-ids';
+import { ledgerSet, pendingKey } from './ledger';
 import { planFirstMerge, type CloudRecord, type LocalData } from './merge';
 import { SyncError, emptyCounts, type EnableResult, type SyncDevice } from './model';
 import { SESSION_SECRET, newState } from './state';
-import { aadFor, decodeRecords, syncableSecret, type SyncEngine } from './engine';
+import { aadFor, decodeRecords, isLegacyKnownHost, syncableSecret, type SyncEngine } from './engine';
+import { buildCloudData, overwritePlan, type CloudData, type OverwriteCounts } from './cloud';
 
 // 账号相关的流程（docs/specs/sync.md「第一次同步和合并」「改密码」「重新登录」）：
 // 注册、登录（含第一次合并）、重新登录、退出、改密码、设备管理。出错一律抛给用户看的 SyncError。
@@ -142,7 +144,9 @@ export async function login(
   // 第 2 步：解密。解不开的跳过，开启后状态显示同步失败
   let bad = 0;
   const cloud: CloudRecord[] = [];
-  const plain = records.filter((r) => r.collection !== 'secret');
+  const plain = records.filter((r) => r.collection !== 'secret' && !isLegacyKnownHost(r));
+  // 老版本写的老 id 指纹换算成了新 id 的（待上传键）：服务器上还没有新 id 的那份，开启后上传
+  const aliasedKeys = new Set<string>();
   try {
     const values = await decodeRecords(engine.platform, account, plain, engine.byName);
     plain.forEach((r, i) => {
@@ -151,6 +155,18 @@ export async function login(
       if (v === null) bad++;
       else cloud.push({ collection: r.collection, id: r.id, hlc: r.hlc, deleted: r.deleted, value: r.deleted ? null : v, data: '' });
     });
+    // 老 id 的指纹换算成新 id（墓碑拿本机现有的行来认），同一个新 id 留时间戳最大的
+    const legacy = records.filter(isLegacyKnownHost);
+    const res = await aliasLegacyKnownHosts(engine.platform, account, legacy, legacy.length ? await engine.knownHosts.lines() : []);
+    bad += res.bad;
+    for (const a of res.aliased) {
+      const i = cloud.findIndex((c) => c.collection === 'known-host' && c.id === a.record.id);
+      if (i >= 0 && cloud[i]!.hlc >= a.record.hlc) continue;
+      const rec: CloudRecord = { collection: 'known-host', id: a.record.id, hlc: a.record.hlc, deleted: a.record.deleted, value: a.value, data: '' };
+      if (i >= 0) cloud[i] = rec;
+      else cloud.push(rec);
+      aliasedKeys.add(pendingKey('known-host', a.record.id));
+    }
     for (const r of records) {
       if (r.collection === 'secret' && syncableSecret(r.id)) {
         cloud.push({ collection: r.collection, id: r.id, hlc: r.hlc, deleted: r.deleted, value: null, data: r.data });
@@ -183,7 +199,7 @@ export async function login(
   try {
     const knownHostLines = await engine.knownHosts.lines();
     const knownHosts = new Map<string, string>();
-    for (const [id, v] of await knownHostSnapshot(engine.knownHosts)) knownHosts.set(id, v.line);
+    for (const [id, v] of await engine.knownHostSnapshot(knownHostLines)) knownHosts.set(id, v.line);
     const local: LocalData = {
       ...snapshotStores(s),
       knownHosts,
@@ -234,6 +250,7 @@ export async function login(
     state.cursor = cursor;
     state.marks = { ...plan.marks };
     state.maxSeen = maxSeen;
+    state.pending = [...aliasedKeys];
     for (const c of cloud) {
       if (c.collection === 'secret') continue;
       ledgerSet(state.ledger, c.collection, c.id, [c.hlc, c.deleted ? null : digest(c.value)]);
@@ -268,7 +285,8 @@ export async function login(
     console.warn('[sync] 开启后写入机密失败', e);
   }
   await engine.scanAll().catch(() => {});
-  const uploaded = engine.pendingCounts();
+  // 换算来的老 id 指纹是云端本来就有的，不算“上传了本机的”
+  const uploaded = engine.pendingCounts(aliasedKeys);
   if (bad) engine.flagUndecryptable();
   await engine.syncNow();
   return { mode: 'login', uploaded, downloaded: plan.downloaded, merged: plan.merged };
@@ -393,4 +411,69 @@ export async function serverInfo(fetchFn: typeof fetch, server: string): Promise
     const msg = messageFor('连接', e);
     throw new SyncError(e instanceof SyncError ? e.code : 'network', msg.startsWith('无法连接') ? msg : `无法连接同步服务器：${msg.replace(/^连接失败：/, '')}`);
   }
+}
+
+// ---------- 云端数据（docs/specs/sync-admin.md「客户端」） ----------
+
+/** 读云端全部记录、解密、和本机比。onProgress 报已读取的条数 */
+export async function loadCloud(engine: SyncEngine, onProgress?: (read: number) => void): Promise<CloudData> {
+  const st = requireSession(engine, '读取云端数据');
+  try {
+    const info = await engine.client().account();
+    const entries = await engine.cloudSnapshot(onProgress);
+    return await buildCloudData(entries, {
+      account: st.account,
+      usedBytes: info.usedBytes,
+      quotaBytes: info.quotaBytes,
+      readAt: engine.now(),
+      selfDeviceId: st.deviceId,
+      selfName: st.deviceName,
+      devices: new Map(info.devices.map((d) => [d.id, d.name])),
+    });
+  } catch (e) {
+    throw cloudError(engine, '读取云端数据', e);
+  }
+}
+
+/** 以云端为准覆盖本机，返回实际更新、新增、删除了几项 */
+export async function overwriteLocal(engine: SyncEngine): Promise<OverwriteCounts> {
+  requireSession(engine, '覆盖本机');
+  try {
+    return overwritePlan(await engine.overwriteLocal(), 'local');
+  } catch (e) {
+    throw cloudError(engine, '覆盖本机', e);
+  }
+}
+
+/** 以本机为准覆盖云端，返回实际更新、新增、删除了几项 */
+export async function overwriteCloud(engine: SyncEngine): Promise<OverwriteCounts> {
+  requireSession(engine, '覆盖云端');
+  try {
+    return overwritePlan(await engine.overwriteCloud(), 'cloud');
+  } catch (e) {
+    throw cloudError(engine, '覆盖云端', e);
+  }
+}
+
+/** 核对同步密码后清空云端全部数据；所有设备（包括本机）退出同步，本机和「退出登录」一样清掉同步状态，数据保留 */
+export async function clearCloud(engine: SyncEngine, password: string): Promise<void> {
+  const st = requireSession(engine, '清空云端数据');
+  if (!password) throw new SyncError('invalid', '请输入同步密码');
+  try {
+    await engine.exclusively(async () => {
+      const client = engine.client();
+      const pre = await client.prelogin(st.account);
+      const { authKey } = await engine.platform.derive(password, st.account, pre.salt, pre.kdf);
+      await client.clearAccount(authKey);
+    });
+  } catch (e) {
+    if (e instanceof SyncError && e.code === 'bad_credentials') throw new SyncError(e.code, '同步密码不正确');
+    throw cloudError(engine, '清空云端数据', e);
+  }
+  await engine.deactivate();
+}
+
+function cloudError(engine: SyncEngine, op: string, e: unknown): SyncError {
+  if (classify(e) === 'relogin' && engine.session && !engine.needsRelogin) engine.markRelogin();
+  return userError(op, e);
 }

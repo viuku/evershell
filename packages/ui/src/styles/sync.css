@@ -286,17 +286,33 @@
   gap: 4px;
 }
 
+/* 七格是按钮：单击打开云端数据的那一类 */
 .sync-counts__cell {
   display: flex;
   flex-direction: column;
   gap: 1px;
   padding: 5px 8px;
+  border: 0;
   border-radius: 6px;
   background: var(--hover);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.sync-counts__cell:hover {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .sync-counts__cell .sync-muted {
   font-size: 11px;
+}
+
+.btn.sync-counts__more {
+  height: auto;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 6px;
 }
 
 .sync-devices__title {
@@ -351,4 +367,193 @@
   color: var(--accent);
   font-size: 11px;
   line-height: 17px;
+}
+
+/* ---------- 云端数据（docs/specs/sync-admin.md「EverShell 的云端数据」） ---------- */
+
+.cloud .modal__head {
+  border-bottom: 1px solid var(--line);
+}
+
+.cloud__bar {
+  display: flex;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line2);
+  white-space: nowrap;
+}
+
+.cloud__spacer {
+  flex: 1 1 auto;
+}
+
+.cloud__body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.cloud__nav {
+  display: flex;
+  flex: 0 0 172px;
+  flex-direction: column;
+  gap: 1px;
+  box-sizing: border-box;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  background: var(--side);
+}
+
+.cloud__cat {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.cloud__cat:hover {
+  background: var(--hover);
+}
+
+.cloud__cat[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+.cloud__tomb {
+  margin-top: auto;
+  padding: 8px 8px 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.cloud__main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cloud__state {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.cloud__state-title {
+  color: var(--text);
+  user-select: text;
+}
+
+.cloud__spin {
+  color: var(--accent);
+}
+
+.cloud__note {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line2);
+  color: var(--muted);
+}
+
+.cloud__table {
+  flex: 1 1 auto;
+  min-height: 0;
+  outline: none;
+}
+
+.cloud__table:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.grid-head.cloud__head {
+  height: 24px;
+  padding: 0 12px;
+  background: var(--bar);
+  font-size: 11.5px;
+}
+
+.cloud__row {
+  height: 24px;
+  padding: 0 12px;
+}
+
+.cloud__mono {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.cloud__empty {
+  padding: 28px 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.cloud__cmp--same {
+  color: var(--muted);
+}
+
+.cloud__cmp--local {
+  color: var(--warn);
+}
+
+/* 强调色深浅色同一个值，直接当字色在深色底上太暗；掺三成正文色：浅色下略深、深色下略亮，两边都够清楚 */
+.cloud__cmp--cloud {
+  color: color-mix(in srgb, var(--accent) 70%, var(--text));
+}
+
+.cloud__foot {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bar);
+}
+
+.btn.cloud__danger {
+  color: var(--danger);
+}
+
+.cloud__status {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud__status--ok {
+  color: var(--ok);
+}
+
+.cloud__status--error {
+  color: var(--danger);
+}
+
+.cloud__close {
+  min-width: 64px;
 }

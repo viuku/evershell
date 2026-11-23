@@ -197,6 +197,13 @@ pub async fn sync_key_check(secrets: State<'_, Secrets>) -> Result<Option<String
     blocking(move || secrets.key_check()).await
 }
 
+/// 服务器指纹每一行的同步记录 id。要用保险箱钥匙算，前端算不了（规格「记录 id 不泄露内容」）
+#[tauri::command]
+pub async fn sync_known_host_ids(secrets: State<'_, Secrets>, lines: Vec<String>) -> Result<Vec<String>, String> {
+    let secrets = secrets.inner().clone();
+    blocking(move || secrets.known_host_ids(&lines)).await
+}
+
 /// 机密记录只能走 sync_seal_secret / sync_open_secret，不然原文会经 sync_open 交到前端
 fn not_secret(aad: &RecordAad) -> Result<(), String> {
     if aad.collection == SECRET_COLLECTION {

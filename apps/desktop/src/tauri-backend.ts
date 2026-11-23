@@ -232,6 +232,7 @@ const sync: SyncPlatform = {
   openSecret: (id, aad, data) => call<boolean>('sync_open_secret', { id, aad, data }),
   moveSecret: (from, to) => call('sync_move_secret', { from, to }),
   keyCheck: () => call<string | null>('sync_key_check'),
+  knownHostIds: (lines) => call<string[]>('sync_known_host_ids', { lines }),
   disabledReason: DEBUG_BUILD ? '调试版不启动云同步：调试版和正式版共用本机数据，同时同步会互相覆盖。' : undefined,
 };
 

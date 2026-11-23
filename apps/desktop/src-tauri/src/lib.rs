@@ -81,6 +81,7 @@ pub fn run() {
             sync::sync_open_secret,
             sync::sync_move_secret,
             sync::sync_key_check,
+            sync::sync_known_host_ids,
             windows::editor_window_open,
             windows::editor_set_dirty,
             windows::editor_quit,
