@@ -183,3 +183,70 @@ describe('mergeImport into root', () => {
     expect(out.data.servers.filter((s) => s.name === 'solo')).toHaveLength(1);
   });
 });
+
+describe('mergeImport keeps jump servers of existing connections', () => {
+  // 本机已有 bastion 和 app（app 经 bastion 跳转）；再导入一份同样含这两台的配置（导入文件里 app 也经 bastion 跳转）
+  const local: HostsData = {
+    version: 1,
+    folders: [],
+    servers: [
+      server('srvBastion', { name: 'bastion', host: '198.51.100.1', user: 'ops' }),
+      server('srvApp', { name: 'app', host: '198.51.100.2', user: 'deploy', advanced: { ...DEFAULT_ADVANCED, jumpServerId: 'srvBastion' } }),
+    ],
+  };
+  const again: ImportResult = {
+    source: 'evershell',
+    folders: [],
+    servers: [
+      { id: 'sB', parentId: null, name: 'bastion', host: '198.51.100.1', port: 22, user: 'ops', note: '', proto: 'ssh', auth: 'password', keyLabel: null, password: null, advanced: { ...DEFAULT_ADVANCED } },
+      { id: 'sA', parentId: null, name: 'app', host: '198.51.100.2', port: 22, user: 'deploy', note: '', proto: 'ssh', auth: 'password', keyLabel: null, password: null, advanced: { ...DEFAULT_ADVANCED, jumpServerId: 'sB' } },
+    ],
+    issues: [],
+    warnings: [],
+  };
+  const both = new Set(['sA', 'sB']);
+  const app = (d: HostsData) => d.servers.find((s) => s.id === 'srvApp')!;
+
+  it('skip leaves the skipped records untouched, jump server included', () => {
+    const out = mergeImport(local, again, opts({ selected: both, policy: 'skip', target: { kind: 'root' } }));
+    expect(out).toMatchObject({ added: 0, skipped: 2, overwritten: 0 });
+    expect(app(out.data).advanced.jumpServerId).toBe('srvBastion');
+    // 一个字段都没变，updatedAt 也没变，同步不会当成新改动
+    expect(out.data.servers).toEqual(local.servers);
+  });
+
+  it('overwrite maps the jump reference onto the existing record', () => {
+    const out = mergeImport(local, again, opts({ selected: both, policy: 'overwrite', target: { kind: 'root' } }));
+    expect(out).toMatchObject({ added: 0, skipped: 0, overwritten: 2 });
+    expect(app(out.data).advanced.jumpServerId).toBe('srvBastion');
+  });
+
+  it('overwrite keeps the old jump server when the file says nothing about it or its jump server is not selected', () => {
+    const noJump: ImportResult = { ...again, servers: again.servers.map((s) => ({ ...s, advanced: undefined })) };
+    expect(app(mergeImport(local, noJump, opts({ selected: both, policy: 'overwrite', target: { kind: 'root' } })).data).advanced.jumpServerId).toBe('srvBastion');
+    const onlyApp = mergeImport(local, again, opts({ selected: new Set(['sA']), policy: 'overwrite', target: { kind: 'root' } }));
+    expect(app(onlyApp.data).advanced.jumpServerId).toBe('srvBastion');
+  });
+
+  it('overwrite follows the file when it names a different jump server', () => {
+    const other = server('srvOther', { name: 'other', host: '198.51.100.3', user: 'ops' });
+    const withOther: HostsData = { ...local, servers: [...local.servers, other] };
+    const file: ImportResult = {
+      ...again,
+      servers: [
+        ...again.servers.map((s) => (s.id === 'sA' ? { ...s, advanced: { ...DEFAULT_ADVANCED, jumpServerId: 'sO' } } : s)),
+        { ...again.servers[0]!, id: 'sO', name: 'other', host: '198.51.100.3' },
+      ],
+    };
+    const out = mergeImport(withOther, file, opts({ selected: new Set(['sA', 'sB', 'sO']), policy: 'overwrite', target: { kind: 'root' } }));
+    expect(app(out.data).advanced.jumpServerId).toBe('srvOther');
+  });
+
+  it('a new copy points at the new copy of its jump server, the original stays as it was', () => {
+    const out = mergeImport(local, again, opts({ selected: both, policy: 'keepBoth', target: { kind: 'root' } }));
+    const copy = out.data.servers.find((s) => s.name === 'app' && s.id !== 'srvApp')!;
+    const bastionCopy = out.data.servers.find((s) => s.name === 'bastion' && s.id !== 'srvBastion')!;
+    expect(copy.advanced.jumpServerId).toBe(bastionCopy.id);
+    expect(app(out.data).advanced.jumpServerId).toBe('srvBastion');
+  });
+});

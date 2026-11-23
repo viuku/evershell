@@ -5,7 +5,7 @@
 //! 程序位置和监听端口、连接。规格见 docs/specs/monitor-tabs.md。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,7 @@ use crate::Connection;
 /// 双引号里不含 `$`、反引号、反斜杠、双引号和 `!`，所以对 bash / zsh / fish / csh 都一样（测试会查）。
 const COMMAND_HEAD: &str = "env LC_ALL=C sh -c \"";
 
-/// 采样命令的基础段，各段用 `==NAME==` 分隔。
-/// `df -kPT` 能给文件系统类型（GNU、busybox 都支持），不支持时退回 `df -kP`。
+/// 采样命令的基础段，各段用 `==NAME==` 分隔。磁盘不在这里，单独一条命令（[`DF_COMMAND`]）。
 ///
 /// 进程不用 `ps`：它给的 CPU 是进程从启动到现在的平均值，几乎不动；BusyBox 的 `ps` 也不支持要用的字段。
 /// 改成读每个进程的 `/proc/<pid>/stat`，用 awk 只挑出 `pid utime stime rss comm` 五项
@@ -32,7 +31,6 @@ echo ==STAT==; head -n1 /proc/stat; \
 echo ==CORES==; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo; \
 echo ==MEMINFO==; cat /proc/meminfo; \
 echo ==NETDEV==; cat /proc/net/dev; \
-echo ==DF==; df -kPT 2>/dev/null || df -kP 2>/dev/null; \
 echo ==PAGESIZE==; getconf PAGESIZE 2>/dev/null; \
 echo ==PROCS==; cat /proc/[0-9]*/stat 2>/dev/null | awk 'BEGIN{while((getline l)>0){\
 if(match(l,/[(]/)==0)continue;o=RSTART;\
@@ -56,6 +54,28 @@ echo ==EXE==; ls -l /proc/[0-9]*/exe 2>/dev/null";
 const SOCKETS_EXTRA: &str = "; \
 echo ==LISTEN==; ss -Htulnp 2>/dev/null || ss -tulnp 2>/dev/null || echo NOSS; \
 echo ==CONNS==; ss -Htunpi state established 2>/dev/null || ss -tunpi state established 2>/dev/null";
+
+/// 磁盘用量。`df -kPT` 能给文件系统类型（GNU、busybox 都支持），不支持时退回 `df -kP`。
+/// 和其他指标分开执行：服务器上有挂死的 NFS 时 `df` 会一直卡住，不能拖住 CPU、内存这些
+const DF_COMMAND: &str = "env LC_ALL=C sh -c \"df -kPT 2>/dev/null || df -kP 2>/dev/null\"";
+
+/// 一次采样（不含磁盘）最多等多久
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 测延迟最多等多久
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// `df` 最多等多久
+const DF_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
+/// 还没有磁盘数据时（第一次采样），等 `df` 多久再送出快照；之后不等，用最近一次的结果
+const DF_FIRST_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(3) };
+/// `df` 超时以后，隔多久再试（依次用，用完就不再试）。卡住的 `df` 在服务器上杀不掉、
+/// 还占着一个会话名额（OpenSSH 默认每条连接 10 个），不能一直重试
+const DF_RETRY_AFTER: [Duration; 2] = if cfg!(test) {
+    [Duration::from_millis(300), Duration::from_millis(300)]
+} else {
+    [Duration::from_secs(60), Duration::from_secs(300)]
+};
+/// 系统信息最多等多久
+const SYSTEM_INFO_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 系统信息：发行版、内核、架构、主机名、CPU 型号。不用 `hostname -f`，它要查 DNS，DNS 坏了会卡住；
 /// 有的精简系统没有 `hostname` 命令，退回 `uname -n`。
@@ -126,6 +146,9 @@ pub struct MonitorSnapshot {
     pub procs: Vec<ProcInfo>,
     /// 真实文件系统的挂载点（不含 tmpfs、overlay 等）
     pub disks: Vec<DiskInfo>,
+    /// `disks` 不是最新的：最近一次 `df` 超时（服务器上可能有挂死的网络文件系统），
+    /// 给的是之前取到的（一次都没取到时为空）
+    pub disks_stale: bool,
     /// 打开了 [`MonitorDetail::procs`] 才有：全部进程（最多 [`MAX_PROCS`] 个），顺序不定
     pub all_procs: Option<Vec<ProcDetail>>,
     /// 打开了 [`MonitorDetail::sockets`] 才有
@@ -479,6 +502,7 @@ pub fn snapshot(prev: Option<&Sample>, cur: &Sample, latency_ms: Option<f64>) ->
         ifaces,
         procs: top_procs(all),
         disks: cur.disks.clone(),
+        disks_stale: false,
         all_procs,
         sockets,
         latency_ms,
@@ -1139,7 +1163,7 @@ fn parse_df(lines: &[&str]) -> Vec<DiskInfo> {
 
 /// 取一次系统信息（发行版、内核、CPU 型号这些不怎么变的）。服务器不是 Linux 时尽量给 uname 能拿到的
 pub async fn system_info(conn: &Connection) -> crate::Result<SystemInfo> {
-    let out = conn.exec(SYSTEM_INFO_COMMAND).await?;
+    let out = conn.exec_timeout(SYSTEM_INFO_COMMAND, SYSTEM_INFO_TIMEOUT).await?;
     Ok(parse_system_info(&out.stdout_lossy()))
 }
 
@@ -1339,6 +1363,8 @@ impl MonitorHandle {
 /// 开始周期采样。每次先测延迟，再执行采样命令，解析后把快照送进返回的接收端；
 /// 接收端被丢弃、或 [`MonitorHandle`] 被丢弃时循环结束。连接断开后采样命令会失败，
 /// 之后的快照 `supported` 为 false，由调用方决定何时停。
+/// 采样命令超过 [`SAMPLE_TIMEOUT`] 没回来，这一轮跳过（不送快照），下一轮照常；
+/// 磁盘另起一条命令，卡住只影响磁盘（见 [`MonitorSnapshot::disks_stale`]）。
 /// `detail` 是一开始就顺带多取哪些数据，之后用 [`MonitorHandle::set_detail`] 改。
 pub fn watch(
     conn: Arc<Connection>,
@@ -1350,10 +1376,12 @@ pub fn watch(
     let (detail_tx, mut detail_rx) = tokio::sync::watch::channel(detail);
     crate::spawn(async move {
         let mut prev: Option<Sample> = None;
+        let disks = Disks::default();
         loop {
             let detail = *detail_rx.borrow_and_update();
-            let snap = sample(&conn, &mut prev, detail).await;
-            if tx.send(snap).is_err() {
+            if let Some(snap) = sample(&conn, &mut prev, detail, &disks).await
+                && tx.send(snap).is_err()
+            {
                 break;
             }
             tokio::select! {
@@ -1377,28 +1405,112 @@ pub fn watch(
     )
 }
 
-async fn sample(conn: &Connection, prev: &mut Option<Sample>, detail: MonitorDetail) -> MonitorSnapshot {
-    let latency = conn.ping().await.ok();
-    let parsed = match conn.exec(&command(detail)).await {
+/// 一轮采样。采样命令超时返回 None（这一轮不送快照）
+async fn sample(
+    conn: &Arc<Connection>,
+    prev: &mut Option<Sample>,
+    detail: MonitorDetail,
+    disks: &Disks,
+) -> Option<MonitorSnapshot> {
+    let latency = crate::timeout(PING_TIMEOUT, conn.ping()).await.and_then(|r| r.ok());
+    let parsed = match conn.exec_timeout(&command(detail), SAMPLE_TIMEOUT).await {
         Ok(out) => parse(&out.stdout_lossy()),
+        Err(crate::Error::Timeout(_)) => {
+            log::warn!("监控采样超过 {} 秒未返回，本轮跳过", SAMPLE_TIMEOUT.as_secs());
+            return None;
+        }
         Err(e) => {
-            log::debug!("监控采样失败: {e}");
+            log::debug!("监控采样失败：{:?}", e.to_string());
             None
         }
     };
-    match parsed {
-        Some(cur) => {
-            let snap = snapshot(prev.as_ref(), &cur, latency);
-            *prev = Some(cur);
-            snap
-        }
-        None => {
-            *prev = None;
-            MonitorSnapshot {
-                latency_ms: latency,
-                ..Default::default()
+    let Some(cur) = parsed else {
+        *prev = None;
+        return Some(MonitorSnapshot { latency_ms: latency, ..Default::default() });
+    };
+    let mut snap = snapshot(prev.as_ref(), &cur, latency);
+    *prev = Some(cur);
+    // 不是 Linux 的服务器上面已经返回了，不白跑 df
+    if let Some(done) = disks.start(conn)
+        && !disks.known()
+    {
+        let _ = crate::timeout(DF_FIRST_WAIT, done).await;
+    }
+    (snap.disks, snap.disks_stale) = disks.latest();
+    Some(snap)
+}
+
+/// 磁盘用量：单独一条命令，在后台跑，采样循环只取最近一次的结果
+#[derive(Clone, Default)]
+struct Disks(Arc<Mutex<DiskState>>);
+
+#[derive(Default)]
+struct DiskState {
+    list: Vec<DiskInfo>,
+    /// 取到过一次
+    known: bool,
+    running: bool,
+    /// 最近一次超时了
+    stale: bool,
+    /// 连续超时的次数
+    timeouts: usize,
+    /// 超时以后，这之前不再试
+    retry_at: Option<crate::Instant>,
+}
+
+impl Disks {
+    /// 该跑就在后台跑一次 `df`，返回它跑完时会收到的信号；正在跑、在等着重试、已经放弃的返回 None
+    fn start(&self, conn: &Arc<Connection>) -> Option<oneshot::Receiver<()>> {
+        {
+            let mut st = self.0.lock().unwrap();
+            let waiting = st.retry_at.is_some_and(|t| crate::now() < t);
+            if st.running || waiting || st.timeouts > DF_RETRY_AFTER.len() {
+                return None;
             }
+            st.running = true;
         }
+        let (done_tx, done_rx) = oneshot::channel();
+        let (conn, state) = (conn.clone(), self.0.clone());
+        crate::spawn(async move {
+            let result = conn.exec_timeout(DF_COMMAND, DF_TIMEOUT).await;
+            let mut st = state.lock().unwrap();
+            st.running = false;
+            match result {
+                Ok(out) => {
+                    let text = out.stdout_lossy();
+                    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+                    st.list = parse_df(&lines);
+                    st.known = true;
+                    st.stale = false;
+                    st.timeouts = 0;
+                    st.retry_at = None;
+                }
+                Err(crate::Error::Timeout(_)) => {
+                    st.stale = true;
+                    st.timeouts += 1;
+                    match DF_RETRY_AFTER.get(st.timeouts - 1) {
+                        Some(after) => {
+                            log::warn!("df 超过 {} 秒未返回，{} 秒后再试", DF_TIMEOUT.as_secs(), after.as_secs());
+                            st.retry_at = Some(crate::now() + *after);
+                        }
+                        None => log::warn!("df 连续 {} 次超时，本次连接不再采集磁盘", st.timeouts),
+                    }
+                }
+                Err(e) => log::debug!("磁盘采集失败：{:?}", e.to_string()),
+            }
+            drop(st);
+            let _ = done_tx.send(());
+        });
+        Some(done_rx)
+    }
+
+    fn known(&self) -> bool {
+        self.0.lock().unwrap().known
+    }
+
+    fn latest(&self) -> (Vec<DiskInfo>, bool) {
+        let st = self.0.lock().unwrap();
+        (st.list.clone(), st.stale)
     }
 }
 
@@ -2007,6 +2119,7 @@ tcp   0      0      10.0.0.5:22                 203.0.113.9:51234               
             }
         }
         check(SYSTEM_INFO_COMMAND);
+        check(DF_COMMAND);
     }
 
     #[test]
@@ -2140,6 +2253,7 @@ Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 1000 500
         assert_eq!(json["cpuDetail"], serde_json::Value::Null);
         assert_eq!(json["allProcs"], serde_json::Value::Null);
         assert_eq!(json["sockets"], serde_json::Value::Null);
+        assert_eq!(json["disksStale"], false);
         assert_eq!(json["procs"][0]["memBytes"], 128000u64 * 4096);
         assert_eq!(json["procs"][0]["pid"], 812);
         assert_eq!(json["disks"][0]["mount"], "/");
@@ -2340,5 +2454,113 @@ PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nVERSI
         if cfg!(target_os = "macos") {
             assert_eq!(info.kernel, "Darwin");
         }
+    }
+}
+
+/// 连一个假服务器跑采样循环：`df` 永远不回（像碰上挂死的 NFS），其他指标照常刷新。
+/// 测试里 `DF_TIMEOUT` 这几个时限都缩短了（见常量的 cfg(test)）
+#[cfg(test)]
+mod hung_df {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use russh::keys::{Algorithm, PrivateKey};
+    use russh::server::{self, Msg, Server as _, Session};
+    use russh::{Channel, ChannelId};
+
+    use super::*;
+    use crate::{Auth, ConnectConfig, HostKeyCheck};
+
+    /// 一次采样的输出：Linux 上那几段的最小样子
+    const SAMPLE: &str = "==UPTIME==\n100.00 380.12\n==LOADAVG==\n0.52 0.40 0.35 2/345 12345\n==STAT==\ncpu  1000 0 500 8000 100 0 50 0 0 0\n==CORES==\n4\n==MEMINFO==\nMemTotal: 8000000 kB\nMemAvailable: 5000000 kB\n";
+
+    #[derive(Clone, Default)]
+    struct MonServer {
+        /// 收到过几次 df
+        df: Arc<AtomicUsize>,
+    }
+
+    impl server::Server for MonServer {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl server::Handler for MonServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            if String::from_utf8_lossy(data).contains("df -kPT") {
+                self.df.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            session.data(channel, SAMPLE.as_bytes().to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn hung_df_only_affects_disks() {
+        let config = Arc::new(server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+            ..Default::default()
+        });
+        let mut server = MonServer::default();
+        let df = server.df.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        crate::spawn(async move {
+            let _ = server.run_on_socket(config, &listener).await;
+        });
+        let stream = crate::connect_tcp("127.0.0.1", port).await.unwrap();
+        let cfg = ConnectConfig::new(HostKeyCheck::AcceptAny);
+        let conn = Arc::new(Connection::connect(stream, "u", Auth::Password(String::new()), &cfg).await.unwrap());
+
+        let (_handle, mut rx) = conn.watch_monitor(Duration::from_millis(100), MonitorDetail::default());
+        let next = async |rx: &mut mpsc::UnboundedReceiver<MonitorSnapshot>| {
+            crate::timeout(Duration::from_secs(3), rx.recv()).await.expect("df 卡住时其他指标也应照常送").unwrap()
+        };
+        let first = next(&mut rx).await;
+        assert!(first.supported && first.mem_total > 0, "{first:?}");
+        assert!(first.disks.is_empty() && !first.disks_stale, "第一次只等一小会儿 df");
+
+        // df 卡着，快照照常一轮一轮来；超时以后标记磁盘不是最新的
+        let mut snaps = 0;
+        let stale = loop {
+            let s = next(&mut rx).await;
+            snaps += 1;
+            assert!(s.supported);
+            if s.disks_stale {
+                break s;
+            }
+        };
+        assert!(snaps >= 2, "df 超时之前应已送过好几次快照，实际 {snaps}");
+        assert!(stale.disks.is_empty());
+
+        // 重试两次以后放弃，不再在服务器上留下卡住的 df
+        crate::sleep(DF_TIMEOUT * 3 + DF_RETRY_AFTER[0] * 3).await;
+        while rx.try_recv().is_ok() {}
+        assert_eq!(df.load(Ordering::SeqCst), 1 + DF_RETRY_AFTER.len());
+        assert!(next(&mut rx).await.disks_stale);
     }
 }

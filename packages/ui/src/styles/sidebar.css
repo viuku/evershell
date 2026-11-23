@@ -204,6 +204,11 @@
   height: 19px;
 }
 
+/* 磁盘数据没更新上（df 卡住），显示的是上次的结果 */
+.sidebar__tr--stale {
+  opacity: 0.55;
+}
+
 .sidebar__placeholder {
   height: 110px;
   display: grid;

@@ -115,9 +115,91 @@ export const terminalAppearance = new PersistentStore<TerminalAppearance>(
 
 const BG_IMAGE_KEY = 'evershell.terminal-bg-image';
 
-/** 背景图片的 data URL，单独存一个键，避免每次改字号都重写几 MB */
+/** 背景图片的 data URL，单独存一个键，避免每次改字号都重写几 MB。改它用 setTerminalBgImage */
 export const terminalBgImage = new Store<string | null>(readText(BG_IMAGE_KEY));
-terminalBgImage.subscribe(() => writeText(BG_IMAGE_KEY, terminalBgImage.get()));
+
+/** 换背景图片（null 是清除）。存不进本地存储时不换，返回 false，由外观浮层报错 */
+export function setTerminalBgImage(url: string | null): boolean {
+  if (!writeText(BG_IMAGE_KEY, url, { report: false })) return false;
+  terminalBgImage.set(url);
+  return true;
+}
+
+// 背景图片存在本地存储里，WebKit 一个页面的本地存储一共约 5 MB，和连接列表、历史命令共用。
+// 原图直接存，几 MB 的照片就能把空间占满，之后新建连接等修改都存不进去。所以选图后先在本机缩小、压成 JPEG
+
+/** 长边最多这么多像素：比 5K 屏的窗口还宽，铺满终端区看不出缩过 */
+export const BG_IMAGE_MAX_SIDE = 2560;
+/** 压缩后的 data URL 最多这么多个字符（约 1 MB） */
+export const BG_IMAGE_MAX_CHARS = 1_000_000;
+/** 选的原图最大多少字节，再大解码要吃很多内存 */
+export const BG_IMAGE_SOURCE_MAX_BYTES = 40 * 1024 * 1024;
+
+/** 按比例缩到长边不超过 maxSide；本来就不超过的原样返回 */
+export function fitImageSize(width: number, height: number, maxSide: number): { width: number; height: number } {
+  const long = Math.max(width, height);
+  if (long <= maxSide) return { width, height };
+  const scale = maxSide / long;
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+const SIDE_STEPS = [BG_IMAGE_MAX_SIDE, 1920, 1280];
+const QUALITY_STEPS = [0.85, 0.75, 0.65, 0.55, 0.45];
+
+/**
+ * 依次按“尺寸从大到小、每种尺寸质量从高到低”编码，返回第一份不超过 limit 的；都超了返回 null。
+ * encode 给出某个尺寸和 JPEG 质量下的 data URL
+ */
+export function shrinkToLimit(
+  width: number,
+  height: number,
+  encode: (width: number, height: number, quality: number) => string,
+  limit = BG_IMAGE_MAX_CHARS,
+): string | null {
+  const tried = new Set<string>();
+  for (const side of SIDE_STEPS) {
+    const size = fitImageSize(width, height, side);
+    const id = `${size.width}x${size.height}`;
+    // 原图比这一档还小时，和上一档是同一个尺寸，不重复试
+    if (tried.has(id)) continue;
+    tried.add(id);
+    for (const quality of QUALITY_STEPS) {
+      const url = encode(size.width, size.height, quality);
+      if (url.length <= limit) return url;
+    }
+  }
+  return null;
+}
+
+/** 把选的图片缩小、压成 JPEG 的 data URL。失败时抛的错误文字可以直接给用户看 */
+export async function compressBackgroundImage(file: Blob): Promise<string> {
+  const src = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = src;
+    try {
+      await img.decode();
+    } catch {
+      throw new Error('无法读取该图片');
+    }
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx || !img.naturalWidth || !img.naturalHeight) throw new Error('无法读取该图片');
+    const url = shrinkToLimit(img.naturalWidth, img.naturalHeight, (w, h, quality) => {
+      canvas.width = w;
+      canvas.height = h;
+      // JPEG 没有透明，透明的地方铺黑色，和深色终端底色接近
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL('image/jpeg', quality);
+    });
+    if (!url) throw new Error('无法使用该图片：压缩后仍超过 1 MB，请选择尺寸较小的图片');
+    return url;
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
 
 function rgbOf(hex: string): [number, number, number] {
   const h = hex.replace('#', '');

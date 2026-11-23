@@ -51,12 +51,21 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 - **会用到 tokio 的 Tauri 命令必须是 `async fn`**，同步命令跑在主线程上，没有 tokio 运行时，一 spawn 整个应用闪退（[pitfalls.md](pitfalls.md#同步的-tauri-命令没有-tokio-运行时一-spawn-就整个应用闪退2026-10-18)）。
 - **内核里起后台任务、计时用 `crate::spawn`、`crate::now`、`crate::sleep`**，它们按平台转给 tokio 或浏览器；直接用 tokio、`std::time::Instant` 到浏览器里会出错（已自动检查，原因见 [pitfalls.md](pitfalls.md#内核里起后台任务计时都要走内核自己的函数)）。
 - **IPC 怎么传数据**：二进制（按键、上传、保存文件）作为请求体直接传，会话号、文件名放请求头；远端输出、监控、传输进度用 `Channel` 推回前端；JS 驼峰参数名对应 Rust 下划线（[pitfalls.md](pitfalls.md#invoke-的参数名和数据怎么传)）。
+- **上传分块**（2026-11-24）：桌面端不先把整个文件读进内存。`sftp_upload_begin` 开一次上传，前端每次从 `Blob` 切 1 MB 用 `sftp_upload_chunk` 送（请求头 `x-upload` 带上传编号），Rust 边收边写到服务器，通道里最多排 4 块，满了前端就等；送完 `sftp_upload_finish`，中途失败或取消 `sftp_upload_abort`（服务器上的临时文件清掉，通道里排着的块不再写）。120 秒收不到下一块当作页面没了，放弃。代码在 `apps/desktop/src-tauri/src/transfer.rs`；网页端仍是整块交给 WASM。
+- **取消传输**（2026-11-24）：`types.ts` 的上传、下载、下载文件夹、打包传输都收 `signal`（AbortSignal），界面按 `signal.aborted` 认出是取消，不看报错文字。桌面端的下载类命令带 `transferId` 时可以用 `sftp_transfer_cancel` 取消（取消比命令先到也会记下）：本机写入端（`CancelWriter`）报错让 SFTP 自己关掉文件句柄，最多等 2 秒，再删掉本机写了一半的文件或这次新建的文件夹；打包时取消的，服务器上的 tar 停不下来，后台等它打完删掉临时包。网页端由 WASM 每读写一块前问一下 `signal`。排队和取消的状态在 `packages/ui/src/core/transfers-store.ts`，规格见 [file-ops.md](../specs/file-ops.md#传输列表2026-11-23-补)。
+- **连接的时限**（2026-11-24）：域名解析 10 秒；TCP 每个地址 10 秒，多个地址时 IPv6、IPv4 交替，前一个 250 毫秒还没连上就同时试下一个（`crates/ssh-core/src/net.rs` 的 `connect_tcp`）；SSH 握手 20 秒、认证 30 秒（`ConnectConfig` 的 `handshake_timeout`、`auth_timeout`；认证的 30 秒只算等服务器的时间，二次验证时等用户输入另有 `prompt_timeout` 2 分钟）；网页端连中转 15 秒。russh 在握手一开始就把会话放进后台任务，超时、出错或者连接的 future 被丢掉时，`net.rs` 的 `Abortable` 让那条流读写失败，后台任务跟着结束，不残留。桌面端 `ssh_connect` 带 `connectId` 时可以用 `ssh_connect_cancel` 中途取消；前端在连接参数（`types.ts` 的 `ConnectOptions`）里放 `signal`（AbortSignal）就会用上，`session-manager.ts` 关掉还在连接的标签时 abort 它。
+- **执行命令**：`Connection::exec` 的命令由登录 shell 解析，只放写死的命令；要带服务器上的文件名时用 `run_script`：exec 只发 `sh -s`，脚本从标准输入交给 sh（原因见 [docs/specs/file-ops.md](../specs/file-ops.md#安全)）。`exec_timeout` 到时关掉 channel、报 `Error::Timeout`。
+- **监控采样不被一条命令拖住**（2026-11-24）：采样命令 15 秒、延迟 10 秒没回来，这一轮跳过；磁盘（`df`）单独一条命令在后台跑，10 秒没回来标记 `disksStale`、给上次的结果，60 秒后再试、再超时 5 分钟后再试，三次都超时这条连接就不再采磁盘（卡住的 `df` 在服务器上杀不掉，还占一个会话名额）。
+- **SFTP 会话断了会重开**：`Connection::sftp` 发现缓存的会话已断（sftp-server 被杀、服务器关了这个 channel）就重新打开一个，文件面板不用断开重连。
 - **按键顺序靠两层队列**：前端把 invoke 串成一条链，Rust 每个会话一个写入队列。不要为了简化拿掉。
 - **机密的流向**：现在三个平台都是前端通过 `SecretStore` 取出密码，放进连接参数交给后端。以后要收紧（前端只传连接编号，后端自己取），是 [security.md](security.md) 里的待办，改之前要三个后端一起改。
 - **终端输出回压**：内核读 shell 输出的任务在“界面还没回执的字节 ≥ 256KB”（`OUTPUT_HIGH_WATER`）时停读；界面在 xterm 的 write 回调里确认画完，攒够 32KB（`OUTPUT_ACK_BATCH`）回执一次（`packages/ui/src/core/output-ack.ts`）。回执不能走按键队列，否则两边互相等：桌面端单独一个 `ssh_ack` 命令，网页端是 WASM 的 `ack()`。关会话前先 `OutputAck::release()`，不然暂停中的 russh 处理不了断开请求。暂停时整条连接都会慢，原因见 [pitfalls.md](pitfalls.md#终端输出暂停时整条-ssh-连接都会跟着慢2026-10-18)。
-- **心跳和断线原因**：`ConnectConfig::new` 默认每 15 秒一次、3 次没回应判断断线（和 OpenSSH 一样，实际约 60 秒）。断线原因由内核写进 `ShellEvent::Exit` 的 `reason`，一路传到界面（标签上的橙点、终端里一行原因、状态栏）；正常退出、自己关闭时 `reason` 为空。
+- **心跳和断线原因**：`ConnectConfig::new` 默认每 15 秒一次、3 次没回应判断断线（和 OpenSSH 一样，实际约 60 秒）。界面按连接“高级”页的心跳间隔连（默认 30 秒，约 2 分钟判断断线；0 不发心跳），经 `ConnectConfig::set_keepalive_secs` 设置（2026-11-24，[advanced-options.md](../specs/advanced-options.md)）。断线原因由内核写进 `ShellEvent::Exit` 的 `reason`，一路传到界面（标签上的橙点、终端里一行原因、状态栏）；正常退出、自己关闭时 `reason` 为空。
 - **主机密钥校验**：正式连接一律 `HostKeyCheck::KnownHosts`，`AcceptAny` 只给连本机测试服务器的测试用。没通过在认证之前就中止（`Error::HostKey`），界面收到 `HostKeyError` 后由 `session-manager.ts` 的 `resolveHostKey` 弹框，用户接受就记下再重连。记录是 OpenSSH known_hosts 格式的文本：桌面端存保险箱条目 `known_hosts`，网页端存浏览器本地存储 `evershell.knownHosts`，连接时整段传给内核（`crates/ssh-core/src/known_hosts.rs` 校验，不用 russh 自带的，原因见 [pitfalls.md](pitfalls.md#russh-自带的-known_hosts-不能用2026-10-18)）。用户选“只接受本次”时，这把密钥只在这次连接里有效（`trustOnce`），之后弹框要密码再重连也会带上，同一次连接不会问两遍主机密钥。
-- **不需要密码的服务器**：没存密码时先不带密码连（SSH 的 none 认证），通过了就不发密码；没通过就报“认证失败”，界面按这个开头认出来，由 `session-manager.ts` 弹框要密码再重连（带上上面的 `trustOnce`）。不发空密码，免得服务器的防暴力破解（比如 fail2ban）记一次失败。规格见 [docs/specs/none-auth.md](../specs/none-auth.md)。
+- **不需要密码的服务器**：没存密码时先不带密码连（SSH 的 none 认证），通过了就不发密码；没通过就报「认证失败：服务器要求输入密码」，界面按这句认出来（`core/connect.ts` 的 `needsPassword`），由 `session-manager.ts` 弹框要密码再重连（带上上面的 `trustOnce`）；一轮连接只问一次，输了密码还失败就报错停下，重连时再问。不发空密码，免得服务器的防暴力破解（比如 fail2ban）记一次失败。规格见 [docs/specs/none-auth.md](../specs/none-auth.md)。
+- **认证报错**（2026-11-24）：密码、私钥、验证码不对是 `Error::AuthFailed`，文字以「认证失败」开头；服务器不接受这种方式、或者通过一种后还要求我们给不了的（多重认证）是 `Error::AuthUnsupported`，文字不以「认证失败」开头。服务器在 none 那一步列出的可用方式里没有我们要用的，就直接报后一类，不白发一次密码。界面只在「认证失败：服务器要求输入密码」（不带密码试过）和 `Error::KeyNeedsPassword`「私钥已通过验证，服务器还要求输入密码」时弹密码框，验证码答错不弹。认证代码在 `crates/ssh-core/src/auth.rs`，各种情况的文字见 `crates/ssh-core/tests/shell.rs` 里认证、键盘交互那两组测试。
+- **二次验证（键盘交互认证）**（2026-11-24）：服务器不接受密码认证、只接受键盘交互时，或者通过一步后还要键盘交互时走它。像登录密码的提示（只有一个、不回显、含 password 或「密码」、不是一次性密码）用保存的密码自动回答一次，其余经 `ConnectConfig.prompter`（一条通道）交给界面问：桌面端在 `ssh_connect` 的 Channel 上推 `{ kbd: { id, request } }`，界面用 `ssh_auth_answer` 回答；网页端是 `WebSession.connect` 最后一个参数（JS 函数，返回 Promise）。服务器给的提示先清理再显示，回答不保存、不进日志、用完清零。流程和取舍见 [keyboard-interactive.md](../specs/keyboard-interactive.md)。
+- **终端类型、字符编码**（2026-11-24）：按连接“高级”页的设置，`session-manager.ts` 每次连接时从连接清单里现取（`core/connect.ts` 的 `connectSettings` 只认下拉框里的值）。编码转换在内核 `crates/ssh-core/src/charset.rs`（`Connection::open_shell_with`），界面那头永远是 UTF-8；文件名、执行命令的输出不转换（[advanced-options.md](../specs/advanced-options.md)）。
 - **SFTP 上传不毁原文件**：照 WinSCP 的做法，先写同目录的 `<文件名>.evershell-part`，写完 fsync，再用 `posix-rename` 盖过目标；服务器不支持 `posix-rename` 时先删目标再改名（中间有一小段时间目标不存在）。目标是符号链接、临时文件建不出来、或者保不住原文件的所有者时，退回直接覆盖。代码在 `crates/ssh-core/src/sftp.rs` 的 `upload`。
 - **CSP**：在 `apps/desktop/src-tauri/tauri.conf.json` 的 `app.security`，为什么放行内联样式见 [pitfalls.md](pitfalls.md#开了-csp-以后-xtermjs-的样式会被拦2026-10-18)。改 CSP 只在打包出来的应用里生效，验法也在那一条里。
 
@@ -103,7 +112,10 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 主机密钥校验 | 校验在 `crates/ssh-core/src/known_hosts.rs`；记录存取在 `packages/ui/src/core/known-hosts.ts`；确认框是 `components/common/Dialogs.tsx` 的 `HostKeyDialog` | `grep -rn --exclude-dir={node_modules,dist,target} "HostKeyProblem" crates apps packages` |
 | 心跳、断线原因 | `crates/ssh-core/src/lib.rs` 的 `ConnectConfig` 和 `Client::disconnected` | |
 | 终端回压 | `crates/ssh-core/src/flow.rs` + `packages/ui/src/core/output-ack.ts` | |
-| 连接参数（超时、心跳、算法） | 内核 `crates/ssh-core/src/lib.rs` 的 `ConnectConfig`（心跳默认 15 秒 × 3）和 `Connection::connect`；网页端在 `crates/ssh-wasm` 里开 WebSocket。连接超时还没设；界面“高级”里的心跳间隔只保存、不生效 | `grep -rnE "ConnectConfig|timeout|keepalive" crates/ssh-core/src` |
+| 连接参数（超时、心跳、算法） | 内核 `crates/ssh-core/src/lib.rs` 的 `ConnectConfig`（心跳默认 15 秒 × 3，握手、认证的时限）和 `Connection::connect`；TCP 和每个地址的时限在 `crates/ssh-core/src/net.rs`；网页端在 `crates/ssh-wasm` 里开 WebSocket。界面“高级”页的心跳、终端类型、编码经 `core/connect.ts` 的 `connectSettings` 进连接参数；跳板机、代理只保存、不生效 | `grep -rnE "ConnectConfig|timeout|keepalive" crates/ssh-core/src` |
+| 报错文字（中文说明） | 连接、SSH 协议、本机读写的错误翻译在 `crates/ssh-core/src/text.rs`；认证的在 `auth.rs`；服务器给的文字先过 `text::untrusted`（日志、报错）或 `text::untrusted_multiline`（二次验证的提示） | `grep -rn "fn describe_" crates/ssh-core/src` |
+| 二次验证（键盘交互认证） | 内核 `crates/ssh-core/src/auth.rs`；桌面端转交提问在 `apps/desktop/src-tauri/src/session.rs` 的 `forward_questions`；界面的弹框是 `Dialogs.tsx` 的 `VerifyDialog`，接线在 `session-manager.ts` 的 `setKeyboardInteractivePrompt`；假后端的主机名含 `otp` 能触发 | `grep -rln --exclude-dir={node_modules,dist,target} "KeyboardInteractive" crates apps packages` |
+| 终端的字符编码 | `crates/ssh-core/src/charset.rs`（`encoding_rs`） | |
 | 导入导出 | `packages/ui/src/core/importers/<来源>.ts`，样例在 `__fixtures__`，测试在 `__tests__`；一键导入查的默认位置在 `apps/desktop/src-tauri/src/local_import.rs` | 新来源照现有的抄一份，补样例和测试；有固定配置位置的，在位置表里加一行 |
 | 窗口大小、标题栏、红绿灯 | `apps/desktop/src-tauri/tauri.macos.conf.json`（Mac 专属）、`tauri.conf.json`（共用）；编辑器、连接管理器这两个独立窗口是 Rust 建的，在 `apps/desktop/src-tauri/src/windows.rs`；前端按窗口标签决定显示哪个界面（`apps/desktop/src/main.tsx`） | |
 | 窗口权限（拖动等） | `apps/desktop/src-tauri/capabilities/` 下一个窗口一份：`default.json` 是主窗口，`editor.json` 是编辑窗口，`manager.json` 是连接管理器 | |
@@ -131,6 +143,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 ## 约定
 
 - 弹窗、确认框用 `packages/ui/src/components/common/Dialogs.tsx`，菜单用 `Menu.tsx`，分段控件用 `Segmented.tsx`，图标在 `Icons.tsx`。新做之前先看这里有没有。
+- 模态窗都用 `Modal.tsx`，它打开时登记在 `core/modal-stack.ts`：有模态窗开着时，关闭标签的快捷键改为关掉最上面的模态窗（同 Esc），新建标签、搜索、连接管理器、切标签、复制会话的快捷键不作用于后面的标签；新显示的终端不抢焦点（不然密码框里输的字会进终端），模态窗全部关掉后焦点没处去时还给当前终端。不经过 `Modal.tsx` 做的模态窗没有这些保护。
 - 按钮的悬停说明写在 `data-tip` 上（`Tooltip.tsx` 负责显示），不要用 `title`，原因见 [pitfalls.md](pitfalls.md#系统的-title-悬停提示在-mac-桌面端靠不住2026-10-23)。
 - 注释和界面文字用中文；注释只写“为什么”，不复述代码在做什么。
 - 生成的文件不手改：`crates/ssh-wasm/pkg/` 下除了 `package.json` 都是 `scripts/build-wasm.sh` 生成的。

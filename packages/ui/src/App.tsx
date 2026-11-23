@@ -24,17 +24,28 @@ import { MonitorSidebar } from './components/sidebar/MonitorSidebar';
 import { StatusBar } from './components/StatusBar';
 import { SyncDialog } from './components/sync/SyncDialog';
 import { TabBar } from './components/TabBar';
-import { askServerPassword, resolveAuth } from './core/connect';
+import { askServerPassword, describeTarget, resolveAuth } from './core/connect';
 import { KeyLibrary, migrateServerKeys } from './core/key-library';
-import { getServer, hostsStore, touchServerConnected, type ServerRecord } from './core/hosts-store';
+import {
+  getServer,
+  hostsStore,
+  migrateKeepAliveDefault,
+  purgeExpiredTrash,
+  touchServerConnected,
+  TRASH_PURGE_INTERVAL_MS,
+  type ServerRecord,
+} from './core/hosts-store';
 import { exportConnections } from './core/importers/export';
 import { parentPath } from './core/paths';
 import { ManagerLink } from './core/manager-link';
+import { closeTopModal, hasOpenModal, onModalsClosed } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
 import { SessionManager, type SessionInfo, type TerminalLook } from './core/session-manager';
-import { isAppShortcut, shortcutLabel } from './core/platform';
+import { duplicateSessionLabel, isAppShortcut, shortcutLabel, tabKeyAction } from './core/platform';
+import { closeConfirm, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
 import { appearanceClass, appearanceMode, sidebarOpen, useEffectiveScheme } from './core/settings';
+import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
 import { useStore } from './core/store';
 import { startSync, syncUnavailableReason } from './core/sync';
 import { resolveScheme, tabNeedsEdge, terminalAppearance, terminalBgImage, toXtermTheme } from './core/terminal-appearance';
@@ -42,6 +53,14 @@ import type { SshBackend } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
 const FloatingEditor = lazy(() => import('./components/editor/FloatingEditor'));
+
+/** 本地存储写不进去时弹框的正文；占空间最多的通常是终端背景图片，有的话提示先清除 */
+function storageFailureText(kind: StorageFailureKind, hasBgImage: boolean): string {
+  if (kind === 'unavailable') return '本机存储不可用，最近的修改尚未保存，重启后将丢失。';
+  return hasBgImage
+    ? '本机存储空间不足，最近的修改尚未保存，重启后将丢失。请在「终端外观」中清除背景图片后重试。'
+    : '本机存储空间不足，最近的修改尚未保存，重启后将丢失。';
+}
 
 /** 界面现在的底色，新开的独立窗口先铺上它，深色模式下不会先白一下（见 WindowLink.open） */
 function contentColor(): string | undefined {
@@ -91,9 +110,40 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   const keyLibrary = useMemo(() => KeyLibrary.of(backend), [backend]);
   // 以前跟着服务器存的私钥搬进私钥库（docs/specs/key-library.md），只在主窗口跑
   useEffect(() => void migrateServerKeys(keyLibrary, backend.secrets), [keyLibrary, backend]);
+  // 心跳默认值 30 → 15 秒，已保存的旧默认值一并改（core/hosts-store.ts），每台设备只跑一次
+  useEffect(() => void migrateKeepAliveDefault(), []);
+  // 回收站里满 30 天的服务器：删掉它保存的密码、私钥（docs/handbook/data.md）。连接管理器打开时也会跑，重复跑没关系
+  useEffect(() => {
+    const run = () => void purgeExpiredTrash(backend.secrets).catch(() => {});
+    run();
+    const timer = setInterval(run, TRASH_PURGE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [backend]);
   useEffect(() => manager.applyLook(look), [manager, look]);
   useEffect(() => manager.setHostKeyPrompt((problem) => dialogs.hostKey(problem)), [manager, dialogs]);
   useEffect(() => manager.setPasswordPrompt((target) => askServerPassword(target, backend.secrets, dialogs)), [manager, backend, dialogs]);
+  useEffect(
+    () => manager.setKeyboardInteractivePrompt((target, request, signal) => dialogs.keyboardInteractive({ where: describeTarget(target), request, signal })),
+    [manager, dialogs],
+  );
+  // 模态窗开着时新显示的终端不抢焦点（core/modal-stack.ts）；全部关掉后焦点没处去了，就还给当前终端
+  useEffect(
+    () =>
+      onModalsClosed(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) manager.focusActive();
+      }),
+    [manager],
+  );
+  // 本地存储写不进去时说一声：没写进去的修改只在内存里，重启后就没了。同一种失败只说一次
+  useEffect(() => {
+    const told = new Set<string>();
+    return onStorageWriteFailure((f) => {
+      if (told.has(f.kind)) return;
+      told.add(f.kind);
+      void dialogs.alert('无法保存设置', storageFailureText(f.kind, terminalBgImage.get() !== null));
+    });
+  }, [dialogs]);
   // 云同步只在主窗口跑（docs/specs/sync.md），其他窗口改的数据经 store-sync 传过来
   useEffect(() => startSync(backend), [backend]);
   const [syncOpen, setSyncOpen] = useState(false);
@@ -116,6 +166,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         },
         () => (backend.editorWindow ? backend.editorWindow.open(contentColor()) : setFloatingEditor(true)),
         (sid, path) => manager.getFiles(sid)?.refreshIfShowing(parentPath(path) ?? '/'),
+        manager,
       ),
     [backend, manager, editorPorts],
   );
@@ -217,37 +268,116 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     [managerLink],
   );
 
-  /** 重连：按连接管理器里的最新设置连（用齿轮改过的这时生效）；记录已经删了就照上次的连 */
+  /**
+   * 重连：按连接管理器里的最新设置连（用齿轮改过的这时生效）；记录已经删了就照上次的连。
+   * restart：连着的先断开再连（标签右键菜单的「重新连接」），认证信息凑齐了才断，取消选私钥时连接照旧
+   */
   const reconnect = useCallback(
-    async (s: SessionInfo) => {
+    async (s: SessionInfo, restart = false) => {
       const server = getServer(hostsStore.get(), s.serverId);
-      if (!server || server.deletedAt) return manager.reconnect(s.id);
+      if (!server || server.deletedAt) {
+        if (restart) manager.disconnect(s.id);
+        return manager.reconnect(s.id);
+      }
       const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
       if (!auth) return;
+      if (restart) manager.disconnect(s.id);
       manager.reconnect(s.id, { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth });
     },
     [backend, manager, dialogs, keyLibrary],
   );
+  // 断线后在终端里按回车键：和点命令栏的闪电一样走上面的重连
+  useEffect(() => manager.setReconnectRequest(reconnect), [manager, reconnect]);
 
   const openFind = useCallback((id: string) => setFind((f) => ({ id, seq: (f?.seq ?? 0) + 1 })), []);
 
-  const closeTab = useCallback(
-    async (id: string) => {
-      const tab = manager.getSnapshot().tabs.find((t) => t.id === id);
-      if (tab && !tab.info && tab.session?.status === 'connected') {
-        const ok = await dialogs.confirm({ title: '关闭会话', message: `${tab.session.name} 仍在连接中，确定要关闭吗？`, okText: '关闭' });
-        if (!ok) return;
-      }
-      manager.closeTab(id);
+  /**
+   * 关掉几个标签。其中有连着的会话、或编辑器里有这些会话没保存的文件时，先问一次（文字见 core/tab-list.ts 的 closeConfirm）：
+   * 关掉会话后，没保存的文件要重新连上那台服务器才能存回去。keep：要关的里面有选中的标签时，改选它（右键单击的那个）
+   */
+  const closeTabs = useCallback(
+    async (ids: readonly string[], keep: string | null = null) => {
+      const sessions = manager
+        .getSnapshot()
+        .tabs.filter((t) => ids.includes(t.id) && !t.info)
+        .flatMap((t) => (t.session ? [t.session] : []));
+      const ask = closeConfirm(
+        sessions.map((s) => ({ name: s.name, connected: s.status === 'connected', unsaved: remoteEdit.unsavedIn(s.id) })),
+      );
+      if (ask && !(await dialogs.confirm({ ...ask, okText: '关闭' }))) return;
+      // 编辑器里这些会话打开的文件改按服务器找连接，同一台服务器重新连上就能接着保存
+      for (const s of sessions) remoteEdit.releaseSession(s, manager);
+      // 先选中留下的那个，免得一个个关的时候选中跳到别处、把别的收起的组展开
+      const activeId = manager.getSnapshot().activeId;
+      if (keep && activeId && ids.includes(activeId)) manager.activate(keep);
+      for (const id of ids) manager.closeTab(id);
     },
-    [manager, dialogs],
+    [manager, dialogs, remoteEdit],
+  );
+  const closeTab = useCallback((id: string) => closeTabs([id]), [closeTabs]);
+  /** 右键菜单的「关闭其他标签」「关闭右侧标签」 */
+  const closeTabsFrom = useCallback(
+    (id: string, scope: CloseScope) => void closeTabs(tabsToClose(manager.getSnapshot().tabs, id, scope), id),
+    [manager, closeTabs],
   );
 
-  // 快捷键：连接管理器、新标签页、关闭标签，按键见 core/platform.ts（浏览器里后两个可能被浏览器自己接管）
+  /**
+   * 复制会话：在原标签右边新开一个标签，再连一次同一台服务器。保存过的服务器照连接管理器里的设置重新凑认证信息
+   * （没存密码照常问）；快速连接、服务器已删除的照这个标签现有的连接参数
+   */
+  const duplicateSession = useCallback(
+    async (sessionId: string) => {
+      const s = manager.getSnapshot().tabs.find((t) => !t.info && t.session?.id === sessionId)?.session;
+      if (!s) return;
+      const server = getServer(hostsStore.get(), s.serverId);
+      if (!server || server.deletedAt) {
+        manager.duplicateSession(s.id);
+        return;
+      }
+      const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
+      if (!auth) return;
+      manager.duplicateSession(s.id, { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth });
+      pushRecent(server.id);
+      touchServerConnected(server.id);
+    },
+    [backend, manager, dialogs, keyLibrary],
+  );
+  /** 选中的是会话标签（不是信息页、新标签页）时它的会话 id：≡ 菜单的「复制当前会话」、快捷键用 */
+  const activeSessionTab = active && !active.info ? (active.session?.id ?? null) : null;
+
+  // 快捷键：连接管理器、新标签页、关闭标签、搜索、切标签、复制会话，按键见 core/platform.ts
+  // （浏览器里 ⌘T、⌘W、⌘ 数字这些可能被浏览器自己接管）
+  // ⌘W 问“确定要关闭吗”还没答时，连按的那几下不再问一遍（确认框弹出来之前就按了第二下）
+  const closingByKey = useRef(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // 浮动编辑器里的 ⌘W、⌘F 归编辑器
       if ((e.target as HTMLElement | null)?.closest?.('.ed-float')) return;
+      const tabKey = tabKeyAction(e);
+      // 模态窗开着时不作用于后面的标签：⌘W 关掉最上面的模态窗（和按 Esc 一样），其余几个不做事
+      if (hasOpenModal()) {
+        if (isAppShortcut(e, 'w')) {
+          e.preventDefault();
+          closeTopModal();
+        } else if (isAppShortcut(e, 'o') || isAppShortcut(e, 't') || isAppShortcut(e, 'f') || tabKey) {
+          e.preventDefault();
+        }
+        return;
+      }
+      if (tabKey) {
+        // 不再交给终端：xterm 不看 preventDefault，Ctrl+3、Ctrl+Tab 这些会照样发给服务器
+        e.preventDefault();
+        e.stopPropagation();
+        const { tabs, activeId, groups } = manager.getSnapshot();
+        if (tabKey.kind === 'duplicate') {
+          const tab = tabs.find((t) => t.id === activeId);
+          if (tab?.session && !tab.info) void duplicateSession(tab.session.id);
+          return;
+        }
+        const id = tabKey.kind === 'nth' ? numberedTab(tabs, groups, tabKey.n) : relativeTab(tabs, groups, activeId, tabKey.kind === 'next' ? 1 : -1);
+        if (id) manager.activate(id);
+        return;
+      }
       if (isAppShortcut(e, 'o')) {
         e.preventDefault();
         openManager();
@@ -258,7 +388,11 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         const id = manager.getSnapshot().activeId;
         if (id) {
           e.preventDefault();
-          void closeTab(id);
+          if (closingByKey.current) return;
+          closingByKey.current = true;
+          void closeTab(id).finally(() => {
+            closingByKey.current = false;
+          });
         }
       } else if (isAppShortcut(e, 'f')) {
         const { tabs, activeId } = manager.getSnapshot();
@@ -271,11 +405,19 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [manager, closeTab, openFind, openManager]);
+  }, [manager, closeTab, openFind, openManager, duplicateSession]);
 
   const menuItems: MenuItem[] = [
     { label: '连接管理器…', hint: shortcutLabel('o'), onSelect: () => openManager() },
     { label: '新标签页', hint: shortcutLabel('t'), onSelect: () => manager.openNewTab() },
+    {
+      label: '复制当前会话',
+      hint: duplicateSessionLabel(),
+      disabled: !activeSessionTab,
+      onSelect: () => {
+        if (activeSessionTab) void duplicateSession(activeSessionTab);
+      },
+    },
     { type: 'separator' },
     {
       label: '导入连接…',
@@ -330,6 +472,12 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
             groups={groups}
             onSelect={(id) => manager.activate(id)}
             onClose={(id) => void closeTab(id)}
+            onCloseTabs={closeTabsFrom}
+            onDuplicate={(id) => void duplicateSession(id)}
+            onReconnect={(id) => {
+              const s = tabs.find((t) => !t.info && t.session?.id === id)?.session;
+              if (s) void reconnect(s, true);
+            }}
             onToggleGroup={(id) => manager.toggleGroup(id)}
             onNewTab={() => manager.openNewTab()}
             onOpenManager={() => openManager()}

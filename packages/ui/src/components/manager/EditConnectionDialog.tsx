@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { isAuthFailure, isBlankPassword, secretKeys } from '../../core/connect';
+import { connectSettings, describeTarget, ENCODINGS, isBlankPassword, needsPassword, secretKeys, TERM_TYPES } from '../../core/connect';
+import { cleanRequest } from '../../core/keyboard-interactive';
 import { describeKey, findKey, KeyLibrary, keysStore } from '../../core/key-library';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce } from '../../core/known-hosts';
 import {
   addServer,
   DEFAULT_ADVANCED,
   folderOptions,
+  HOSTS_READ_ONLY_HINT,
   hostsStore,
   updateServer,
   type AdvancedOptions,
@@ -95,7 +97,7 @@ interface Props {
   onSaved(id: string): void;
 }
 
-/** 新建 / 编辑连接：常规、高级、端口转发三页。高级和端口转发只保存，暂未生效 */
+/** 新建 / 编辑连接：常规、高级、端口转发三页。高级页的跳板机、代理和端口转发只保存，暂未生效 */
 export function EditConnectionDialog({ backend, target, onClose, onSaved }: Props) {
   const data = useStore(hostsStore);
   const [page, setPage] = useState<Page>('general');
@@ -166,30 +168,55 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
     return null;
   };
 
+  /** 私钥之后服务器还要的密码（多重认证），连接时记住过的话在这台服务器的密码条目里 */
+  const withSavedPassword = async (auth: AuthConfig, serverId: string | null): Promise<AuthConfig> => {
+    if (auth.type !== 'key' || !serverId || !secrets.available) return auth;
+    const password = await secrets.get(secretKeys.password(serverId)).catch(() => null);
+    return password ? { ...auth, password } : auth;
+  };
+
   const runTest = async () => {
     const err = validate();
     if (err) {
       setError(err);
       return;
     }
-    const auth = await buildAuth(editing?.id ?? null);
-    if (!auth) {
+    const built = await buildAuth(editing?.id ?? null);
+    if (!built) {
       setError(library.available ? '请先选择私钥' : '请选择私钥后再测试');
       return;
     }
+    const auth = await withSavedPassword(built, editing?.id ?? null);
     setTest({ kind: 'running' });
     const store = new KnownHostsStore(backend.secrets);
     let trustOnce = '';
+    const target = { host: form.host.trim(), port: portNumber, user: form.user.trim() };
     // 主机密钥没通过时和正式连接一样弹“安全警告”，按决定记下后再试；最多问两次（第一次连接、密钥又变了）
     for (let attempt = 0; attempt < 3; attempt++) {
       const started = performance.now();
+      // 二次验证的弹框：这次测试结束时跟着关掉。等用户输入的时间不算进显示的耗时
+      const asking = new AbortController();
+      let waited = 0;
       try {
         const knownHosts = withTrustOnce(await store.load(), trustOnce);
         const session = await backend.connect(
-          { host: form.host.trim(), port: portNumber, user: form.user.trim(), auth, cols: 80, rows: 24, knownHosts },
+          {
+            ...target,
+            auth,
+            cols: 80,
+            rows: 24,
+            knownHosts,
+            ...connectSettings(form.advanced),
+            onKeyboardInteractive: async (req) => {
+              const asked = performance.now();
+              const answers = await dialogs.keyboardInteractive({ where: describeTarget(target), request: cleanRequest(req), signal: asking.signal });
+              waited += performance.now() - asked;
+              return answers;
+            },
+          },
           { onData() {}, onExit() {} },
         );
-        const ms = Math.round(performance.now() - started);
+        const ms = Math.round(performance.now() - started - waited);
         setTest({ kind: 'ok', ms, fingerprint: session.hostKeyFingerprint });
         session.close();
         return;
@@ -206,13 +233,19 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
           return;
         }
         const message = e instanceof Error ? e.message : String(e);
-        setTest({ kind: 'fail', message: isBlankPassword(auth) && isAuthFailure(message) ? '服务器要求密码验证，请填写密码后再测试' : message });
+        setTest({ kind: 'fail', message: isBlankPassword(auth) && needsPassword(message) ? '服务器要求密码验证，请填写密码后再测试' : message });
         return;
+      } finally {
+        asking.abort();
       }
     }
   };
 
   const save = async () => {
+    if (hostsStore.readOnly) {
+      setError(`无法保存：${HOSTS_READ_ONLY_HINT}`);
+      return;
+    }
     const err = validate();
     if (err) {
       setError(err);
@@ -253,7 +286,8 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
             await secrets.remove(secretKeys.privateKey(id));
             await secrets.remove(secretKeys.passphrase(id));
           }
-          await secrets.remove(secretKeys.password(id));
+          // 一直用私钥的：存着的密码是“私钥之后服务器还要的密码”（多重认证），留着；从密码改成私钥的，旧密码删掉
+          if (editing?.auth !== 'key') await secrets.remove(secretKeys.password(id));
         }
       } catch {
         // 保险箱写入失败不影响保存连接本身
@@ -264,6 +298,7 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
   };
 
   const title = editing ? `编辑连接 · ${editing.name}` : '新建连接';
+  const pageClass = (p: Page) => (p === page ? 'edit__page' : 'edit__page edit__page--off');
   const otherServers = data.servers.filter((s) => !s.deletedAt && s.id !== editing?.id);
 
   return (
@@ -282,8 +317,9 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
         />
       </div>
 
+      {/* 三页都渲染、叠在同一格里，只显示当前页：弹窗高度取三页中最高的，切页签时大小、位置都不变 */}
       <div className="edit__body">
-        {page === 'general' && (
+        <div className={pageClass('general')} role="tabpanel" aria-label="常规" inert={page !== 'general'}>
           <div className="form form--plain">
             <label htmlFor="e-name" className="lbl">
               名称
@@ -370,7 +406,7 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
                     </button>
                   </div>
                   <span className="muted">
-                    {!chosenKey && form.keyLabel ? `原私钥文件为 ${form.keyLabel}，请将其导入后选择` : '私钥和口令加密保存在本机，其他服务器也可选用同一私钥'}
+                    {!chosenKey && form.keyLabel ? `原私钥为 ${form.keyLabel}，请导入该私钥后选择` : '私钥和口令加密保存在本机，其他服务器也可选用同一私钥'}
                   </span>
                 </div>
               </>
@@ -403,11 +439,10 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
               </>
             )}
           </div>
-        )}
+        </div>
 
-        {page === 'advanced' && (
+        <div className={pageClass('advanced')} role="tabpanel" aria-label="高级" inert={page !== 'advanced'}>
           <div className="form form--plain form--wide">
-            <span className="edit__pending">本页设置会保存，但暂未生效</span>
             <label htmlFor="e-jump" className="lbl">
               跳板机
             </label>
@@ -457,6 +492,8 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
                 </>
               )}
             </div>
+            <span className="edit__pending">跳板机和代理设置会保存，但暂未生效</span>
+            <span className="edit__rule" />
             <label htmlFor="e-alive" className="lbl">
               心跳间隔
             </label>
@@ -474,22 +511,24 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
               字符编码
             </label>
             <select id="e-enc" className="field edit__select edit__select--narrow" value={form.advanced.encoding} onChange={(e) => patch({ advanced: { ...form.advanced, encoding: e.target.value } })}>
-              <option>UTF-8</option>
-              <option>GBK</option>
-              <option>Big5</option>
+              {ENCODINGS.map((e) => (
+                <option key={e}>{e}</option>
+              ))}
             </select>
             <label htmlFor="e-term" className="lbl">
               终端类型
             </label>
             <select id="e-term" className="field edit__select" value={form.advanced.termType} onChange={(e) => patch({ advanced: { ...form.advanced, termType: e.target.value } })}>
-              <option>xterm-256color</option>
-              <option>xterm</option>
-              <option>vt100</option>
+              {TERM_TYPES.map((t) => (
+                <option key={t}>{t}</option>
+              ))}
             </select>
           </div>
-        )}
+        </div>
 
-        {page === 'forward' && <ForwardPage rules={form.forwards} onChange={(forwards) => patch({ forwards })} />}
+        <div className={pageClass('forward')} role="tabpanel" aria-label="端口转发" inert={page !== 'forward'}>
+          <ForwardPage rules={form.forwards} onChange={(forwards) => patch({ forwards })} />
+        </div>
       </div>
 
       <div className="edit__foot">

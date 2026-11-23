@@ -129,16 +129,25 @@ export function mergeImport(data: HostsData, result: ImportResult, opts: MergeOp
   const toAdd: ImportedServer[] = [];
   /** 导入 id → 最终落到的记录 id（新建、覆盖或跳过时的现有记录），用来换算跳板机引用 */
   const realServerId = new Map<string, string>();
+  /**
+   * 跳板机要换算的记录：真正新增或被覆盖、且导入文件里写了跳板机的。
+   * 记录 id → 导入结果里的跳板机 id，和换算不出来时用的值（新增的为空，覆盖的保留原来的）
+   */
+  const jumpRefs = new Map<string, { ref: string; fallback: string | null }>();
+  const importedJump = (s: ImportedServer) => (typeof s.advanced?.jumpServerId === 'string' ? s.advanced.jumpServerId : null);
   for (const s of result.servers) {
     if (!opts.selected.has(s.id)) continue;
     const dup = duplicates.get(s.id);
     if (dup && opts.policy === 'skip') {
+      // 跳过的现有记录一个字段都不动，跳板机也不动
       realServerId.set(s.id, dup.id);
       skipped++;
       continue;
     }
     if (dup && opts.policy === 'overwrite') {
       realServerId.set(s.id, dup.id);
+      const jump = importedJump(s);
+      if (jump) jumpRefs.set(dup.id, { ref: jump, fallback: dup.advanced.jumpServerId });
       const idx = servers.findIndex((e) => e.id === dup.id);
       servers[idx] = {
         ...dup,
@@ -198,17 +207,20 @@ export function mergeImport(data: HostsData, result: ImportResult, opts: MergeOp
     const record = toRecord(s, materialize(s.parentId), now);
     servers.push(record);
     realServerId.set(s.id, record.id);
+    const jump = importedJump(s);
+    if (jump) jumpRefs.set(record.id, { ref: jump, fallback: null });
     if (s.password !== null) passwords.push({ serverId: record.id, password: s.password });
     added++;
   }
 
-  // 跳板机引用指向的是导入结果里的本地 id，换成真正的 id；指不到的清掉
-  const touched = new Set(realServerId.values());
+  // 导入文件里的跳板机引用是导入结果里的本地 id，换成真正的 id（指向被跳过、被覆盖的也算，落到那条现有记录）。
+  // 换算不出来（跳板机没选中）的：新增的清空，覆盖的保留原来的。
+  // 被跳过的现有记录、导入文件没写跳板机的不在 jumpRefs 里，跳板机保持不变
   for (let i = 0; i < servers.length; i++) {
     const s = servers[i]!;
-    const jump = s.advanced.jumpServerId;
-    if (!touched.has(s.id) || !jump || servers.some((e) => e.id === jump && !touched.has(e.id))) continue;
-    servers[i] = { ...s, advanced: { ...s.advanced, jumpServerId: realServerId.get(jump) ?? null } };
+    const jump = jumpRefs.get(s.id);
+    if (jump === undefined) continue;
+    servers[i] = { ...s, advanced: { ...s.advanced, jumpServerId: realServerId.get(jump.ref) ?? jump.fallback } };
   }
 
   return { data: { version: 1, folders, servers }, added, folders: createdFolders, overwritten, skipped, passwords };

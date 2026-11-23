@@ -2,10 +2,18 @@ import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from
 import {
   addFolder,
   getServer,
+  HOSTS_READ_ONLY_HINT,
+  HOSTS_READ_ONLY_MESSAGE,
   hostsStore,
+  isTrashExpired,
+  purgeExpiredTrash,
   renameFolder,
   setFolderDeleted,
   setServerDeleted,
+  TRASH_PURGE_INTERVAL_MS,
+  TRASH_RETENTION_DAYS,
+  trashDaysLeft,
+  visibleServerCount,
   type FolderRecord,
   type ServerRecord,
 } from '../../core/hosts-store';
@@ -89,18 +97,34 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   useEffect(() => {
     if (importSeq > 0) setImportOpen(true);
   }, [importSeq]);
+  /** 判断回收站是否到期用的时间，和清理一起每小时更新 */
+  const [now, setNow] = useState(() => Date.now());
+  const secrets = backend.secrets;
+  // 打开时和之后每小时清理一次回收站：满 30 天的不再列出，保存的机密删掉
+  useEffect(() => {
+    const run = () => {
+      setNow(Date.now());
+      void purgeExpiredTrash(secrets).catch(() => {});
+    };
+    run();
+    const timer = setInterval(run, TRASH_PURGE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [secrets]);
+  /** 连接清单是更新版本写的：只能看，不能改 */
+  const readOnly = hostsStore.readOnly;
 
   const query = q.trim().toLowerCase();
   const filtering = query !== '' || kind !== 'all';
 
   const rows = useMemo(() => {
+    // 回收站里满 30 天的不再列出
     const matches = (s: ServerRecord) => {
-      if (s.deletedAt && !showDeleted) return false;
+      if (s.deletedAt && (!showDeleted || isTrashExpired(s, now))) return false;
       if (kind !== 'all' && s.proto !== kind) return false;
       if (!query) return true;
       return `${s.name} ${s.host} ${s.note} ${s.user}`.toLowerCase().includes(query);
     };
-    const folderVisible = (f: FolderRecord) => !f.deletedAt || showDeleted;
+    const folderVisible = (f: FolderRecord) => !f.deletedAt || (showDeleted && !isTrashExpired(f, now));
     const countIn = (fid: string): number => {
       let c = data.servers.filter((s) => s.parentId === fid && matches(s)).length;
       for (const f of data.folders) if (f.parentId === fid && folderVisible(f)) c += countIn(f.id);
@@ -125,7 +149,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
     };
     walk(null, 0);
     return out;
-  }, [data, open, query, kind, showDeleted, filtering]);
+  }, [data, open, query, kind, showDeleted, filtering, now]);
 
   // 看得见的行的顺序，Shift 选段、方向键按它走；折叠、搜索后看不见的项不再算选中
   const order = useMemo(() => rows.map(idOf), [rows]);
@@ -141,7 +165,21 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   const selectedFolderId = focusRow ? (focusRow.kind === 'folder' ? focusRow.folder.id : focusRow.server.parentId) : null;
   const connectable = selectedRows.flatMap((r) => (r.kind === 'server' && !r.server.deletedAt ? [r.server] : []));
   const allDeleted = selectedRows.length > 0 && selectedRows.every(isDeleted);
-  const visibleCount = data.servers.filter((s) => !s.deletedAt).length;
+  // 和不勾「显示已删除」时列出的一致：上级文件夹还在回收站里的不算
+  const visibleCount = visibleServerCount(data);
+
+  /** 只读时拦下修改，说明原因；返回 true 表示拦下了 */
+  const blockedByReadOnly = (): boolean => {
+    if (!hostsStore.readOnly) return false;
+    void dialogs.alert('无法修改连接', HOSTS_READ_ONLY_MESSAGE);
+    return true;
+  };
+  const newConnection = (parentId: string | null) => {
+    if (!blockedByReadOnly()) setEdit({ mode: 'new', parentId });
+  };
+  const openImportDialog = () => {
+    if (!blockedByReadOnly()) setImportOpen(true);
+  };
 
   const toggleFolder = (id: string) => openFolders.set((o) => ({ ...o, [id]: !o[id] }));
   /** 连接一台或几台；几台时按列表顺序一台一台连，要密码的依次弹框 */
@@ -156,6 +194,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
 
   /** 删除或恢复几项，已经是那个状态的跳过 */
   const setRowsDeleted = (targets: Row[], deleted: boolean) => {
+    if (targets.length === 0 || blockedByReadOnly()) return;
     for (const r of targets) {
       if (isDeleted(r) === deleted) continue;
       if (r.kind === 'server') setServerDeleted(r.server.id, deleted);
@@ -164,6 +203,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   };
 
   const newFolder = async () => {
+    if (blockedByReadOnly()) return;
     const name = await dialogs.prompt({ title: '新建文件夹', label: '名称', initial: '新建文件夹', validate: (v) => (v.trim() ? null : '名称不能为空') });
     if (!name) return;
     const f = addFolder(name.trim(), selectedFolderId);
@@ -172,6 +212,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   };
 
   const rename = async (f: FolderRecord) => {
+    if (blockedByReadOnly()) return;
     const name = await dialogs.prompt({ title: '重命名文件夹', label: '名称', initial: f.name, okText: '重命名', validate: (v) => (v.trim() ? null : '名称不能为空') });
     if (name && name.trim() !== f.name) renameFolder(f.id, name.trim());
   };
@@ -204,18 +245,18 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
         { label: '编辑…', onSelect: () => setEdit({ mode: 'edit', server: s }) },
         { type: 'separator' },
         s.deletedAt
-          ? { label: '恢复', onSelect: () => setServerDeleted(s.id, false) }
-          : { label: '删除', danger: true, onSelect: () => setServerDeleted(s.id, true) },
+          ? { label: '恢复', onSelect: () => setRowsDeleted([row], false) }
+          : { label: '删除', danger: true, onSelect: () => setRowsDeleted([row], true) },
       ];
     }
     const f = row.folder;
     return [
-      { label: '在此新建连接…', onSelect: () => setEdit({ mode: 'new', parentId: f.id }) },
+      { label: '在此新建连接…', onSelect: () => newConnection(f.id) },
       { label: '重命名…', onSelect: () => void rename(f) },
       { type: 'separator' },
       f.deletedAt
-        ? { label: '恢复', onSelect: () => setFolderDeleted(f.id, false) }
-        : { label: '删除', danger: true, onSelect: () => setFolderDeleted(f.id, true) },
+        ? { label: '恢复', onSelect: () => setRowsDeleted([row], false) }
+        : { label: '删除', danger: true, onSelect: () => setRowsDeleted([row], true) },
     ];
   };
 
@@ -257,25 +298,36 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
     }
   };
 
-  const footHint = selServer
-    ? `已选中 ${selServer.name} · 双击连接`
-    : selFolder
-      ? `已选中文件夹 ${selFolder.name}`
-      : selectedRows.length > 1
-        ? `已选中 ${selectedRows.length} 项${connectable.length > 0 ? ` · 单击「连接」可连接其中 ${connectable.length} 台服务器` : ''}`
-        : `共 ${visibleCount} 台服务器 · 双击连接`;
+  /** 已删除的行上写还能保留几天 */
+  const deletedNote = (r: { deletedAt: number | null }) => {
+    const days = trashDaysLeft(r, now);
+    return days === null ? '（已删除）' : `（已删除，剩余 ${days} 天）`;
+  };
+  const footHint = readOnly
+    ? HOSTS_READ_ONLY_HINT
+    : selServer
+      ? selServer.deletedAt
+        ? `已选中 ${selServer.name}${deletedNote(selServer)}`
+        : `已选中 ${selServer.name} · 双击连接`
+      : selFolder
+        ? `已选中文件夹 ${selFolder.name}${selFolder.deletedAt ? deletedNote(selFolder) : ''}`
+        : selectedRows.length > 1
+          ? `已选中 ${selectedRows.length} 项${connectable.length > 0 ? ` · 单击「连接」可连接其中 ${connectable.length} 台服务器` : ''}`
+          : showDeleted
+            ? `共 ${visibleCount} 台服务器 · 已删除的项目保留 ${TRASH_RETENTION_DAYS} 天，到期后连同保存的密码一并删除`
+            : `共 ${visibleCount} 台服务器 · 双击连接`;
   const editTip = selServer || selFolder ? '编辑' : selectedRows.length > 1 ? '编辑（每次只能编辑一项）' : '编辑（请先选择一个连接或文件夹）';
   const deleteTip =
     selectedRows.length === 0
       ? '删除（请先选择一个连接或文件夹）'
       : allDeleted
         ? selectedRows.length > 1 ? `恢复所选 ${selectedRows.length} 项` : '恢复'
-        : `${selectedRows.length > 1 ? `删除所选 ${selectedRows.length} 项` : '删除'}（可在「显示已删除」中恢复）`;
+        : `${selectedRows.length > 1 ? `删除所选 ${selectedRows.length} 项` : '删除'}（${TRASH_RETENTION_DAYS} 天内可在「显示已删除」中恢复）`;
 
   return (
     <Frame window={frame === 'window'} onClose={onClose}>
       <div className="mgr__toolbar">
-        <button type="button" className="tb" data-tip="新建连接" aria-label="新建连接" onClick={() => setEdit({ mode: 'new', parentId: selectedFolderId })}>
+        <button type="button" className="tb" data-tip="新建连接" aria-label="新建连接" onClick={() => newConnection(selectedFolderId)}>
           <NewConnectionIcon size={18} />
         </button>
         <button type="button" className="tb" data-tip="新建文件夹" aria-label="新建文件夹" onClick={() => void newFolder()}>
@@ -316,7 +368,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
           <ExpandAllIcon size={16} />
         </button>
         <span className="mgr__sep" />
-        <button type="button" className="tb" data-tip="导入连接…" aria-label="导入连接" onClick={() => setImportOpen(true)}>
+        <button type="button" className="tb" data-tip="导入连接…" aria-label="导入连接" onClick={openImportDialog}>
           <ImportIcon size={16} />
         </button>
         <button
@@ -341,7 +393,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
             className="field mgr__search"
             type="search"
             value={q}
-            placeholder="搜索名称、主机、备注"
+            placeholder="搜索名称、主机、用户名、备注"
             autoComplete="off"
             spellCheck={false}
             onChange={(e) => setQ(e.target.value)}
@@ -379,7 +431,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
             <span>备注</span>
           </div>
           {rows.length === 0 ? (
-            <div className="empty">{data.servers.length === 0 && !filtering ? '暂无连接。单击左上角的「新建连接」添加服务器。' : '没有匹配的连接'}</div>
+            <div className="empty">{filtering ? '无匹配的连接' : '暂无连接。单击左上角的「新建连接」添加服务器。'}</div>
           ) : (
             rows.map((row) => {
               const id = idOf(row);
@@ -415,7 +467,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
                     {row.kind === 'folder' ? <FolderFillIcon size={16} /> : <ServerIcon size={16} fill="var(--server)" />}
                     <span className={`ellipsis${deleted ? ' mgr__strike' : ''}`}>
                       {row.kind === 'folder' ? row.folder.name : row.server.name}
-                      {deleted && '（已删除）'}
+                      {deleted && deletedNote(row.kind === 'folder' ? row.folder : row.server)}
                     </span>
                     {row.kind === 'folder' && <span className="muted mgr__count">{row.count} 台</span>}
                     {row.kind === 'server' && (

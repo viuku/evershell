@@ -6,12 +6,16 @@
 //! 一条 [`Connection`] 完成握手和认证后，可以在上面打开交互 shell、执行命令、
 //! 开 SFTP 会话和监控采样，它们各自走独立的 SSH channel，互不干扰。
 
+mod auth;
+mod charset;
 mod flow;
 pub mod keys;
 pub mod known_hosts;
 pub mod monitor;
+mod net;
 pub mod remote_cmd;
 pub mod sftp;
+mod text;
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -19,47 +23,106 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::client::{self, DisconnectReason, Handle, Msg};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, Preferred};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
+pub use auth::{KbdAnswers, KbdPrompt, KbdQuestion, KbdRequest, Prompter};
+pub use charset::{Charset, OutputDecoder};
 pub use flow::{OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, OutputAck};
 pub use known_hosts::{HostKey, KnownEntry};
 pub use monitor::{
     CpuDetail, CpuGroup, IfaceStat, MonitorDetail, MonitorHandle, MonitorSnapshot, ProcDetail, SocketRow, SocketTable,
     SystemInfo,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use net::connect_tcp;
 pub use sftp::{FileEntry, FileKind, PermScope, Sftp, TransferProgress};
+pub use text::{describe_local_io, untrusted};
 
+/// 错误的文字直接给用户看，都是中文；常见的英文原因翻成了说明，不常见的原文附在中文后面
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("SSH 错误：{0}")]
+    #[error("{}", text::describe_ssh(.0))]
     Ssh(#[from] russh::Error),
-    #[error("无法解析私钥：{0}")]
-    Key(#[from] russh::keys::Error),
-    /// 界面按开头的「认证失败」认出这种错误（packages/ui/src/core/connect.ts 的 isAuthFailure），改文案要一起改
-    #[error("认证失败：用户名、密码或私钥不正确")]
-    AuthFailed,
+    /// 私钥解不开：要口令、口令不对、认不出来、选成了公钥
+    #[error("无法使用私钥：{0}")]
+    Key(keys::KeyProblem),
+    /// 用户名、密码或私钥不对。界面按开头的「认证失败」认出这种错误
+    /// （packages/ui/src/core/connect.ts 的 isAuthFailure，没存密码时据此弹框要密码），改开头要一起改
+    #[error("认证失败：{0}")]
+    AuthFailed(AuthFailure),
+    /// 服务器不接受这种认证方式，或者通过一种以后还要求我们给不了的方式（多重认证）。
+    /// 文字不以「认证失败」开头：再问一遍密码也没用
+    #[error("{0}")]
+    AuthUnsupported(String),
+    /// 私钥通过了，服务器还要密码，连接没带密码。界面按这句文字认出来（packages/ui/src/core/connect.ts 的
+    /// needsKeyPassword），问一次密码再带着私钥和密码重连，改文字要一起改
+    #[error("私钥已通过验证，服务器还要求输入密码")]
+    KeyNeedsPassword,
+    /// 键盘交互认证（二次验证）时用户点了取消，连接中止
+    #[error("已取消验证")]
+    AuthCancelled,
     /// 服务器指纹没通过校验，连接在发送密码之前就停下了。界面据此弹确认框或警告
     #[error("{0}")]
     HostKey(Box<HostKeyProblem>),
-    #[error("网络错误：{0}")]
+    #[error("{}", text::describe_io(.0))]
     Io(#[from] std::io::Error),
+    /// 建连接时的问题（域名解析、超时），文字已是完整的中文说明
+    #[error("{0}")]
+    Connect(String),
+    /// 命令或请求在时限内没完成
+    #[error("{0}")]
+    Timeout(String),
     #[error("{0}")]
     Sftp(String),
 }
 
+/// 认证没通过时，具体是哪一项不对
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthFailure {
+    #[error("用户名或密码不正确")]
+    Password,
+    #[error("服务器不接受该私钥，或用户名不正确")]
+    Key,
+    /// 没给密码（不带密码试过了），服务器要密码。界面只在这一种时弹框要密码
+    /// （packages/ui/src/core/connect.ts 的 needsPassword），改文字要一起改
+    #[error("服务器要求输入密码")]
+    PasswordRequired,
+    /// 键盘交互认证里用户输入的验证信息（验证码之类）服务器没接受
+    #[error("验证信息不正确")]
+    Verification,
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// 登录用的机密，用完（被丢弃时）清零
 pub enum Auth {
     /// 空字符串表示没有密码：只在服务器不要认证时能连上，空密码本身不会发出去
     Password(String),
     PrivateKey {
         pem: String,
         passphrase: Option<String>,
+        /// 服务器认可私钥后还要密码时（部分成功，OpenSSH 的 `AuthenticationMethods publickey,password`）接着用它；
+        /// 没有就报错
+        password: Option<String>,
     },
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        match self {
+            Auth::Password(p) => p.zeroize(),
+            Auth::PrivateKey { pem, passphrase, password } => {
+                pem.zeroize();
+                passphrase.zeroize();
+                password.zeroize();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +188,30 @@ pub struct ConnectConfig {
     pub keepalive_interval: Option<Duration>,
     /// 连续几次心跳没有回应就判定断线
     pub keepalive_max: usize,
+    /// 从收发版本信息到密钥交换完成最多等多久。端口通、对方却不回 SSH 版本信息时（不是 SSH 服务、被中间设备拦了）
+    /// 不设就会一直停在「正在连接」
+    pub handshake_timeout: Duration,
+    /// 认证（含不带密码先问一次）最多等服务器多久；等用户输入验证码的时间不算在内
+    pub auth_timeout: Duration,
+    /// 键盘交互认证（二次验证）要问用户时经它交给界面；None 时遇到要人回答的提问就报错
+    pub prompter: Option<Prompter>,
+    /// 每次问用户最多等多久，到时中止连接
+    pub prompt_timeout: Duration,
+}
+
+/// 心跳间隔的上限。浏览器的定时器超过约 24.8 天会立刻触发，一小时已经足够
+pub const MAX_KEEPALIVE_SECS: u32 = 3600;
+
+/// 连接“高级”页能选的终端类型。TERM 原样发给服务器，只接受这几种
+pub const TERM_TYPES: [&str; 3] = ["xterm-256color", "xterm", "vt100"];
+
+/// 不在 [`TERM_TYPES`] 里的报错
+pub fn term_type(name: &str) -> Result<&'static str> {
+    TERM_TYPES
+        .iter()
+        .copied()
+        .find(|t| *t == name)
+        .ok_or_else(|| Error::Connect(format!("不支持的终端类型：{}", text::untrusted(name, 40))))
 }
 
 impl ConnectConfig {
@@ -136,7 +223,16 @@ impl ConnectConfig {
             host_key,
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,
+            handshake_timeout: Duration::from_secs(20),
+            auth_timeout: Duration::from_secs(30),
+            prompter: None,
+            prompt_timeout: Duration::from_secs(120),
         }
+    }
+
+    /// 连接“高级”页的心跳间隔：0 表示不发心跳，超过 [`MAX_KEEPALIVE_SECS`] 的按上限。判断断线的次数不变
+    pub fn set_keepalive_secs(&mut self, secs: u32) {
+        self.keepalive_interval = (secs > 0).then(|| Duration::from_secs(secs.min(MAX_KEEPALIVE_SECS).into()));
     }
 
     /// 从服务器最后一次有动静到判定断线大约多久
@@ -202,11 +298,12 @@ impl client::Handler for Client {
         reason: DisconnectReason<Self::Error>,
     ) -> std::result::Result<(), Self::Error> {
         let text = match &reason {
-            DisconnectReason::ReceivedDisconnect(info) if info.message.is_empty() => {
+            DisconnectReason::ReceivedDisconnect(info) if info.message.trim().is_empty() => {
                 Some("服务器已断开连接".to_string())
             }
+            // 断开原因是服务器给的文字，会显示在终端和状态栏上，清掉控制字符
             DisconnectReason::ReceivedDisconnect(info) => {
-                Some(format!("服务器已断开连接：{}", info.message))
+                Some(format!("服务器已断开连接：{}", text::untrusted(info.message.trim(), 200)))
             }
             // 自己调 disconnect() 结束时 russh 也走这里，不算异常
             DisconnectReason::Error(russh::Error::Disconnect) => None,
@@ -217,11 +314,11 @@ impl client::Handler for Client {
                 ),
                 None => "服务器未响应心跳，可能是网络中断".to_string(),
             }),
-            DisconnectReason::Error(russh::Error::IO(e)) => Some(format!("网络连接中断：{e}")),
-            DisconnectReason::Error(e) => Some(format!("连接出错：{e}")),
+            DisconnectReason::Error(russh::Error::IO(e)) => Some(format!("网络连接中断：{}", text::describe_io(e))),
+            DisconnectReason::Error(e) => Some(format!("连接出错：{}", text::describe_ssh(e))),
         };
         if let Some(text) = text {
-            log::info!("连接断开：{text}");
+            log::info!("连接断开：{text:?}");
             *self.close_reason.lock().unwrap() = Some(text);
         }
         Ok(())
@@ -265,10 +362,15 @@ pub struct Connection {
 impl Connection {
     /// 在给定的字节流上完成 SSH 握手、指纹校验和认证。
     /// 指纹没通过时在发送密码之前就返回 [`Error::HostKey`]。
+    ///
+    /// 握手限时 [`ConnectConfig::handshake_timeout`]、认证限时 [`ConnectConfig::auth_timeout`]
+    /// （等用户输入验证码的时间另算，见 [`ConnectConfig::prompt_timeout`]）。
+    /// 超时、出错或者这个 future 被中途丢掉（取消连接）时，russh 在后台的会话任务一起结束，不残留
     pub async fn connect<S>(stream: S, user: &str, auth: Auth, cfg: &ConnectConfig) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let (stream, guard) = net::abortable(stream);
         let config = Arc::new(client::Config {
             keepalive_interval: cfg.keepalive_interval,
             keepalive_max: cfg.keepalive_max,
@@ -285,36 +387,24 @@ impl Connection {
             close_reason: close_reason.clone(),
             dead_after: cfg.dead_after(),
         };
-        let mut handle = match client::connect_stream(config, stream, client).await {
-            Ok(h) => h,
-            Err(e) => {
+        let mut handle = match timeout(cfg.handshake_timeout, client::connect_stream(config, stream, client)).await {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => {
                 return Err(match problem.lock().unwrap().take() {
                     Some(p) => Error::HostKey(Box::new(p)),
                     None => e.into(),
                 });
             }
-        };
-
-        // 先用 none 方式（RFC 4252 5.2 节）问服务器要不要认证，OpenSSH 和 FinalShell 用的 JSch 都这么做。
-        // 不需要认证的服务器、没设密码的账号（OpenSSH 的 PermitEmptyPasswords、dropbear 的 -B）
-        // 在这一步就放行，密码和私钥都不用发出去
-        let none = handle.authenticate_none(user).await?;
-        let auth = match auth {
-            _ if none.success() => none,
-            // 空密码只靠上面的 none。真把空密码发给要密码的服务器，它的日志里会多一条密码错误，
-            // fail2ban 这类工具会算进封禁次数
-            Auth::Password(password) if password.is_empty() => none,
-            Auth::Password(password) => handle.authenticate_password(user, password).await?,
-            Auth::PrivateKey { pem, passphrase } => {
-                let key = decode_secret_key(&pem, passphrase.as_deref())?;
-                let hash = handle.best_supported_rsa_hash().await?.flatten();
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-                handle.authenticate_publickey(user, key).await?
+            None => {
+                return Err(Error::Connect(format!(
+                    "服务器在 {} 秒内未完成 SSH 握手，对方可能不是 SSH 服务，或网络不稳定",
+                    cfg.handshake_timeout.as_secs()
+                )));
             }
         };
-        if !auth.success() {
-            return Err(Error::AuthFailed);
-        }
+        auth::authenticate(&mut handle, user, &auth, cfg).await?;
+        drop(auth);
+        guard.disarm();
 
         let host_key_fingerprint = fingerprint.lock().unwrap().take();
         Ok(Self {
@@ -340,6 +430,18 @@ impl Connection {
         cols: u32,
         rows: u32,
     ) -> Result<(Shell, mpsc::UnboundedReceiver<ShellEvent>)> {
+        self.open_shell_with(term, Charset::Utf8, cols, rows).await
+    }
+
+    /// 同 [`Self::open_shell`]，服务器用 `charset` 编码（连接“高级”页的字符编码）：输出转成 UTF-8 再送出，
+    /// [`Shell::write`] 写进来的 UTF-8 转成 `charset` 再发。回执按送出的（转换后的）字节数算
+    pub async fn open_shell_with(
+        &self,
+        term: &str,
+        charset: Charset,
+        cols: u32,
+        rows: u32,
+    ) -> Result<(Shell, mpsc::UnboundedReceiver<ShellEvent>)> {
         let channel = self.handle.channel_open_session().await?;
         channel
             .request_pty(false, term, cols, rows, 0, 0, &[])
@@ -354,6 +456,14 @@ impl Connection {
         let close_reason = self.close_reason.clone();
         spawn(async move {
             let mut exit_status = None;
+            // 按字节流解码：一个字被拆在两块数据里时，前半截留到下一块
+            let mut decoder = charset.decoder();
+            let send = |bytes: Vec<u8>| {
+                if !bytes.is_empty() {
+                    flow.sent(bytes.len());
+                    let _ = tx.send(ShellEvent::Data(bytes));
+                }
+            };
             loop {
                 tokio::select! {
                     _ = flow.wait_room() => {}
@@ -363,43 +473,72 @@ impl Connection {
                 let Some(msg) = reader.wait().await else { break };
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        flow.sent(data.len());
-                        let _ = tx.send(ShellEvent::Data(data.to_vec()));
+                        send(decoder.decode(&data).into_owned());
                     }
                     ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
                     _ => {}
                 }
             }
+            send(decoder.finish());
             // 连接断掉时 russh 先记下原因再关 channel，走到这里原因已经在了
             let reason = close_reason.lock().unwrap().clone();
             let _ = tx.send(ShellEvent::Exit { code: exit_status, reason });
         });
 
-        Ok((Shell { writer, ack }, rx))
+        Ok((Shell { writer, ack, charset }, rx))
     }
 
-    /// 执行一条命令（不分配 PTY），等它结束后返回全部输出和退出码。
+    /// 执行一条命令（不分配 PTY），等它结束后返回全部输出和退出码。命令交给登录 shell 解析，
+    /// 拼的时候要按登录 shell 的规矩（服务器上的文件名之类不要拼进来，用 [`remote_cmd`]）
     pub async fn exec(&self, cmd: &str) -> Result<ExecOutput> {
+        self.run(cmd, &[], None).await
+    }
+
+    /// 同 [`Self::exec`]，超过 `limit` 还没结束就关掉 channel、报 [`Error::Timeout`]。
+    /// 命令在服务器上可能还卡着（比如 `df` 碰上挂死的 NFS），调用方别马上重试
+    pub async fn exec_timeout(&self, cmd: &str, limit: Duration) -> Result<ExecOutput> {
+        self.run(cmd, &[], Some(limit)).await
+    }
+
+    /// 执行一段 POSIX sh 脚本：exec 只发 `sh -s`，脚本从标准输入喂进去，不经过登录 shell 解析（见 [`remote_cmd`]）
+    pub async fn run_script(&self, script: &str) -> Result<ExecOutput> {
+        self.run(remote_cmd::LAUNCH, script.as_bytes(), None).await
+    }
+
+    async fn run(&self, cmd: &str, input: &[u8], limit: Option<Duration>) -> Result<ExecOutput> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, cmd).await?;
-        // 命令不需要标准输入，先关掉，免得 cat 之类的命令一直等
+        if !input.is_empty() {
+            channel.data(input).await?;
+        }
+        // 写完就关掉标准输入，免得 cat 之类的命令一直等
         channel.eof().await?;
 
-        let mut out = ExecOutput::default();
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => out.exit_code = Some(exit_status),
-                _ => {}
+        let collect = async {
+            let mut out = ExecOutput::default();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => out.exit_code = Some(exit_status),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let Some(limit) = limit else { return Ok(collect.await) };
+        match timeout(limit, collect).await {
+            Some(out) => Ok(out),
+            None => {
+                let _ = channel.close().await;
+                Err(Error::Timeout(format!("命令在 {} 秒内未执行完，已放弃", limit.as_secs())))
             }
         }
-        Ok(out)
     }
 
-    /// 快速删除：一条 `rm -rf` 删掉 paths（绝对路径）。命令怎么拼、怎么防注入见 `remote_cmd`
+    /// 快速删除：一条 `rm -rf` 删掉 paths（绝对路径）。脚本怎么拼、怎么防注入见 `remote_cmd`
     pub async fn remove_fast(&self, paths: &[String]) -> Result<()> {
-        let out = self.exec(&remote_cmd::rm_rf(paths)?).await?;
+        let out = self.run_script(&remote_cmd::rm_rf(paths)?).await?;
         if out.exit_code == Some(0) {
             return Ok(());
         }
@@ -407,21 +546,35 @@ impl Connection {
     }
 
     /// 打包传输的第一步：把 dir 里的 names 在服务器上打成 .tar.gz，返回临时包的路径。
-    /// 只有登录用户自己能读；下载完由调用方删掉
+    /// 只有登录用户自己能读；下载完由调用方删掉。路径从标准输出里带标记的那一行取，
+    /// 登录脚本往标准输出打印的文字不影响
     pub async fn pack(&self, dir: &str, names: &[String]) -> Result<String> {
-        let out = self.exec(&remote_cmd::pack(dir, names)?).await?;
-        let path = out.stdout_lossy();
-        if out.exit_code == Some(0) && path.starts_with('/') && !path.contains('\n') {
-            return Ok(path);
+        let out = self.run_script(&remote_cmd::pack(dir, names)?).await?;
+        let failed = || Error::Sftp(format!("服务器上无法打包：{}", remote_cmd::failure_reason(&out.stderr, out.exit_code)));
+        match remote_cmd::parse_pack_output(&out.stdout_lossy()) {
+            Some(path) if out.exit_code == Some(0) => Ok(path),
+            Some(path) => {
+                // 打出了包但退出码不对（罕见），包不能用，删掉
+                if let Ok(script) = remote_cmd::rm_rf(std::slice::from_ref(&path)) {
+                    let _ = self.run_script(&script).await;
+                }
+                Err(failed())
+            }
+            None if out.exit_code == Some(0) => Err(Error::Sftp("服务器上无法打包：未返回压缩包的路径".into())),
+            None => Err(failed()),
         }
-        Err(Error::Sftp(format!("服务器上无法打包：{}", remote_cmd::failure_reason(&out.stderr, out.exit_code))))
     }
 
-    /// SFTP 会话。第一次调用时打开，之后返回同一个。
+    /// SFTP 会话。第一次调用时打开，之后返回同一个；发现它已经断了（sftp-server 被杀、
+    /// 服务器关了这个 channel）就重新打开一个
     pub async fn sftp(&self) -> Result<Sftp> {
         let mut guard = self.sftp.lock().await;
         if let Some(sftp) = guard.as_ref() {
-            return Ok(sftp.clone());
+            if !sftp.is_closed() {
+                return Ok(sftp.clone());
+            }
+            log::info!("SFTP 会话已断开，重新打开");
+            *guard = None;
         }
         let sftp = Sftp::open(&self.handle).await?;
         *guard = Some(sftp.clone());
@@ -466,6 +619,7 @@ impl Connection {
 pub struct Shell {
     writer: ChannelWriteHalf<Msg>,
     ack: OutputAck,
+    charset: Charset,
 }
 
 impl Shell {
@@ -474,8 +628,9 @@ impl Shell {
         self.ack.clone()
     }
 
+    /// 写一段输入。服务器不是 UTF-8 时，`data` 要是一段完整的 UTF-8 文字（见 [`Charset::encode_input`]）
     pub async fn write(&self, data: &[u8]) -> Result<()> {
-        self.writer.data(data).await?;
+        self.writer.data(&*self.charset.encode_input(data)).await?;
         Ok(())
     }
 
@@ -491,13 +646,12 @@ impl Shell {
     }
 }
 
-/// 桌面端直连：建立 TCP 连接后交给 [`Connection::connect`]。
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn connect_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
-    let stream = tokio::net::TcpStream::connect((host, port)).await?;
-    // 终端按键是小包，关掉 Nagle 才不会有输入延迟
-    stream.set_nodelay(true)?;
-    Ok(stream)
+/// `fut` 在 `d` 之内没完成就放弃它，返回 None。计时按平台走 tokio 或浏览器的定时器，网页端（ssh-wasm）也用它
+pub async fn timeout<F: Future>(d: Duration, fut: F) -> Option<F::Output> {
+    tokio::select! {
+        r = fut => Some(r),
+        _ = sleep(d) => None,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

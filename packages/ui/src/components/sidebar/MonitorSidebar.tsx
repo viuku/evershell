@@ -1,5 +1,6 @@
 import { useState, type CSSProperties, type ReactNode } from 'react';
 import { formatBytes, formatLoad, formatPercent, formatRate, formatUptime, niceCeil, niceCeilBytes } from '../../core/format';
+import { spaceLatin } from '../../core/monitor-tables';
 import { dragRegion } from '../../core/platform';
 import { procSort, sortProcs, type ProcSort } from '../../core/procs';
 import { NET_SAMPLES, PING_SAMPLES, type InfoKind, type MonitorState, type MonitorStore, type SessionInfo } from '../../core/session-manager';
@@ -46,7 +47,13 @@ export function MonitorSidebar({ session, monitor, onToggleSidebar, onOpenInfo, 
         <SidebarToggle onToggle={onToggleSidebar} />
       </div>
       <div className="sidebar__body">
-        <div className="sidebar__row">
+        {/* 整行都能点：左边的「同步状态」几个字也打开同步窗口。键盘和读屏走右边的按钮，这里不重复一个焦点 */}
+        <div
+          className="sidebar__row"
+          onClick={(e) => {
+            if (!(e.target as HTMLElement).closest('button')) onOpenSync();
+          }}
+        >
           <span>同步状态</span>
           <SyncStatusButton onOpen={onOpenSync} />
         </div>
@@ -176,7 +183,7 @@ function SortHeader({ label, by, sort }: { label: string; by: ProcSort; sort: Pr
       type="button"
       className={`sidebar__sort${on ? ' sidebar__sort--on' : ''}`}
       aria-pressed={on}
-      title={`按${label}从高到低排序`}
+      title={`按${spaceLatin(label)}从高到低排序`}
       onClick={() => procSort.set(by)}
     >
       {label}
@@ -329,17 +336,25 @@ function barHeight(v: number, max: number, min: number): string {
 }
 
 function Disks({ snap }: { snap: MonitorSnapshot | null }) {
+  // 服务器上的 df 卡住了（常见于挂死的网络盘）：内核给的是上次的结果，这里写明，免得当成实时数据
+  const stale = !!snap?.disksStale;
   return (
     <div className="sidebar__table">
       <div className="sidebar__th sidebar__th--disks">
-        <span>路径</span>
+        {stale ? (
+          <span className="warn" data-tip="服务器上的磁盘信息采集超时，以下为上次的结果">
+            路径 · 未更新
+          </span>
+        ) : (
+          <span>路径</span>
+        )}
         <span>可用 / 大小</span>
       </div>
       {snap && snap.disks.length > 0 ? (
         snap.disks.map((d) => {
           const usedPct = d.size ? ((d.size - d.avail) / d.size) * 100 : 0;
           return (
-            <div key={d.mount} className="sidebar__tr sidebar__tr--disks mono">
+            <div key={d.mount} className={`sidebar__tr sidebar__tr--disks mono${stale ? ' sidebar__tr--stale' : ''}`}>
               <span className="ellipsis">{d.mount}</span>
               <span className={usedPct >= 80 ? 'warn' : ''}>
                 {formatBytes(d.avail)} / {formatBytes(d.size)}

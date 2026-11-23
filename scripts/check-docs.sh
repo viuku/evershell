@@ -2,11 +2,19 @@
 # 检查规范体系（CLAUDE.md、docs/handbook/*.md）里写到的东西是否还对得上：
 #   - 链接和反引号里的仓库路径还在不在
 #   - 链接里的 #锚点 在目标文件里有没有这个标题
+# git 忽略的路径（编译产物、.claude/worktrees 这类）跑起来才有，不存在不算错，新 worktree 里也能过。
 # 改名、挪目录、删脚本、改标题之后跑一下，找出该更新的地方。scripts/check.sh docs 也会跑它。
 cd "$(dirname "$0")/.."
 
 python3 - CLAUDE.md docs/handbook/*.md <<'EOF'
-import os, re, sys
+import os, re, subprocess, sys
+
+def ignored(path):
+    """git 忽略的路径（编译产物、worktree 目录）是跑起来才有的，新克隆、新 worktree 里本来就没有，不算写错"""
+    for p in (path, path.rstrip('/') + '/x'):
+        if subprocess.run(['git', 'check-ignore', '-q', '--no-index', '--', p]).returncode == 0:
+            return True
+    return False
 
 ROOTS = ('apps/', 'packages/', 'crates/', 'scripts/', 'docs/', 'services/', 'vendor/', '.claude/', '.cargo/')
 FILES = {'Cargo.toml', 'Cargo.lock', 'package.json', 'README.md', 'CLAUDE.md', 'LICENSE', 'CHANGELOG.md'}
@@ -60,7 +68,7 @@ for doc in sys.argv[1:]:
             token = re.sub(r':\d+(-\d+)?$', '', token).rstrip('/')
             if token.startswith(ROOTS) or token in FILES:
                 checked += 1
-                if not os.path.exists(token):
+                if not os.path.exists(token) and not ignored(token):
                     problems.append(f'{doc}:{n}  写到的路径不存在：{token}')
 if problems:
     print('规范体系里这些地方对不上了，更新文档：')

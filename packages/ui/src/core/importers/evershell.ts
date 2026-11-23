@@ -109,7 +109,10 @@ export function parseEverShell(files: ImportFile[]): ImportResult {
     for (const { localId, sourceId } of jumpRefs) {
       const target = serverIds.get(sourceId);
       const s = b.result.servers.find((x) => x.id === localId);
-      if (s?.advanced && target) s.advanced.jumpServerId = target;
+      if (!s?.advanced) continue;
+      if (target) s.advanced.jumpServerId = target;
+      // 跳板机不在这份文件里：不写这一项。新建的连接照常为「不使用」，覆盖现有连接时保留它原来的跳板机
+      else delete s.advanced.jumpServerId;
     }
   }
   return b.result;

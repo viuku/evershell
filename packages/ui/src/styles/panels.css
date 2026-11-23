@@ -211,6 +211,11 @@
   scroll-margin-top: 22px;
 }
 
+/* 刚换目录、新列表还没回来时照旧显示的上一个目录的行：样子不变（不闪），但点不了、拖不上去 */
+.files__row--stale {
+  pointer-events: none;
+}
+
 /* 双击打开文件时，那一行底下一条进度（读进编辑器要时间，网络慢时不至于像没点上） */
 .files__open-bar {
   position: absolute;
@@ -340,12 +345,16 @@
   color: var(--danger);
 }
 
+/* 默认朝下开；按钮在窗口底部的面板里、下面放不下时朝上开（TransfersButton 的 placePop），
+   最高不超过那一边剩下的空间（max-height 写在元素上），列表在里面滚动 */
 .xfer-pop {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
   z-index: 20;
-  width: 560px;
+  display: flex;
+  flex-direction: column;
+  width: 600px;
   max-width: calc(100vw - 40px);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -354,7 +363,13 @@
   overflow: hidden;
 }
 
+.xfer-pop--up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
 .xfer-pop__head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -367,18 +382,37 @@
   font-weight: 600;
 }
 
+.xfer-pop__tools {
+  display: flex;
+  gap: 6px;
+}
+
+.xfer-pop__error {
+  flex: 0 0 auto;
+}
+
 .xfer-pop__list {
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 260px;
   overflow: auto;
 }
 
 .xfer__cols {
-  grid-template-columns: 18px minmax(0, 1fr) minmax(0, 1.2fr) 90px 150px;
+  grid-template-columns: 18px minmax(0, 1fr) minmax(0, 1.2fr) 90px 150px 28px;
 }
 
 .xfer__row {
   height: 26px;
-  padding: 0 12px;
+  padding: 0 8px 0 12px;
+}
+
+/* 下载文件夹有项目因重名自动编号时，保存位置下面多一行说明 */
+.xfer__row--tall {
+  height: auto;
+  min-height: 26px;
+  padding-top: 4px;
+  padding-bottom: 4px;
 }
 
 .xfer__up {
@@ -391,6 +425,41 @@
 
 .xfer__route {
   font-size: 11px;
+}
+
+/* 下载完的保存位置：「已保存至」固定，路径太长时省略前面（rtl 让省略号落在左边，bdi 让路径本身照常从左往右排） */
+.xfer__saved {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.xfer__saved-line {
+  display: flex;
+  min-width: 0;
+}
+
+.xfer__saved-label {
+  flex: 0 0 auto;
+  margin-right: 4px;
+}
+
+.xfer__saved-comma {
+  flex: 0 0 auto;
+}
+
+.xfer__renamed {
+  line-height: 15px;
+}
+
+.xfer__saved-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
 }
 
 .xfer__progress {
@@ -417,6 +486,43 @@
 
 .xfer__fill--error {
   background: var(--danger);
+}
+
+/* 取消了：停在取消时的进度，颜色变淡 */
+.xfer__fill--off {
+  background: var(--muted);
+  opacity: 0.45;
+}
+
+/* 每行最右边：进行中、排队中是圆形的取消按钮，下载完是在访达中显示 */
+.xfer__act {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.xfer__cancel {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--track);
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.xfer__cancel:hover {
+  background: var(--muted);
+  color: var(--bar);
+}
+
+.tb.xfer__reveal {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
 }
 
 .xfer__error {
@@ -477,6 +583,10 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 16px;
+}
+
+.perm__note {
+  margin: 0;
 }
 
 .perm__owners {

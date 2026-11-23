@@ -10,14 +10,60 @@ export function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-export function writeJson(key: string, value: unknown): void {
+/** 写失败的原因：quota 是本机存储空间不足（WebKit 一个页面一共约 5 MB），unavailable 是存储不可用（被禁用等） */
+export type StorageFailureKind = 'quota' | 'unavailable';
+
+export interface StorageFailure {
+  key: string;
+  kind: StorageFailureKind;
+}
+
+export interface WriteOptions {
+  /** false：调用方自己提示失败（比如背景图片在外观浮层里报错），不再通知界面弹框 */
+  report?: boolean;
+}
+
+const failureListeners = new Set<(f: StorageFailure) => void>();
+
+/**
+ * 写本地存储失败时通知，返回取消订阅。主窗口用它弹一次提示：写不进去的修改只在内存里，重启后就没了，
+ * 不能让用户以为已经保存
+ */
+export function onStorageWriteFailure(listener: (f: StorageFailure) => void): () => void {
+  failureListeners.add(listener);
+  return () => {
+    failureListeners.delete(listener);
+  };
+}
+
+export function storageFailureKind(err: unknown): StorageFailureKind {
+  const e = err as { name?: unknown; code?: unknown } | null;
+  // Safari、Chrome 是 QuotaExceededError（旧版 code 22），Firefox 是 NS_ERROR_DOM_QUOTA_REACHED（code 1014）
+  if (e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014)) {
+    return 'quota';
+  }
+  return 'unavailable';
+}
+
+function failed(key: string, err: unknown, opts?: WriteOptions): false {
+  if (opts?.report !== false) {
+    const failure: StorageFailure = { key, kind: storageFailureKind(err) };
+    for (const l of [...failureListeners]) l(failure);
+  }
+  return false;
+}
+
+/** 返回是否写进去了 */
+export function writeJson(key: string, value: unknown, opts?: WriteOptions): boolean {
   try {
     localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // 隐私模式或配额用尽时静默失败，界面照常工作
+    return true;
+  } catch (err) {
+    return failed(key, err, opts);
   }
 }
 
+/** 读不出来（存储不可用）时返回 null，和“没有这个键”一样 */
 export function readText(key: string): string | null {
   try {
     return localStorage.getItem(key);
@@ -26,11 +72,20 @@ export function readText(key: string): string | null {
   }
 }
 
-export function writeText(key: string, value: string | null): void {
+/** 和 readText 一样，但读不出来时抛错：要在读到的内容上改了再写回的，不能把“读失败”当成“没有”去覆盖 */
+export function readTextStrict(key: string): string | null {
+  return localStorage.getItem(key);
+}
+
+/** value 为 null 时删掉这个键。返回是否写进去了 */
+export function writeText(key: string, value: string | null, opts?: WriteOptions): boolean {
   try {
     if (value == null) localStorage.removeItem(key);
     else localStorage.setItem(key, value);
-  } catch {}
+    return true;
+  } catch (err) {
+    return failed(key, err, opts);
+  }
 }
 
 // 桌面端有好几个窗口（主窗口、连接管理器、编辑器），各有一份内存里的数据、共用一份 localStorage。

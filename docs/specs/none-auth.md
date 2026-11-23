@@ -20,7 +20,7 @@
 
 放弃的方案：none 没通过时再发一次空密码（JSch 在设了空密码时会这么做）。只对“认 password 方式的空密码、不认 none”的少见服务器有用，代价是上面的失败记录。真遇到再加。
 
-没覆盖：keyboard-interactive 认证（PAM、二次验证）内核还不支持，是另一件事。
+没覆盖：keyboard-interactive 认证（PAM、二次验证），2026-11-24 另外做了，见 [keyboard-interactive.md](keyboard-interactive.md)。服务器只接受键盘交互、问的是登录密码、连接又没带密码时，内核同样报「认证失败：服务器要求输入密码」，走这里的弹框流程。
 
 ### 测试
 
@@ -35,8 +35,8 @@
 
 设计稿：https://claude.ai/artifact/6T9NPaxk947ZBsrvPS8svt 。所有者选了 A（照 FinalShell），并要求不加设计稿里那句密码框占位提示。没选的 B 是在认证方式里加「不需要密码」，要改连接清单的格式。
 
-- `packages/ui/src/core/connect.ts`：`resolveAuth` 没存密码时不再弹框，返回空密码（“不带密码”）；弹框挪到 `askServerPassword`，勾了“记住密码”就存进保险箱。`isAuthFailure` 按内核报错开头的「认证失败」认出认证没通过：Tauri 只传得过来字符串，内核改 `Error::AuthFailed` 的文案要一起改。
-- `packages/ui/src/core/session-manager.ts`：不带密码连、认证没通过时，调 `setPasswordPrompt` 挂上的回调要密码，拿到后重连；问的时候标签保持“连接中”，取消就停在「连接已取消」。做法和指纹分支的 `setHostKeyPrompt` 一样。填了密码还认证失败的，照旧报错，不再问。
+- `packages/ui/src/core/connect.ts`：`resolveAuth` 没存密码时不再弹框，返回空密码（“不带密码”）；弹框挪到 `askServerPassword`，勾了“记住密码”就存进保险箱。`needsPassword` 按内核的「认证失败：服务器要求输入密码」认出服务器要密码（2026-11-24 以前按开头的「认证失败」认，有了二次验证后验证码答错也是这个开头，就改成认整句）：Tauri 只传得过来字符串，内核改 `AuthFailure::PasswordRequired` 的文案要一起改。
+- `packages/ui/src/core/session-manager.ts`：不带密码连、认证没通过时，调 `setPasswordPrompt` 挂上的回调要密码，拿到后重连；问的时候标签保持“连接中”，取消就停在「连接已取消」（状态条写「未连接」，不写「连接已断开」）。做法和指纹分支的 `setHostKeyPrompt` 一样。一轮连接只问一次：填了密码（包括直接回车的空密码）还认证失败的，报错停下，不再问；输错的密码不留着，用户点重连（或在终端里按回车键）时重新问（2026-11-23，以前服务器只允许私钥时会反复弹框）。
 - `packages/ui/src/App.tsx`：挂上回调。
 - 连接编辑框的「测试连接」：密码留空也能测，服务器要密码时提示「服务器要求密码验证，请填写密码后再测试」。
 - 假后端：密码留空时只有主机含 `nopass` 能连上，其他主机报认证失败、界面再弹框。

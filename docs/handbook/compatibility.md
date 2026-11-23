@@ -21,7 +21,9 @@
 | 密码 | 是 | |
 | 私钥（Ed25519、RSA，可带口令） | 是 | |
 | 不需要密码（SSH 的 none 认证） | 是（2026-10-18） | 没存密码时先试它；空密码只靠它，不发空密码，免得服务器的防暴力破解记一次失败（[architecture.md](architecture.md#运行时约定)） |
-| 键盘交互（keyboard-interactive，二次验证常用） | **还不支持** | 需求文档 3.1 要求做，开服务器二次验证的用户现在连不上 |
+| 键盘交互（keyboard-interactive，二次验证常用） | 是（2026-11-24） | 服务器不接受密码认证、只接受键盘交互时用它；问登录密码的提示用保存的密码自动回答，其余（验证码等）弹「二次验证」框问用户（[keyboard-interactive.md](../specs/keyboard-interactive.md)）。只在 russh 自带的服务端上测过，真服务器（Google Authenticator、Duo、走 PAM 的密码）未测 |
+| 多重认证（`AuthenticationMethods publickey,password`、`publickey,keyboard-interactive`、`password,keyboard-interactive`） | 是（2026-11-24） | 私钥通过后服务器还要密码时，没存密码就弹密码框问一次（能记住）；还要键盘交互时接着走二次验证。别的组合（比如两把私钥）报「……EverShell 暂不支持这种多重认证」 |
+| 服务器不接受所选的方式 | 说明原因（2026-11-24） | 按服务器在 none 那一步列出的方式判断，报「服务器不接受密码登录，仅允许：公钥」这类，不白发密码 |
 
 ## 主机密钥记录
 
@@ -54,6 +56,7 @@
 | Docker 容器里 | `/proc` 显示的是宿主机的内存，用户会误以为内存很多；应读 cgroup 的限制 | 未处理 |
 | 非英文语言环境 | 命令输出会变 | 命令里已经强制 `LC_ALL=C` |
 | 登录脚本会打印文字 | 污染命令输出和 SFTP 数据 | SFTP 有已知问题（[pitfalls.md](pitfalls.md#sftp-报-packet-length-limit-exceeded2026-10-18)） |
+| 挂死的网络文件系统（NFS） | `df` 卡住不返回，杀也杀不掉 | 2026-11-24 起磁盘单独一条命令，超时只影响磁盘（快照里 `disksStale` 为 true），三次超时后这条连接不再采磁盘（[architecture.md](architecture.md#运行时约定)）；超时逻辑用假服务器测过（`monitor.rs` 的 `hung_df`），没在真 NFS 上试 |
 | macOS / BSD 服务器 | 没有 `/proc` | 应该显示“不支持”而不是报错；test-sshd 上是 `supported=false` |
 | 进程页、网络页开着时 | 同一条命令末尾多跑 `ps`、`ls -l /proc/*/exe`、`ss`（规格 [monitor-tabs.md](../specs/monitor-tabs.md)）。BusyBox 的 `ps` 不认 `user:32`（`-e` 它会忽略），报错后退回 `ps -o pid,user,args`；没有 `ss`（最小化的容器、很老的系统）网络页显示提示；不是 root 登录看不到别的用户的进程：网络页那几行 PID 和名称为「-」，进程页的位置为空 | 2026-10-23 只在单元测试的样例和 test-sshd（macOS，监控不支持）上跑过，没上过真 Linux |
 
@@ -61,7 +64,7 @@
 
 ## 终端显示
 
-**现状**：xterm.js 6，只装了自适应大小的插件；TERM 固定 `xterm-256color`；滚动缓冲 5000 行。
+**现状**：xterm.js 6，只装了自适应大小的插件；TERM 按连接“高级”页的设置（`xterm-256color`、`xterm`、`vt100`，默认第一种）；服务器的编码可选 UTF-8、GBK、Big5，GBK、Big5 的输出在内核里转成 UTF-8（2026-11-24，[advanced-options.md](../specs/advanced-options.md)；GBK 在 test-sshd 上用 `printf` 和 `od` 测过，真 GBK 服务器未测）；滚动缓冲 5000 行。
 
 **建议加的**（附录 C 2.5、2.6）：Unicode 11 插件（中文和 emoji 宽度才对）、WebGL 渲染器（失败时退回默认渲染）。
 

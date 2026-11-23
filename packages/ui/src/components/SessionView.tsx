@@ -45,7 +45,11 @@ export function SessionView(props: Props) {
             }}
           />
         )}
+        {/* 每个会话一份输入框草稿：换标签时重建，从会话里取回这个会话没发出去的命令 */}
         <CommandBar
+          key={session.id}
+          draft={manager.getDraft(session.id)}
+          onDraft={(text) => manager.setDraft(session.id, text)}
           lookOpen={lookOpen}
           onToggleLook={onToggleLook}
           status={session.status}

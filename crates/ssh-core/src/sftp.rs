@@ -3,7 +3,11 @@
 //! 不用它的高层 `SftpSession`，因为 OpenSSH 只讲 SFTP v3，属性里没有用户名，
 //! 用户名只能从 readdir 返回的 longname（`ls -l` 风格那一行）里拿，高层接口把它丢掉了。
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
@@ -13,8 +17,9 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::protocol::{File, FileAttributes, FileType, OpenFlags, Packet, StatusCode};
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+use crate::text::{describe_local_io, untrusted};
 use crate::{Error, Result};
 
 /// 每个读写报文的数据量；SFTP 规定服务器至少接受 32KB
@@ -25,6 +30,10 @@ const WINDOW: usize = 16;
 const PART_SUFFIX: &str = ".evershell-part";
 /// OpenSSH 扩展：按 POSIX rename(2) 改名，目标已存在时原子地覆盖
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
+/// 递归列目录（下载文件夹、递归改权限、递归删除）最多进多少层、最多碰多少项。
+/// 服务器上有目录环（绑定挂载、网络文件系统出错）或者服务器故意编出无穷的目录时，到这里就停
+pub const MAX_DEPTH: usize = 128;
+pub const MAX_ENTRIES: usize = 500_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +85,8 @@ pub struct TransferProgress {
 #[derive(Clone)]
 pub struct Sftp {
     raw: Arc<RawSftpSession>,
+    /// russh-sftp 的后台任务已经退出（服务器关了 channel、sftp-server 被杀），这个会话不能再用
+    closed: Arc<AtomicBool>,
     /// 服务器在 init 时报了 posix-rename@openssh.com
     posix_rename: bool,
     /// 服务器在 init 时报了 fsync@openssh.com
@@ -104,7 +115,9 @@ impl Sftp {
                 return Err(Error::Sftp("等待服务器启动 SFTP 超时".into()));
             }
         }
-        let mut raw = RawSftpSession::new(channel.into_stream());
+        let closed = Arc::new(AtomicBool::new(false));
+        let stream = Watched { inner: channel.into_stream(), closed: closed.clone() };
+        let mut raw = RawSftpSession::new(stream);
         let version = raw.init().await.map_err(sftp_err)?;
         let has = |name: &str| version.extensions.get(name).is_some_and(|v| v == "1");
         if has("limits@openssh.com") {
@@ -115,7 +128,13 @@ impl Sftp {
             posix_rename: has(POSIX_RENAME),
             fsync: has("fsync@openssh.com"),
             raw: Arc::new(raw),
+            closed,
         })
+    }
+
+    /// 会话已经断了，要重新打开（[`crate::Connection::sftp`] 会做）
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// 只给测试用：当作服务器不支持 posix-rename，好测上传时「先删目标再改名」那条退路
@@ -172,11 +191,12 @@ impl Sftp {
             self.raw.remove(path).await.map_err(sftp_err)?;
             return Ok(());
         }
-        // 深度优先，不用递归：栈里放（目录, 里面是否已经删空）
-        let mut stack = vec![(path.to_string(), false)];
-        while let Some((dir, emptied)) = stack.pop() {
+        // 深度优先，不用递归：栈里放（目录, 里面是否已经删空, 第几层）
+        let mut stack = vec![(path.to_string(), false, 0usize)];
+        let mut seen = 0usize;
+        while let Some((dir, emptied, depth)) = stack.pop() {
             let inner = dir != path;
-            let at = |e: Error| if inner { Error::Sftp(format!("{dir}：{e}")) } else { e };
+            let at = |e: Error| if inner { Error::Sftp(format!("{}：{e}", untrusted(&dir, 300))) } else { e };
             if emptied {
                 self.raw.rmdir(dir.as_str()).await.map_err(|e| match e {
                     // 删空了还删不掉：多半是删的同时有别的程序往里写
@@ -188,16 +208,21 @@ impl Sftp {
                 continue;
             }
             let entries = self.list_dir(&dir).await.map_err(at)?;
-            stack.push((dir.clone(), true));
+            seen += entries.len();
+            check_limits(depth, seen)?;
+            stack.push((dir.clone(), true, depth));
             for entry in entries {
+                if !normal_name(&entry.name) {
+                    return Err(Error::Sftp(format!("{}：服务器返回了不正常的文件名，已停止删除", untrusted(&dir, 200))));
+                }
                 let child = if dir.ends_with('/') { format!("{dir}{}", entry.name) } else { format!("{dir}/{}", entry.name) };
                 if entry.kind == FileKind::Dir {
-                    stack.push((child, false));
+                    stack.push((child, false, depth + 1));
                 } else {
                     self.raw
                         .remove(child.as_str())
                         .await
-                        .map_err(|e| Error::Sftp(format!("{child}：{}", sftp_err(e))))?;
+                        .map_err(|e| Error::Sftp(format!("{}：{}", untrusted(&child, 300), sftp_err(e))))?;
                 }
             }
         }
@@ -206,20 +231,23 @@ impl Sftp {
 
     /// root 下的全部内容（不含 root 本身），相对路径用 `/` 分隔；文件夹排在它里面的内容前面。
     /// 不跟进符号链接。名字不像正常文件名的（含 `/` 或 NUL、是 `.` `..`，服务器给的不可信）跳过
+    /// 超过 [`MAX_DEPTH`] 层或 [`MAX_ENTRIES`] 项就停下报错
     pub async fn walk(&self, root: &str) -> Result<Vec<(String, FileEntry)>> {
         let mut out = Vec::new();
-        let mut stack = vec![(root.trim_end_matches('/').to_string(), String::new())];
-        while let Some((abs, rel)) = stack.pop() {
+        let mut stack = vec![(root.trim_end_matches('/').to_string(), String::new(), 0usize)];
+        while let Some((abs, rel, depth)) = stack.pop() {
             let abs = if abs.is_empty() { "/".to_string() } else { abs };
-            for entry in self.list_dir(&abs).await? {
-                if entry.name.is_empty() || entry.name == ".." || entry.name.contains(['/', '\0']) {
-                    log::warn!("{abs} 里有名字不正常的项目，已跳过：{:?}", entry.name);
+            let entries = self.list_dir(&abs).await?;
+            check_limits(depth, out.len() + entries.len())?;
+            for entry in entries {
+                if !normal_name(&entry.name) {
+                    log::warn!("{abs:?} 里有名字不正常的项目，已跳过：{:?}", entry.name);
                     continue;
                 }
                 let child_rel = if rel.is_empty() { entry.name.clone() } else { format!("{rel}/{}", entry.name) };
                 if entry.kind == FileKind::Dir {
                     let child_abs = if abs == "/" { format!("/{}", entry.name) } else { format!("{abs}/{}", entry.name) };
-                    stack.push((child_abs, child_rel.clone()));
+                    stack.push((child_abs, child_rel.clone(), depth + 1));
                 }
                 out.push((child_rel, entry));
             }
@@ -228,13 +256,16 @@ impl Sftp {
     }
 
     /// 改权限，mode 只取低 12 位（含 SUID、SGID、粘滞位）。文件夹连同里面的内容改时，
-    /// 先改里面的、最后改它自己（免得先把自己改成不可读，里面就列不出来）；符号链接不跟进、也不改
+    /// 先改里面的、最后改它自己（免得先把自己改成不可读，里面就列不出来）；符号链接不跟进、也不改。
+    /// 直接选中的是符号链接时报错：SFTP 的 setstat 会顺着链接改到它指向的文件
     pub async fn chmod(&self, path: &str, mode: u32, scope: PermScope) -> Result<()> {
         let mode = mode & 0o7777;
-        let is_dir = matches!(
-            self.raw.lstat(path).await.map_err(sftp_err)?.attrs.file_type(),
-            FileType::Dir
-        );
+        let kind = self.raw.lstat(path).await.map_err(sftp_err)?.attrs.file_type();
+        if kind == FileType::Symlink {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+            return Err(Error::Sftp(format!("「{}」是符号链接，无法修改权限", untrusted(name, 200))));
+        }
+        let is_dir = kind == FileType::Dir;
         if scope == PermScope::Target || !is_dir {
             return self.set_mode(path, mode).await;
         }
@@ -248,7 +279,7 @@ impl Sftp {
             };
             if wanted {
                 let child = format!("{base}/{rel}");
-                self.set_mode(&child, mode).await.map_err(|e| Error::Sftp(format!("{child}：{e}")))?;
+                self.set_mode(&child, mode).await.map_err(|e| Error::Sftp(format!("{}：{e}", untrusted(&child, 300))))?;
             }
         }
         if scope != PermScope::Files {
@@ -321,7 +352,7 @@ impl Sftp {
             // 放在写完之后，因为改所有者、普通用户写入都会让系统清掉 setuid 位
             let attrs = FileAttributes { permissions: Some(perm & 0o7777), ..Default::default() };
             if let Err(e) = self.raw.fsetstat(handle.as_str(), attrs).await {
-                log::warn!("{path} 原来的权限没能设到新文件上：{}", sftp_err(e));
+                log::warn!("{path:?} 原来的权限没能设到新文件上：{:?}", sftp_err(e).to_string());
             }
         }
         if let Err(e) = self.raw.close(handle).await {
@@ -357,7 +388,7 @@ impl Sftp {
         let handle = match opened {
             Ok(h) => h.handle,
             Err(e) => {
-                log::warn!("建不了临时文件 {part}（{}），改为直接覆盖 {path}", sftp_err(e));
+                log::warn!("建不了临时文件 {part:?}（{:?}），改为直接覆盖 {path:?}", sftp_err(e).to_string());
                 return None;
             }
         };
@@ -378,7 +409,7 @@ impl Sftp {
                 Err(e) => Err(e),
             };
             if let Err(e) = fixed {
-                log::warn!("临时文件的所有者改不成和 {path} 一样（{}），改为直接覆盖", sftp_err(e));
+                log::warn!("临时文件的所有者改不成和 {path:?} 一样（{:?}），改为直接覆盖", sftp_err(e).to_string());
                 self.discard_part(handle, part).await;
                 return None;
             }
@@ -404,7 +435,7 @@ impl Sftp {
         }
         if exists {
             // SFTP v3 的 rename 不覆盖已有文件，只能先删
-            log::warn!("服务器不支持 posix-rename，先删掉 {path} 再改名，中间有一小段时间这个文件不存在");
+            log::warn!("服务器不支持 posix-rename，先删掉 {path:?} 再改名，中间有一小段时间这个文件不存在");
             if let Err(e) = self.raw.remove(path).await {
                 let _ = self.raw.remove(part).await;
                 return Err(sftp_err(e));
@@ -414,7 +445,7 @@ impl Sftp {
         self.raw
             .rename(part, path)
             .await
-            .map_err(|e| Error::Sftp(format!("重命名失败，已上传的内容保存在 {part}：{}", sftp_err(e))))?;
+            .map_err(|e| Error::Sftp(format!("重命名失败，已上传的内容保存在 {}：{}", untrusted(part, 300), sftp_err(e))))?;
         Ok(())
     }
 
@@ -471,7 +502,7 @@ impl Sftp {
         loop {
             while !eof && inflight.len() < WINDOW {
                 let mut buf = vec![0u8; CHUNK];
-                let n = read_full(src, &mut buf).await?;
+                let n = read_full(src, &mut buf).await.map_err(|e| Error::Sftp(format!("无法读取要上传的内容：{}", describe_local_io(&e))))?;
                 if n == 0 {
                     eof = true;
                     break;
@@ -501,8 +532,9 @@ impl Sftp {
         Ok(to_entry(File { filename: name, longname: String::new(), attrs }))
     }
 
-    /// 整个文件读进内存，给编辑器用。比 `max` 大就不读，直接报错；
-    /// 读的时候文件又变长了，只读到 stat 时的大小
+    /// 整个文件读进内存，给编辑器用。比 `max` 大就不读，直接报错。
+    /// 读到文件结束为止：/proc、/sys 下的文件 stat 出来大小是 0，有的服务器不报大小，照样读得出内容；
+    /// 读着读着超过 `max` 也报错
     pub async fn read_file(
         &self,
         path: &str,
@@ -513,8 +545,11 @@ impl Sftp {
         if attrs.file_type() == FileType::Dir {
             return Err(Error::Sftp("该路径是目录".into()));
         }
-        let size = attrs.size.unwrap_or(0);
-        if size > max {
+        check_readable(path, &attrs)?;
+        let size = attrs.size;
+        if let Some(size) = size
+            && size > max
+        {
             return Err(Error::Sftp(format!("文件大小为 {size} 字节，超过 {max} 字节的上限")));
         }
         let handle = self
@@ -523,8 +558,8 @@ impl Sftp {
             .await
             .map_err(sftp_err)?
             .handle;
-        let mut buf = Vec::with_capacity(size as usize);
-        let result = self.read_all(&handle, size, &mut buf, &mut on_progress).await;
+        let mut buf = Vec::with_capacity(size.unwrap_or(0).min(max) as usize);
+        let result = self.read_all(&handle, size, Some(max), &mut buf, &mut on_progress).await;
         let _ = self.raw.close(handle).await;
         result?;
         Ok(buf)
@@ -541,7 +576,7 @@ impl Sftp {
         if attrs.file_type() == FileType::Dir {
             return Err(Error::Sftp("无法下载目录".into()));
         }
-        let total = attrs.size.unwrap_or(0);
+        check_readable(path, &attrs)?;
         let handle = self
             .raw
             .open(path, OpenFlags::READ, FileAttributes::default())
@@ -549,28 +584,43 @@ impl Sftp {
             .map_err(sftp_err)?
             .handle;
         let result = self
-            .read_all(&handle, total, &mut dest, &mut on_progress)
+            .read_all(&handle, attrs.size, None, &mut dest, &mut on_progress)
             .await;
         let _ = self.raw.close(handle).await;
         result
     }
 
-    /// 按 stat 到的大小预先排好偏移、窗口内并发请求、按顺序写出。
-    /// 传输中文件变长的部分不读；变短则在第一个短读处停下。
+    /// 窗口内并发请求、按顺序写出，读到文件结束为止。`size` 是 stat 到的大小：
+    /// 知道大小时在这之内整窗并发，过了这个大小（文件变长了、/proc 这类报 0 的）就一块一块读，免得白发请求；
+    /// 服务器没报大小时一直整窗并发。`limit` 是最多读多少，超了报错。
+    /// 进度的 total 用 stat 的大小，读到的比它多时跟着 done 走
     async fn read_all<W: AsyncWrite + Unpin>(
         &self,
         handle: &str,
-        total: u64,
+        size: Option<u64>,
+        limit: Option<u64>,
         dest: &mut W,
         on_progress: &mut impl FnMut(TransferProgress),
     ) -> Result<u64> {
+        let total = size.unwrap_or(0);
         on_progress(TransferProgress { done: 0, total });
         let mut inflight = FuturesOrdered::new();
         let mut next = 0u64;
         let mut done = 0u64;
         loop {
-            while next < total && inflight.len() < WINDOW {
-                let len = (total - next).min(CHUNK as u64) as u32;
+            loop {
+                let window = match size {
+                    Some(size) if next >= size => 1,
+                    _ => WINDOW,
+                };
+                // 有上限时最多多读一块，用来发现超了
+                if inflight.len() >= window || limit.is_some_and(|l| next > l) {
+                    break;
+                }
+                let len = match size {
+                    Some(size) if next < size => (size - next).min(CHUNK as u64) as u32,
+                    _ => CHUNK as u32,
+                };
                 let at = next;
                 next += len as u64;
                 inflight.push_back(async move { (at, len, self.read_at(handle, at, len).await) });
@@ -580,7 +630,7 @@ impl Sftp {
             };
             let mut data = data?;
             // 服务器给少了但还没到文件尾（罕见），把剩下的补齐
-            while data.len() < len as usize {
+            while !data.is_empty() && data.len() < len as usize {
                 let more = self
                     .read_at(handle, at + data.len() as u64, len - data.len() as u32)
                     .await?;
@@ -589,14 +639,19 @@ impl Sftp {
                 }
                 data.extend_from_slice(&more);
             }
-            dest.write_all(&data).await?;
+            if let Some(limit) = limit
+                && done + data.len() as u64 > limit
+            {
+                return Err(Error::Sftp(format!("文件大小超过 {limit} 字节的上限")));
+            }
+            dest.write_all(&data).await.map_err(|e| Error::Sftp(format!("无法写入本机文件：{}", describe_local_io(&e))))?;
             done += data.len() as u64;
-            on_progress(TransferProgress { done, total });
+            on_progress(TransferProgress { done, total: total.max(done) });
             if data.len() < len as usize {
                 break;
             }
         }
-        dest.flush().await?;
+        dest.flush().await.map_err(|e| Error::Sftp(format!("无法写入本机文件：{}", describe_local_io(&e))))?;
         Ok(done)
     }
 
@@ -610,8 +665,79 @@ impl Sftp {
     }
 }
 
+/// 包住 SFTP 用的 channel 流，读到结束、读出错、或者 russh-sftp 的后台任务退出把它丢掉时，记下“已断开”
+struct Watched<S> {
+    inner: S,
+    closed: Arc<AtomicBool>,
+}
+
+impl<S> Drop for Watched<S> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let (before, room) = (buf.filled().len(), buf.remaining() > 0);
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let eof = room && matches!(&r, Poll::Ready(Ok(()))) && buf.filled().len() == before;
+        if eof || matches!(&r, Poll::Ready(Err(_))) {
+            self.closed.store(true, Ordering::Release);
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(&r, Poll::Ready(Err(_))) {
+            self.closed.store(true, Ordering::Release);
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 服务器给的名字像不像正常的文件名：不为空，不是 `.` `..`，不含 `/` 和 NUL
+fn normal_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
+/// 递归时超了层数或项数就报错
+fn check_limits(depth: usize, seen: usize) -> Result<()> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::Sftp(format!("文件夹嵌套超过 {MAX_DEPTH} 层，已停止（服务器上可能存在目录循环）")));
+    }
+    if seen > MAX_ENTRIES {
+        return Err(Error::Sftp(format!("文件夹中的项目超过 {} 万个，已停止", MAX_ENTRIES / 10_000)));
+    }
+    Ok(())
+}
+
+/// 设备、管道、套接字这类文件读不完（/dev/zero）或者会卡住（管道），不读。
+/// 服务器没给类型时照常读
+fn check_readable(path: &str, attrs: &FileAttributes) -> Result<()> {
+    let special = attrs
+        .permissions
+        .is_some_and(|m| matches!(m & 0o170000, 0o020000 | 0o060000 | 0o010000 | 0o140000));
+    if special {
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+        return Err(Error::Sftp(format!("「{}」是设备、管道等特殊文件，无法读取", untrusted(name, 200))));
+    }
+    Ok(())
+}
+
 /// 读满 `buf` 或读到流结束，返回读到的字节数
-async fn read_full<R: AsyncRead + Unpin>(src: &mut R, buf: &mut [u8]) -> Result<usize> {
+async fn read_full<R: AsyncRead + Unpin>(src: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         let n = src.read(&mut buf[filled..]).await?;
@@ -703,7 +829,7 @@ pub fn format_mode(mode: u32) -> String {
     s
 }
 
-/// 把 russh-sftp 的错误翻成界面能直接显示的中文
+/// 把 russh-sftp 的错误翻成界面能直接显示的中文。服务器给的说明文字清掉控制字符
 fn sftp_err(e: SftpError) -> Error {
     Error::Sftp(match e {
         SftpError::Status(s) => match s.status_code {
@@ -713,12 +839,14 @@ fn sftp_err(e: SftpError) -> Error {
             StatusCode::Failure if s.error_message.is_empty() || s.error_message == "Failure" => {
                 "操作失败".into()
             }
-            _ => format!("操作失败：{}", s.error_message),
+            _ => format!("操作失败：{}", untrusted(&s.error_message, 200)),
         },
         SftpError::Timeout => "SFTP 请求超时".into(),
-        SftpError::IO(msg) => format!("SFTP 连接中断：{msg}"),
-        SftpError::Limited(msg) => format!("超出服务器限制：{msg}"),
-        e => format!("SFTP 错误：{e}"),
+        SftpError::IO(msg) => format!("SFTP 连接中断：{}", untrusted(&msg, 200)),
+        SftpError::Limited(msg) => format!("超出服务器限制：{}", untrusted(&msg, 200)),
+        // 后台任务退出后 russh-sftp 报 “session closed”，下次操作会重新打开（Connection::sftp）
+        SftpError::UnexpectedBehavior(msg) if msg.contains("session closed") => "SFTP 会话已断开，请重试".into(),
+        e => format!("SFTP 错误：{}", untrusted(&e.to_string(), 200)),
     })
 }
 

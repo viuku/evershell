@@ -25,6 +25,9 @@ export function StatusBar({ session, monitor }: { session: SessionInfo | null; m
   }
 
   const where = `${session.user}@${session.host}${session.port === 22 ? '' : `:${session.port}`}`;
+  // 用户取消的连接（主机密钥、密码框点了取消）是“未连接”，不是“连接已断开”
+  const label = session.cancelled ? '未连接' : STATUS_TEXT[session.status];
+  const dot = session.cancelled ? 'footer__dot' : `footer__dot footer__dot--${session.status}`;
   const detail =
     (session.status === 'error' || session.status === 'closed') && session.error
       ? session.error
@@ -35,13 +38,13 @@ export function StatusBar({ session, monitor }: { session: SessionInfo | null; m
   return (
     <footer className="footer">
       <span className="footer__status">
-        <span className={`footer__dot footer__dot--${session.status}`} />
-        {STATUS_TEXT[session.status]} · {where}
+        <span className={dot} />
+        {label} · {where}
         {detail && <span className="muted ellipsis footer__detail" title={detail}>{` · ${detail}`}</span>}
       </span>
-      <span>UTF-8</span>
+      <span>{session.encoding}</span>
       <span>
-        xterm-256color · {session.cols}×{session.rows}
+        {session.termType} · {session.cols}×{session.rows}
       </span>
       <span className="footer__right" title={session.fingerprint ? `服务器指纹 ${session.fingerprint}` : undefined}>
         {latency != null ? `延迟 ${Math.round(latency)} ms` : ''}

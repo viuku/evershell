@@ -1,5 +1,5 @@
-import type { HostKeyInfo, HostKeyProblem, SecretStore } from '../types';
-import { readText, writeText } from './storage';
+import type { HostKeyInfo, HostKeyProblem, KnownHostEntry, SecretStore } from '../types';
+import { readTextStrict, writeText } from './storage';
 
 // 服务器指纹记录。内容就是 OpenSSH 的 known_hosts 格式，可以把 ~/.ssh/known_hosts 原样导进来。
 // 校验在 Rust 内核里做（crates/ssh-core/src/known_hosts.rs），这里只负责存取和增删行。
@@ -61,11 +61,13 @@ const MAX_ATTEMPTS = 10;
 export class KnownHostsStore {
   constructor(private readonly secrets: SecretStore) {}
 
-  /** 读不出来（比如钥匙串拒绝访问）时当作空记录：每台服务器都会再问一次，但不会放过对不上的指纹 */
+  /**
+   * 连接校验用。读不出来（比如钥匙串拒绝访问）时当作空记录：每台服务器都会再问一次，但不会放过对不上的指纹。
+   * 要改了再写回的不能用它，见 loadStrict
+   */
   async load(): Promise<string> {
-    if (!this.secrets.available) return readText(LOCAL_KEY) ?? '';
     try {
-      return (await this.secrets.get(SECRET_ID)) ?? '';
+      return await this.loadStrict();
     } catch (err) {
       console.error('[known-hosts] 读取指纹记录失败', err);
       return '';
@@ -94,11 +96,10 @@ export class KnownHostsStore {
 
   /**
    * 云同步用：全部非空行，原样（只去掉行尾的 \r）。读不出来时抛错，不当成空的：
-   * 当成空的话，同步会以为指纹全删了、把删除发到别的设备上
+   * 当成空的话，同步会以为指纹全删了、把删除发到别的设备上。抛错时这一轮同步失败，稍后重试
    */
   async lines(): Promise<string[]> {
-    if (!this.secrets.available) return splitLines(readText(LOCAL_KEY) ?? '');
-    return splitLines((await this.secrets.get(SECRET_ID)) ?? '');
+    return splitLines(await this.loadStrict());
   }
 
   /** 云同步用：整份改写所有行；和 trust / replace 排同一个队，不会互相覆盖 */
@@ -109,7 +110,14 @@ export class KnownHostsStore {
     });
   }
 
-  // 两个标签同时确认指纹时，读改写要排队，免得后写的覆盖先写的
+  /** 读不出来就抛错 */
+  private async loadStrict(): Promise<string> {
+    if (!this.secrets.available) return readTextStrict(LOCAL_KEY) ?? '';
+    return (await this.secrets.get(SECRET_ID)) ?? '';
+  }
+
+  // 两个标签同时确认指纹时，读改写要排队，免得后写的覆盖先写的。
+  // 读失败时整个修改作废并报错：拿空内容加一行写回，会把以前记下的指纹全部覆盖掉
   private modify(edit: (text: string) => string): Promise<void> {
     const prev = chains.get(this.secrets) ?? Promise.resolve();
     const next = prev.then(() => this.commit(edit));
@@ -124,7 +132,15 @@ export class KnownHostsStore {
    */
   private async commit(edit: (text: string) => string): Promise<void> {
     const { secrets } = this;
-    if (!secrets.available || !secrets.setIf) return this.save(edit(await this.load()));
+    if (!secrets.available || !secrets.setIf) {
+      let text: string;
+      try {
+        text = await this.loadStrict();
+      } catch (err) {
+        throw new Error(`无法读取已有的主机密钥记录，为避免将其覆盖，本次未写入（${errorText(err)}）`);
+      }
+      return this.save(edit(text));
+    }
     for (let i = 0; i < MAX_ATTEMPTS; i++) {
       const raw = await secrets.get(SECRET_ID);
       if (await secrets.setIf(SECRET_ID, raw, edit(raw ?? ''))) return;
@@ -134,8 +150,25 @@ export class KnownHostsStore {
 
   private async save(text: string): Promise<void> {
     if (this.secrets.available) await this.secrets.set(SECRET_ID, text);
-    else writeText(LOCAL_KEY, text);
+    // 写失败由这里报错给调用方，不再另外弹“无法保存设置”
+    else if (!writeText(LOCAL_KEY, text, { report: false })) throw new Error('本机存储空间不足或不可用');
   }
+}
+
+/** 记录里出现过的密钥类型（算法名），去重、照原顺序 */
+export function hostKeyTypes(entries: readonly KnownHostEntry[]): string[] {
+  return [...new Set(entries.map((e) => e.key.algorithm))];
+}
+
+/** 记录里的指纹，去重、照原顺序（同一把钥匙可能记了好几行） */
+export function uniqueFingerprints(entries: readonly KnownHostEntry[]): string[] {
+  return [...new Set(entries.map((e) => e.key.fingerprint))];
+}
+
+function errorText(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message;
+  return String(err);
 }
 
 function splitLines(text: string): string[] {

@@ -14,6 +14,7 @@
 - **推测的原因（没确认）**：服务器的登录脚本（`~/.bashrc` 之类）在非交互会话里往标准输出打印了文字，混进 SFTP 数据流，russh-sftp 把开头几个字节当成包长，长度超限。russh 的 `into_stream` 只读标准输出不读标准错误，所以是标准输出上的文字。
 - **复现**：`scripts/test-sshd.sh start --noisy`（SFTP 启动前先打印一行字），然后 `eval "$(scripts/test-sshd.sh env --noisy)" && cargo test -p ssh-core --test real_server sftp_roundtrip`（按名字子串匹配，全名 `sftp_roundtrip_in_tmpdir`）。
 - **打算的处理**：在 `crates/ssh-core/src/sftp.rs` 打开 SFTP 时识别这种情况，给出中文提示“服务器登录时输出了文字，干扰了文件传输”，并告诉用户怎么改登录脚本。
+- **执行命令那边已经处理**（2026-11-24）：快速删除、打包的脚本输出带标记，登录脚本打印的文字不影响结果判断（[file-ops.md](../specs/file-ops.md#安全)）。
 
 ### 全屏时收起侧栏，标签栏左边空一段（2026-10-18）
 
@@ -61,6 +62,20 @@ ring 用 getrandom 0.2，russh 和 vault 用 0.3。wasm32 下 0.3 要开 `wasm_j
 ### russh 自带的 known_hosts 不能用（2026-10-18）
 
 `russh::keys::known_hosts` 直接读写 `~/.ssh/known_hosts` 文件，wasm32 下整个模块都没编进去，也不认 `@revoked`、通配和 `!`。所以主机密钥校验自己写在 `crates/ssh-core/src/known_hosts.rs`，记录由界面存（桌面端保险箱、网页端浏览器），连接时整段传进来。哈希主机名的算法用 macOS 自带 `ssh-keygen -H` 生成的行做了单元测试。
+
+### exec 的命令由登录 shell 解析，`'\''` 只对 sh 系安全（2026-11-24）
+
+- **症状**：快速删除、打包在 fish、csh、tcsh 用户的服务器上出错，或者被特殊文件名注入命令。
+- **原因**：SSH 的 exec 请求由服务器用用户的登录 shell（`$SHELL -c`）解析。fish 在单引号里认 `\'` 和 `\\`，文件名 `x\'; reboot; #` 能跳出 `'\''` 写法的引号；tcsh 单引号里的 `!` 做历史展开，csh 单引号里不能有换行，多行脚本直接报 Unmatched '。
+- **处理**：exec 只发 `sh -s`，脚本从标准输入交给 sh（`crates/ssh-core/src/remote_cmd.rs`，规则在 [file-ops.md](../specs/file-ops.md#安全)）。监控的采样命令另有一套（双引号里不放 `$`、反引号、`\`、`"`、`!`，有测试管着），不带服务器上的名字，不受影响。
+
+### russh 握手卡住时，丢掉 connect 的 future 停不了后台任务（2026-11-24）
+
+`client::connect_stream` 收完版本信息就把会话放进后台任务，任务里拿着 TCP 连接；密钥交换卡住时心跳还没开始（只在认证后才发），任务会一直等。所以 `Connection::connect` 把流包了一层（`crates/ssh-core/src/net.rs` 的 `Abortable`），超时、出错、被取消时让读写失败，任务自己退出。测试在 `crates/ssh-core/tests/shell.rs` 的 `stalled_key_exchange_leaves_nothing_behind`。
+
+### russh-sftp 的会话断了没有接口能问（2026-11-24）
+
+`RawSftpSession` 的后台任务退出后，请求只会报 “session closed”，没有公开的 `is_closed`。`Sftp::open` 给 channel 流包了一层（`sftp.rs` 的 `Watched`），读到结束、出错或者流被丢掉时记下，`Connection::sftp` 据此重新打开。
 
 ### 浏览器的 WebSocket 不能跨线程（M0）
 
@@ -202,6 +217,10 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 `scripts/mac-window.sh shot` 报 `could not create image from window`，`screencapture` 截全屏是黑的：所有者的屏幕锁着或者在休眠。这时只能用 `scripts/mac-window.sh list` 确认进程和窗口在，样子等所有者回来再截，或者请他看。
 
+### 开着代理软件时，测试里造不出“域名解析失败”（2026-11-24）
+
+所有者的 Mac 上开着 fake-ip 模式的代理，`nonexistent.invalid` 这种不存在的域名也能解析出地址、连得上。测连接报错的测试别依赖域名解析失败；“拒绝连接”用刚放掉的本机端口造。
+
 ### 本机测试服务器是 macOS
 
-Linux 专属的东西（监控读 `/proc`）、密码登录、二次验证在 test-sshd 上测不了，要所有者用自己的服务器试。
+Linux 专属的东西（监控读 `/proc`）、密码登录、二次验证在 test-sshd 上测不了，要所有者用自己的服务器试。密码、键盘交互（二次验证）、多重认证的协议流程用 russh 自带的服务端在 `crates/ssh-core/tests/shell.rs` 里测（`GateServer`）。

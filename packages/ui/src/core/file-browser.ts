@@ -1,8 +1,15 @@
-import type { FileEntry, PermScope, SshSession } from '../types';
+import type { DownloadDirResult, FileEntry, PermScope, SshSession } from '../types';
 import { ancestors, basename, joinPath, normalizePath, parentPath } from './paths';
 import { emptySelection, pruneSelection, type Selection } from './selection';
 import { Store } from './store';
-import { trackTransfer } from './transfers-store';
+import {
+  isTransferCancelled,
+  localLocation,
+  queueTransfers,
+  recordUntransferred,
+  type QueueEntry,
+  type QueuedTransfer,
+} from './transfers-store';
 import { foldersToCreate, type UploadItem } from './upload-items';
 
 /** 左侧目录树的节点。children 为 null 表示还没加载过 */
@@ -68,6 +75,40 @@ function errorText(err: unknown): string {
   return String(err);
 }
 
+/** 改权限时真正要改的项：符号链接不改（SFTP 改链接的权限会改到它指向的文件上） */
+export function chmodTargets(list: readonly FileEntry[]): FileEntry[] {
+  return list.filter((e) => e.kind !== 'link');
+}
+
+/** 打包传输解压出来的几项 → 传输记录里显示的位置：一项写它的路径，多项写第一项再加「等 N 项」 */
+export function packedLocation(paths: readonly string[]): string | null {
+  const first = paths[0];
+  const where = first === undefined ? null : localLocation(first);
+  if (!where) return null;
+  return paths.length === 1 ? where : `${where} 等 ${paths.length} 项`;
+}
+
+/** 快速删除要删的绝对路径 */
+export function removeFastPaths(dir: string, list: readonly FileEntry[]): string[] {
+  return list.map((e) => joinPath(dir, e.name));
+}
+
+/** 快速删除确认框里给人看的命令，和内核实际执行的一样逐个加单引号（crates/ssh-core/src/remote_cmd.rs） */
+export function removeFastCommand(dir: string, list: readonly FileEntry[]): string {
+  const quoted = removeFastPaths(dir, list).map((p) => `'${p.replace(/'/g, `'\\''`)}'`);
+  return `rm -rf -- ${quoted.join(' ')}`;
+}
+
+/**
+ * 重命名对话框里填的名字 → 要改成的名字。原样确定、或者去掉首尾空格后和原来一样时返回 null，什么也不做：
+ * 原名首尾带空格的（「 a.txt 」）原样确定时不能被悄悄改成「a.txt」
+ */
+export function renameTarget(current: string, input: string): string | null {
+  if (input === current) return null;
+  const name = input.trim();
+  return name === current ? null : name;
+}
+
 /**
  * 一个会话的 SFTP 浏览状态：当前目录、文件列表、目录树。
  * 由 SessionManager 持有，切换标签回来时状态还在。
@@ -106,13 +147,18 @@ export class FileBrowser {
 
   /**
    * 进目录。进的是当前目录（刷新）时保留选中（列完去掉已经没有的），也不清掉刚才操作失败的提示：
-   * 删除、上传完都会刷新，提示要留着
+   * 删除、上传完都会刷新，提示要留着。
+   * 换了目录时旧目录的行和报错马上清掉：新列表回来之前，旧行配上新目录会拼出不存在的路径
    */
   async open(path: string): Promise<void> {
     const target = normalizePath(path);
     const seq = ++this.seq;
     const same = target === this.store.get().cwd;
-    this.patch({ cwd: target, loading: true, ...(same ? {} : { selection: emptySelection, opError: null }) });
+    this.patch({
+      cwd: target,
+      loading: true,
+      ...(same ? {} : { entries: [], error: null, selection: emptySelection, opError: null }),
+    });
     try {
       const entries = sortEntries(await this.session.listDir(target));
       if (seq !== this.seq) return;
@@ -216,11 +262,14 @@ export class FileBrowser {
     }
   }
 
-  private async op(run: () => Promise<void>): Promise<boolean> {
+  // 下面的文件操作都由调用方传入 dir：发起操作（打开菜单、按快捷键、弹确认框）时画面上的目录。
+  // 不在执行时读当前目录：勾着「跟随终端目录」时它可能在确认框弹着时就换了，会删到新目录里的同名项
+
+  private async op(dir: string, run: () => Promise<void>): Promise<boolean> {
     try {
       await run();
       this.patch({ opError: null });
-      this.refresh();
+      this.refreshIfShowing(dir);
       return true;
     } catch (err) {
       this.patch({ opError: errorText(err) });
@@ -228,50 +277,45 @@ export class FileBrowser {
     }
   }
 
-  mkdir(name: string): Promise<boolean> {
-    const { cwd } = this.store.get();
-    if (!cwd) return Promise.resolve(false);
-    return this.op(() => this.session.mkdir(joinPath(cwd, name)));
+  mkdir(dir: string, name: string): Promise<boolean> {
+    return this.op(dir, () => this.session.mkdir(joinPath(dir, name)));
   }
 
   /** 新建空文件；已经有同名的就报错，不覆盖 */
-  createFile(name: string): Promise<boolean> {
-    const { cwd } = this.store.get();
-    if (!cwd) return Promise.resolve(false);
-    const path = joinPath(cwd, name);
-    return this.op(async () => {
+  createFile(dir: string, name: string): Promise<boolean> {
+    const path = joinPath(dir, name);
+    return this.op(dir, async () => {
       if (await this.statTarget(path)) throw new Error(`已存在名为「${name}」的项目`);
       await this.session.upload(path, new Blob([]));
     });
   }
 
   /** 删除，文件夹连同里面的内容一起删。一项失败不影响其他项，最后报第一个失败的 */
-  async removeMany(list: readonly FileEntry[]): Promise<void> {
-    const { cwd } = this.store.get();
-    if (!cwd || list.length === 0) return;
+  async removeMany(dir: string, list: readonly FileEntry[]): Promise<void> {
+    if (list.length === 0) return;
     // 文件夹里东西多时要删一阵子，表中间提示一下，不然像没反应
     const slow = list.some((e) => e.kind === 'dir');
     if (slow) this.patch({ busy: '正在删除…' });
     let failed: string | null = null;
     for (const entry of list) {
       try {
-        await this.session.remove(joinPath(cwd, entry.name), entry.kind === 'dir');
+        await this.session.remove(joinPath(dir, entry.name), entry.kind === 'dir');
       } catch (err) {
         failed ??= `删除「${entry.name}」失败：${errorText(err)}`;
       }
     }
     this.patch({ busy: null, opError: failed });
-    if (this.store.get().cwd === cwd) this.refresh();
+    this.refreshIfShowing(dir);
   }
 
-  rename(entry: FileEntry, newName: string): Promise<boolean> {
-    const { cwd } = this.store.get();
-    if (!cwd || newName === entry.name) return Promise.resolve(false);
-    return this.op(() => this.session.rename(joinPath(cwd, entry.name), joinPath(cwd, newName)));
+  rename(dir: string, entry: FileEntry, newName: string): Promise<boolean> {
+    if (newName === entry.name) return Promise.resolve(false);
+    return this.op(dir, () => this.session.rename(joinPath(dir, entry.name), joinPath(dir, newName)));
   }
 
   /**
    * 上传到 dest：先按层建好文件夹（已经有的直接用），再一个个传文件。
+   * 文件先全部登记成排队中，传之前、传的途中都能取消；取消的不算失败。
    * 同名的覆不覆盖由调用方先问好（core/upload-items.ts 的 findClashes）
    */
   async upload(dest: string, items: readonly UploadItem[]): Promise<void> {
@@ -287,21 +331,44 @@ export class FileBrowser {
         return;
       }
     }
-    for (const { path: rel, file } of items) {
-      if (!file) continue;
-      const dir = parentPath(at(rel)) ?? dest;
+    const files = items.flatMap(({ path, file }) => (file ? [{ rel: path, file }] : []));
+    const jobs = queueTransfers(
+      'up',
+      files.map(({ rel, file }) => ({ name: file.name, route: `本机 → ${parentPath(at(rel)) ?? dest}`, total: file.size })),
+    );
+    for (const [i, { rel, file }] of files.entries()) {
       try {
-        await trackTransfer('up', file.name, `本机 → ${dir}`, file.size, (onProgress) =>
-          this.session.upload(at(rel), file, onProgress),
-        );
+        await jobs[i]!.run((onProgress, signal) => this.session.upload(at(rel), file, onProgress, signal));
       } catch (err) {
-        this.patch({ opError: `上传 ${rel} 失败：${errorText(err)}` });
+        if (isTransferCancelled(err)) continue;
+        this.patch({ opError: `上传「${rel}」失败：${errorText(err)}` });
+        const rest = files.slice(i + 1).map((x, k) => ({ job: jobs[i + 1 + k]!, size: x.file.size }));
+        if (await this.giveUpIfGone('up', `本机 → ${dest}`, rest)) return;
       }
     }
     this.refreshIfUnder(dest);
     // 传进了别的目录（拖到左边树上）：树上那一层已经展开过的话，把新文件夹补上
     const node = findNode(this.store.get().root, dest);
     if (dest !== this.store.get().cwd && node?.children && foldersToCreate(items).length > 0) void this.loadChildren(dest);
+  }
+
+  /**
+   * 一项失败后看会话还在不在：断开了的话，剩下还在排队的不再逐个去试（每个都会失败一次，
+   * 传几千个文件的文件夹时会刷出几千条），从列表里拿掉，合成一条「其余 N 项」的记录。
+   * 返回是否断开了；剩下的都已取消、或者没有剩下的时不去查，返回 false
+   */
+  private async giveUpIfGone(
+    dir: 'up' | 'down',
+    route: string,
+    rest: readonly { job: QueuedTransfer; size: number }[],
+  ): Promise<boolean> {
+    if (!rest.some(({ job }) => !job.cancelled)) return false;
+    if (!(await this.sessionGone())) return false;
+    // 查的这一会儿里用户又取消了的，照常显示「已取消」
+    const left = rest.filter(({ job }) => !job.cancelled);
+    for (const { job } of left) job.drop();
+    if (left.length > 0) recordUntransferred(dir, left.length, route, left.reduce((n, r) => n + r.size, 0));
+    return true;
   }
 
   /** 建文件夹；已经有同名的文件夹时直接用 */
@@ -312,6 +379,17 @@ export class FileBrowser {
       const there = await this.statTarget(path);
       if (there?.kind !== 'dir') throw err;
     }
+  }
+
+  /**
+   * 传输失败后看会话还在不在：连家目录都取不到就是断开了（每次连接都是新的会话对象，断了不会再好）。
+   * 断了的话剩下的不再逐个去试
+   */
+  private async sessionGone(): Promise<boolean> {
+    return this.session.homeDir().then(
+      () => false,
+      () => true,
+    );
   }
 
   /** 改动发生在 dir 里：dir 就是当前目录、或者是当前目录下的文件夹（拖到某个文件夹上）时刷新 */
@@ -330,72 +408,102 @@ export class FileBrowser {
     return !!this.session.packDownload;
   }
 
-  async downloadMany(list: readonly FileEntry[]): Promise<void> {
-    for (const entry of list) await this.download(entry);
+  /** 下载一项登记到传输列表时的样子：下载文件夹先要统计，不知道总大小 */
+  private downloadEntry(dir: string, entry: FileEntry): QueueEntry {
+    const folder = entry.kind === 'dir' && !!this.session.downloadDir;
+    return { name: entry.name, route: `${dir} → 本机`, total: folder ? 0 : entry.size, waiting: folder ? '正在统计文件…' : null };
   }
 
-  async download(entry: FileEntry): Promise<void> {
-    const { cwd } = this.store.get();
-    if (!cwd) return;
-    const path = joinPath(cwd, entry.name);
-    const dirDownload = entry.kind === 'dir' ? this.session.downloadDir?.bind(this.session) : undefined;
+  /** 一个个下载，先全部登记成排队中；会话断开后剩下的不再逐个去试，合成一条记录 */
+  async downloadMany(dir: string, list: readonly FileEntry[]): Promise<void> {
+    const jobs = queueTransfers(
+      'down',
+      list.map((e) => this.downloadEntry(dir, e)),
+    );
+    for (const [i, entry] of list.entries()) {
+      if ((await this.runDownload(dir, entry, jobs[i]!)) !== 'failed') continue;
+      const rest = list.slice(i + 1).map((e, k) => ({ job: jobs[i + 1 + k]!, size: e.kind === 'dir' ? 0 : e.size }));
+      if (await this.giveUpIfGone('down', `${dir} → 本机`, rest)) return;
+    }
+  }
+
+  /** 下载到本机，传输记录里写上实际存到哪（重名时后端会加序号）。返回是否下载成功，取消了的算没成功 */
+  async download(dir: string, entry: FileEntry): Promise<boolean> {
+    const [job] = queueTransfers('down', [this.downloadEntry(dir, entry)]);
+    return (await this.runDownload(dir, entry, job!)) === 'done';
+  }
+
+  private async runDownload(dir: string, entry: FileEntry, job: QueuedTransfer): Promise<'done' | 'cancelled' | 'failed'> {
+    const path = joinPath(dir, entry.name);
+    const downloadDir = entry.kind === 'dir' ? this.session.downloadDir?.bind(this.session) : undefined;
     try {
-      if (dirDownload) {
-        await trackTransfer('down', entry.name, `${cwd} → 本机`, 0, (onProgress) => dirDownload(path, onProgress), '正在统计文件…');
+      if (downloadDir) {
+        await job.run((onProgress, signal) => downloadDir(path, onProgress, signal), {
+          savedTo: (r: DownloadDirResult) => localLocation(r.path),
+          renamed: (r) => r.renamed,
+        });
       } else {
-        await trackTransfer('down', entry.name, `${cwd} → 本机`, entry.size, (onProgress) => this.session.download(path, onProgress));
+        await job.run((onProgress, signal) => this.session.download(path, onProgress, signal), { savedTo: localLocation });
       }
+      return 'done';
     } catch (err) {
-      this.patch({ opError: `下载 ${entry.name} 失败：${errorText(err)}` });
+      if (isTransferCancelled(err)) return 'cancelled';
+      this.patch({ opError: `下载「${entry.name}」失败：${errorText(err)}` });
+      return 'failed';
     }
   }
 
   /** 打包传输：服务器上打成一个压缩包，下载下来自动解压（docs/specs/file-ops.md） */
-  async packDownload(list: readonly FileEntry[]): Promise<void> {
-    const { cwd } = this.store.get();
+  async packDownload(dir: string, list: readonly FileEntry[]): Promise<void> {
     const pack = this.session.packDownload?.bind(this.session);
     const first = list[0];
-    if (!cwd || !pack || !first) return;
+    if (!pack || !first) return;
     const label = list.length === 1 ? `${first.name}（打包）` : `${first.name} 等 ${list.length} 项（打包）`;
     const names = list.map((e) => e.name);
+    const [job] = queueTransfers('down', [{ name: label, route: `${dir} → 本机`, total: 0, waiting: '正在服务器上打包…' }]);
     try {
-      await trackTransfer('down', label, `${cwd} → 本机`, 0, (onProgress) => pack(cwd, names, onProgress), '正在服务器上打包…');
+      await job!.run((onProgress, signal) => pack(dir, names, onProgress, signal), {
+        savedTo: packedLocation,
+        revealPath: (paths) => (paths[0] === undefined ? null : localLocation(paths[0])),
+      });
     } catch (err) {
-      this.patch({ opError: `打包传输失败：${errorText(err)}` });
+      if (!isTransferCancelled(err)) this.patch({ opError: `打包传输失败：${errorText(err)}` });
     }
   }
 
-  /** 改权限，scope 见 types.ts 的 PermScope。一项失败不影响其他项，最后报第一个失败的 */
-  async chmodMany(list: readonly FileEntry[], mode: number, scope: PermScope): Promise<void> {
-    const { cwd } = this.store.get();
-    if (!cwd || list.length === 0) return;
-    const slow = scope !== 'self' && list.some((e) => e.kind === 'dir');
+  /**
+   * 改权限，scope 见 types.ts 的 PermScope。符号链接跳过：SFTP 改链接的权限会改到它指向的文件上
+   * （docs/specs/file-ops.md）。一项失败不影响其他项，最后报第一个失败的
+   */
+  async chmodMany(dir: string, list: readonly FileEntry[], mode: number, scope: PermScope): Promise<void> {
+    const targets = chmodTargets(list);
+    if (targets.length === 0) return;
+    const slow = scope !== 'self' && targets.some((e) => e.kind === 'dir');
     if (slow) this.patch({ busy: '正在修改权限…' });
     let failed: string | null = null;
-    for (const entry of list) {
+    for (const entry of targets) {
       try {
-        await this.session.chmod(joinPath(cwd, entry.name), mode, scope);
+        await this.session.chmod(joinPath(dir, entry.name), mode, scope);
       } catch (err) {
         failed ??= `修改「${entry.name}」的权限失败：${errorText(err)}`;
       }
     }
     this.patch({ busy: null, opError: failed });
-    if (this.store.get().cwd === cwd) this.refresh();
+    this.refreshIfShowing(dir);
   }
 
   /** 快速删除：服务器上一条 rm -rf 删掉选中的全部 */
-  async removeFast(list: readonly FileEntry[]): Promise<void> {
-    const { cwd } = this.store.get();
-    if (!cwd || list.length === 0) return;
+  async removeFast(dir: string, list: readonly FileEntry[]): Promise<void> {
+    if (list.length === 0) return;
     this.patch({ busy: '正在删除…' });
     let failed: string | null = null;
     try {
-      await this.session.removeFast(list.map((e) => joinPath(cwd, e.name)));
+      await this.session.removeFast(removeFastPaths(dir, list));
     } catch (err) {
       failed = errorText(err);
     }
     this.patch({ busy: null, opError: failed });
-    if (this.store.get().cwd === cwd) this.refresh();
+    this.refreshIfShowing(dir);
   }
 
   /** 界面上的操作失败了（比如复制到剪贴板），和文件操作失败一样显示在文件表上方 */

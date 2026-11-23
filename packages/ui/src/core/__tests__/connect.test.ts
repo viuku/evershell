@@ -1,5 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
-import { askServerPassword, authForReconnect, isAuthFailure, isBlankPassword, resolveAuth, secretKeys, type AuthPrompts } from '../connect';
+import {
+  askServerPassword,
+  authForReconnect,
+  connectSettings,
+  describeTarget,
+  isAuthFailure,
+  isBlankPassword,
+  needsKeyPassword,
+  needsPassword,
+  resolveAuth,
+  secretKeys,
+  withoutPassword,
+  type AuthPrompts,
+} from '../connect';
 import { DEFAULT_ADVANCED, type ServerRecord } from '../hosts-store';
 import type { SecretStore } from '../../types';
 
@@ -118,5 +131,75 @@ describe('重连用哪份认证', () => {
   it('改成公钥认证就用公钥', () => {
     const fresh = { ...typed, auth: { type: 'key' as const, privateKey: 'k' } };
     expect(authForReconnect(fresh, typed)).toEqual(fresh.auth);
+  });
+
+  it('私钥之后输过的密码（多重认证）也沿用', () => {
+    const key = { ...typed, auth: { type: 'key' as const, privateKey: 'k', password: 'second' } };
+    const fresh = { ...typed, auth: { type: 'key' as const, privateKey: 'k2' } };
+    expect(authForReconnect(fresh, key)).toEqual({ type: 'key', privateKey: 'k2', password: 'second' });
+    expect(authForReconnect({ ...fresh, host: '192.0.2.9' }, key)).toEqual(fresh.auth);
+  });
+});
+
+describe('resolveAuth（公钥认证）', () => {
+  const keyServer: ServerRecord = { ...server, auth: 'key' };
+
+  it('私钥之后要的密码记住过，就一起带上', async () => {
+    const secrets = memorySecrets({
+      [secretKeys.privateKey('srv1')]: 'PEM',
+      [secretKeys.password('srv1')]: 'second',
+    });
+    expect(await resolveAuth(keyServer, secrets, prompts())).toEqual({ type: 'key', privateKey: 'PEM', passphrase: undefined, password: 'second' });
+  });
+
+  it('没记住就只有私钥', async () => {
+    const secrets = memorySecrets({ [secretKeys.privateKey('srv1')]: 'PEM' });
+    expect(await resolveAuth(keyServer, secrets, prompts())).toEqual({ type: 'key', privateKey: 'PEM', passphrase: undefined });
+  });
+});
+
+describe('认出要再问一次密码的两种情况', () => {
+  it('不带密码试过、服务器要密码；验证码答错、密码错都不算', () => {
+    expect(needsPassword('认证失败：服务器要求输入密码')).toBe(true);
+    expect(needsPassword('认证失败：验证信息不正确')).toBe(false);
+    expect(needsPassword('认证失败：用户名或密码不正确')).toBe(false);
+  });
+
+  it('私钥过了、服务器还要密码', () => {
+    expect(needsKeyPassword('私钥已通过验证，服务器还要求输入密码')).toBe(true);
+    expect(needsKeyPassword('认证失败：服务器不接受该私钥，或用户名不正确')).toBe(false);
+  });
+
+  it('去掉输错的密码', () => {
+    expect(withoutPassword({ type: 'password', password: 'x' })).toEqual({ type: 'password', password: '' });
+    expect(withoutPassword({ type: 'key', privateKey: 'k', passphrase: 'p', password: 'x' })).toEqual({ type: 'key', privateKey: 'k', passphrase: 'p' });
+  });
+
+  it('用户名@主机，端口不是 22 时带上', () => {
+    expect(describeTarget({ user: 'root', host: '192.0.2.1', port: 22 })).toBe('root@192.0.2.1');
+    expect(describeTarget({ user: 'root', host: '192.0.2.1', port: 2200 })).toBe('root@192.0.2.1:2200');
+  });
+});
+
+describe('“高级”页的设置', () => {
+  it('快速连接用默认值', () => {
+    expect(connectSettings(null)).toEqual({ keepAliveSecs: 15, termType: 'xterm-256color', encoding: 'UTF-8' });
+    expect(connectSettings(undefined)).toEqual(connectSettings({ ...DEFAULT_ADVANCED }));
+  });
+
+  it('保存的值照用，0 表示不发心跳', () => {
+    expect(connectSettings({ ...DEFAULT_ADVANCED, keepAliveSecs: 0, termType: 'vt100', encoding: 'GBK' })).toEqual({
+      keepAliveSecs: 0,
+      termType: 'vt100',
+      encoding: 'GBK',
+    });
+    // 大小写不同的编码名按下拉框里的写法
+    expect(connectSettings({ encoding: 'big5' }).encoding).toBe('Big5');
+  });
+
+  it('下拉框里没有的值、不像秒数的心跳按默认值', () => {
+    expect(connectSettings({ keepAliveSecs: -5, termType: 'xterm\r\nevil', encoding: 'GB18030' })).toEqual(connectSettings(null));
+    expect(connectSettings({ keepAliveSecs: 1.5 }).keepAliveSecs).toBe(15);
+    expect(connectSettings({ keepAliveSecs: Number.NaN }).keepAliveSecs).toBe(15);
   });
 });

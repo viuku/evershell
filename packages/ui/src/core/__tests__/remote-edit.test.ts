@@ -1,11 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import type { FileEntry, SshSession, TransferProgress } from '../../types';
 import { EditorDocs } from '../editor-docs';
-import { decodeText, EDIT_MAX_BYTES, encodeText, localChannelPair, RemoteEdit } from '../remote-edit';
+import {
+  decodeText,
+  EDIT_MAX_BYTES,
+  encodeText,
+  localChannelPair,
+  RemoteEdit,
+  sameServer,
+  type SessionDirectory,
+} from '../remote-edit';
+import type { SessionInfo } from '../session-manager';
 
 const enc = (s: string) => new TextEncoder().encode(s);
 /** 等消息在两头之间来回几趟 */
 const settle = () => new Promise((r) => setTimeout(r, 0));
+const settleMany = async (n = 8) => {
+  for (let i = 0; i < n; i++) await settle();
+};
 
 describe('decodeText', () => {
   it('普通文本', () => {
@@ -71,10 +83,13 @@ class FakeSession {
 
   /** 上传卡在一半，测进度用 */
   hold: Promise<void> | null = null;
+  /** 上传到一半失败 */
+  fail = false;
 
   upload = async (path: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void> => {
     onProgress?.({ done: Math.floor(data.size / 2), total: data.size });
     if (this.hold) await this.hold;
+    if (this.fail) throw new Error('连接已断开');
     onProgress?.({ done: data.size, total: data.size });
     const text = await data.text();
     this.uploads.push(text);
@@ -296,5 +311,211 @@ describe('RemoteEdit 和 EditorDocs', () => {
     await t.main.open('s1', '/a');
     await settle();
     expect(t.docs.store.get().tabs).toEqual([]);
+  });
+});
+
+describe('上传中再次保存', () => {
+  async function opened(text = 'v0') {
+    const t = setup();
+    t.docs.start();
+    t.fake.put('/f', text);
+    await t.main.open('s1', '/f');
+    await settle();
+    const id = t.docs.store.get().activeId!;
+    const tab = () => t.docs.store.get().tabs[0]!;
+    return { t, id, tab };
+  }
+
+  it('这次传完接着传最新的那份；中间状态仍是正在上传，存好的编号如实', async () => {
+    const { t, id, tab } = await opened();
+    let release1!: () => void;
+    t.fake.hold = new Promise((r) => (release1 = r));
+    const s1 = t.docs.save(id, 'v1');
+    await settleMany();
+    // 正在上传时连按两次：只记最新的
+    const s2 = t.docs.save(id, 'v2');
+    const s3 = t.docs.save(id, 'v3');
+    expect(s1).not.toBeNull();
+    expect(s2).not.toBe(s1);
+    expect(tab()).toMatchObject({ status: 'saving', savedSeq: null });
+
+    let release2!: () => void;
+    t.fake.hold = new Promise((r) => (release2 = r));
+    release1();
+    await settleMany();
+    expect(t.fake.uploads).toEqual(['v1']);
+    expect(tab()).toMatchObject({ status: 'saving', savedSeq: s1 });
+
+    release2();
+    await settleMany();
+    expect(t.fake.uploads).toEqual(['v1', 'v3']);
+    expect(tab()).toMatchObject({ status: 'saved', savedSeq: s3, conflict: null });
+  });
+
+  it('上传失败时，上传期间又按的那次不再发，等用户看了原因再存', async () => {
+    const { t, id, tab } = await opened();
+    let release!: () => void;
+    t.fake.hold = new Promise((r) => (release = r));
+    t.fake.fail = true;
+    t.docs.save(id, 'v1');
+    await settleMany();
+    t.docs.save(id, 'v2');
+    release();
+    await settleMany();
+    expect(tab()).toMatchObject({ status: 'error', error: '保存失败：连接已断开' });
+    t.fake.fail = false;
+    await settleMany();
+    expect(t.fake.uploads).toEqual([]);
+
+    // 再存一次就正常传
+    t.docs.save(id, 'v2');
+    await settleMany();
+    expect(t.fake.uploads).toEqual(['v2']);
+    expect(tab().status).toBe('saved');
+  });
+
+  it('正在重新载入时不存', async () => {
+    const { t, id } = await opened();
+    t.docs.reload(id);
+    expect(t.docs.save(id, 'x')).toBeNull();
+  });
+});
+
+describe('关会话标签', () => {
+  it('主窗口知道哪些文件没保存', async () => {
+    const t = setup();
+    t.docs.start();
+    t.fake.put('/etc/a.conf', 'x');
+    t.fake.put('/etc/b.conf', 'y');
+    await t.main.open('s1', '/etc/a.conf');
+    await t.main.open('s1', '/etc/b.conf');
+    await settle();
+    const [a, b] = t.docs.store.get().tabs;
+    t.docs.setDirty(a!.id, true);
+    t.docs.setDirty(b!.id, true);
+    await settle();
+    expect(t.main.unsavedIn('s1')).toEqual(['a.conf', 'b.conf']);
+    expect(t.main.unsavedIn('s2')).toEqual([]);
+
+    t.docs.setDirty(a!.id, false);
+    t.docs.reload(b!.id);
+    await settleMany();
+    expect(t.main.unsavedIn('s1')).toEqual([]);
+  });
+
+  it('标签关掉后，重新连上同一台服务器（新标签）就能接着保存', async () => {
+    const old = new FakeSession();
+    old.put('/etc/hosts', 'a\n');
+    const fresh = new FakeSession();
+    fresh.files = old.files;
+    const [mainPort, editorPort] = localChannelPair();
+    // 现在连着的会话标签；s1 是打开文件的那个
+    type Live = { id: string; host: string; port: number; user: string; fake: FakeSession };
+    let live: Live[] = [{ id: 's1', host: 'web-01.example', port: 22, user: 'root', fake: old }];
+    const info = (s: Live) => ({ id: s.id, name: 'web-01', host: s.host, port: s.port, user: s.user }) as SessionInfo;
+    const directory: SessionDirectory = {
+      getSnapshot: () => ({ tabs: live.map((s) => ({ id: s.id, session: info(s), info: null })), activeId: null, groups: {} }),
+      connected: (id) => {
+        const s = live.find((x) => x.id === id);
+        return s ? { session: s.fake.asSession(), info: info(s) } : null;
+      },
+    };
+    const refreshed: string[] = [];
+    const main = new RemoteEdit(
+      mainPort,
+      (sid) => {
+        const c = directory.connected(sid);
+        return c ? { session: c.session, host: `${c.info.user}@${c.info.name}` } : null;
+      },
+      () => {},
+      (sid) => refreshed.push(sid),
+    );
+    main.start();
+    const docs = new EditorDocs(editorPort);
+    docs.start();
+    await main.open('s1', '/etc/hosts');
+    await settle();
+    const id = docs.store.get().activeId!;
+    const tab = () => docs.store.get().tabs[0]!;
+
+    // 关掉 s1 的标签
+    main.releaseSession({ id: 's1', host: 'web-01.example', port: 22, user: 'root' }, directory);
+    live = [];
+    docs.save(id, 'b\n');
+    await settleMany();
+    expect(tab()).toMatchObject({ status: 'error', error: '会话已断开，请重新连接后再保存' });
+
+    // 换了用户名的不算同一台
+    live = [{ id: 's5', host: 'web-01.example', port: 22, user: 'deploy', fake: fresh }];
+    docs.save(id, 'b\n');
+    await settleMany();
+    expect(tab().status).toBe('error');
+
+    live.push({ id: 's6', host: 'WEB-01.example', port: 22, user: 'root', fake: fresh });
+    docs.save(id, 'b\n');
+    await settleMany();
+    expect(tab().status).toBe('saved');
+    expect(fresh.uploads).toEqual(['b\n']);
+    expect(refreshed).toEqual(['s6']);
+
+    // 从新标签再打开同一个文件：切过去，不开第二份
+    await main.open('s6', '/etc/hosts');
+    await settle();
+    expect(main.openCount).toBe(1);
+  });
+
+  it('原标签断开但没关，另开新标签连上同一台服务器，也能接着保存', async () => {
+    const old = new FakeSession();
+    old.put('/etc/hosts', 'a\n');
+    const fresh = new FakeSession();
+    fresh.files = old.files;
+    const [mainPort, editorPort] = localChannelPair();
+    type Live = { id: string; host: string; port: number; user: string; fake: FakeSession; up: boolean };
+    const live: Live[] = [{ id: 's1', host: 'web-01.example', port: 22, user: 'root', fake: old, up: true }];
+    const info = (s: Live) => ({ id: s.id, name: 'web-01', host: s.host, port: s.port, user: s.user }) as SessionInfo;
+    const directory: SessionDirectory = {
+      getSnapshot: () => ({ tabs: live.map((s) => ({ id: s.id, session: info(s), info: null })), activeId: null, groups: {} }),
+      connected: (id) => {
+        const s = live.find((x) => x.id === id && x.up);
+        return s ? { session: s.fake.asSession(), info: info(s) } : null;
+      },
+    };
+    const main = new RemoteEdit(
+      mainPort,
+      (sid) => {
+        const c = directory.connected(sid);
+        return c ? { session: c.session, host: `${c.info.user}@${c.info.name}` } : null;
+      },
+      () => {},
+      undefined,
+      directory,
+    );
+    main.start();
+    const docs = new EditorDocs(editorPort);
+    docs.start();
+    await main.open('s1', '/etc/hosts');
+    await settle();
+    const id = docs.store.get().activeId!;
+    const tab = () => docs.store.get().tabs[0]!;
+
+    // s1 断开了，标签还在；没有别的连着同一台的会话
+    live[0]!.up = false;
+    docs.save(id, 'b\n');
+    await settleMany();
+    expect(tab()).toMatchObject({ status: 'error', error: '会话已断开，请重新连接后再保存' });
+
+    // 新开 s2 连上同一台：不用回原标签重连就能存
+    live.push({ id: 's2', host: 'web-01.example', port: 22, user: 'root', fake: fresh, up: true });
+    docs.save(id, 'b\n');
+    await settleMany();
+    expect(tab().status).toBe('saved');
+    expect(fresh.uploads).toEqual(['b\n']);
+  });
+
+  it('sameServer：主机不分大小写，端口和用户名都要一样', () => {
+    const a = { host: 'Web-01', port: 22, user: 'root' };
+    expect(sameServer(a, { host: 'web-01', port: 22, user: 'root' })).toBe(true);
+    expect(sameServer(a, { host: 'web-01', port: 2222, user: 'root' })).toBe(false);
+    expect(sameServer(a, { host: 'web-01', port: 22, user: 'admin' })).toBe(false);
   });
 });

@@ -6,7 +6,8 @@ import type { ProcDetail } from '../../types';
 import { SortHead } from './InfoTabView';
 
 /** 进程页：服务器上的全部进程，表头点着排序，点一行选中 */
-export function ProcessTab({ procs }: { procs: ProcDetail[] | null }) {
+/** connected 为 false 时还没取到全部进程就断开了，不再显示「正在读取…」 */
+export function ProcessTab({ procs, connected }: { procs: ProcDetail[] | null; connected: boolean }) {
   const sort = useStore(procTableSort);
   const [selected, setSelected] = useState<number | null>(null);
   const rows = useMemo(() => (procs ? sortProcTable(procs, sort) : null), [procs, sort]);
@@ -23,7 +24,7 @@ export function ProcessTab({ procs }: { procs: ProcDetail[] | null }) {
         <SortHead label="位置" by="exe" sort={sort} onSort={onSort} />
       </div>
       {!rows ? (
-        <div className="empty">正在读取…</div>
+        <div className="empty">{connected ? '正在读取…' : '暂无数据'}</div>
       ) : (
         rows.map((p) => {
           const on = p.pid === selected;

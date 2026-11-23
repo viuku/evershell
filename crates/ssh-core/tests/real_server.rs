@@ -22,7 +22,7 @@ async fn connect() -> Option<(Connection, String)> {
     let pem = std::fs::read_to_string(key).unwrap();
     // 本机测试服务器，不校验指纹（指纹校验在 tests/shell.rs 和桌面端测试里测）
     let cfg = ConnectConfig::new(HostKeyCheck::AcceptAny);
-    let conn = Connection::connect(stream, &user, Auth::PrivateKey { pem, passphrase: None }, &cfg)
+    let conn = Connection::connect(stream, &user, Auth::PrivateKey { pem, passphrase: None, password: None }, &cfg)
         .await
         .unwrap();
     Some((conn, user))
@@ -557,8 +557,12 @@ async fn chmod_remove_fast_and_pack() {
     let odd = format!("{dir}/it's a $(touch {dir}/pwned)");
     std::fs::create_dir_all(format!("{odd}/x")).unwrap();
     std::fs::write(format!("{odd}/x/y"), b"y").unwrap();
-    conn.remove_fast(&[odd.clone(), tree.clone()]).await.unwrap();
+    // fish 在单引号里认 \' 和 \\，以前的写法在 fish 下能跳出引号；csh / tcsh 里 ! 和换行会出错
+    let fishy = format!("{dir}/x\\'; touch {dir}/pwned; # !! \n line");
+    std::fs::create_dir_all(&fishy).unwrap();
+    conn.remove_fast(&[odd.clone(), tree.clone(), fishy.clone()]).await.unwrap();
     assert!(!std::path::Path::new(&odd).exists());
+    assert!(!std::path::Path::new(&fishy).exists());
     assert!(!std::path::Path::new(&tree).exists());
     assert!(!std::path::Path::new(&format!("{dir}/pwned")).exists(), "文件名里的命令不能被执行");
     assert!(std::path::Path::new(&outside).exists());
@@ -566,6 +570,64 @@ async fn chmod_remove_fast_and_pack() {
     assert!(conn.remove_fast(&["/".to_string()]).await.is_err());
     assert!(conn.remove_fast(&[format!("{dir}/../x")]).await.is_err());
 
+    std::fs::remove_dir_all(&dir).unwrap();
+    conn.disconnect().await.unwrap();
+}
+
+/// 命令超时：关掉 channel、报中文错误，连接还能接着用
+#[tokio::test]
+async fn exec_timeout_gives_up_and_connection_survives() {
+    let Some((conn, _)) = connect().await else { return };
+    let started = std::time::Instant::now();
+    let err = conn.exec_timeout("sleep 20", Duration::from_secs(1)).await.err().unwrap();
+    assert!(matches!(err, ssh_core::Error::Timeout(_)), "{err}");
+    assert_eq!(err.to_string(), "命令在 1 秒内未执行完，已放弃");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(conn.exec("echo after").await.unwrap().stdout_lossy(), "after\n");
+    conn.disconnect().await.unwrap();
+}
+
+/// sftp-server 被杀以后，下一次要 SFTP 时重新打开，不用断开重连
+#[tokio::test]
+async fn sftp_reopens_after_sftp_server_is_killed() {
+    let Some((conn, _)) = connect().await else { return };
+    let sftp = conn.sftp().await.unwrap();
+    let home = sftp.home_dir().await.unwrap();
+    // 只杀这条连接的 sftp-server：它和执行命令的 shell 是同一个 sshd 进程的子进程
+    let out = conn.exec("pkill -x -P $PPID sftp-server; echo killed").await.unwrap();
+    assert_eq!(out.stdout_lossy(), "killed\n", "{:?}", String::from_utf8_lossy(&out.stderr));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sftp.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sftp-server 被杀以后应能发现会话已断开");
+    let again = conn.sftp().await.unwrap();
+    assert_eq!(again.home_dir().await.unwrap(), home);
+    conn.disconnect().await.unwrap();
+}
+
+/// 设备文件不读（以前大小是 0，读出空内容）；直接选中的符号链接不改权限，它指向的文件不动
+#[tokio::test]
+async fn special_files_and_symlink_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((conn, _)) = connect().await else { return };
+    let sftp = conn.sftp().await.unwrap();
+    let err = sftp.read_file("/dev/null", 1024, |_| {}).await.err().unwrap();
+    assert_eq!(err.to_string(), "「null」是设备、管道等特殊文件，无法读取");
+
+    let tmp = std::env::temp_dir();
+    let dir = format!("{}/ssh-core-link-{}", tmp.to_str().unwrap().trim_end_matches('/'), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let target = format!("{dir}/target.txt");
+    std::fs::write(&target, b"t").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, format!("{dir}/link")).unwrap();
+    let err = sftp.chmod(&format!("{dir}/link"), 0o777, PermScope::Target).await.err().unwrap();
+    assert_eq!(err.to_string(), "「link」是符号链接，无法修改权限");
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600, "链接指向的文件不能被改");
     std::fs::remove_dir_all(&dir).unwrap();
     conn.disconnect().await.unwrap();
 }

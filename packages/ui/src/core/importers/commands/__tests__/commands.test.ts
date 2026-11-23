@@ -5,6 +5,7 @@ import { parseElectermCommands } from '../electerm';
 import { parseFinalShellCommands } from '../finalshell';
 import { decodeSendString, parseSecureCrtCommands } from '../securecrt';
 import { findDuplicateCommands, mergeCommands } from '../merge';
+import { commandPreviewText } from '../preview';
 import { firstFoundCommands, scanLocalCommands } from '../sources';
 import type { CommandImportResult } from '../types';
 
@@ -160,5 +161,43 @@ describe('一键导入的查找结果', () => {
     expect(empty.get('finalshell')).toEqual({ state: 'empty', location: 'l' });
     expect(scanLocalCommands([{ source: 'finalshell', location: 'l', files: [], error: '无读取权限' }]).get('finalshell')).toMatchObject({ state: 'error' });
     expect(firstFoundCommands(empty)).toBeNull();
+  });
+});
+
+describe('预览里命令那一格', () => {
+  it('单行命令：一行，第一行就是全文', () => {
+    expect(commandPreviewText('docker ps')).toEqual({ text: 'docker ps', first: 'docker ps', lines: 1 });
+  });
+
+  it('多行命令：收起时显示第一行，标出总行数，展开显示全文', () => {
+    const p = commandPreviewText('cd /srv/app\ngit pull\nsystemctl restart app');
+    expect(p.first).toBe('cd /srv/app');
+    expect(p.lines).toBe(3);
+    expect(p.text).toBe('cd /srv/app\ngit pull\nsystemctl restart app');
+  });
+
+  it('按导入后存下来的样子显示：开头末尾的空行不算，中间的空行和空格照留', () => {
+    expect(commandPreviewText('\n  \nls -la\n\n')).toEqual({ text: 'ls -la', first: 'ls -la', lines: 1 });
+    const p = commandPreviewText('\r\nif true; then\r\n  echo hi\r\n\r\nfi\r\n');
+    expect(p).toEqual({ text: 'if true; then\n  echo hi\n\nfi', first: 'if true; then', lines: 4 });
+    expect(commandPreviewText('kill -9 ')).toEqual({ text: 'kill -9 ', first: 'kill -9 ', lines: 1 });
+  });
+
+  it('和合并时存下来的文字一致', () => {
+    const cmd = '\ncd /opt\n\tmake \n\n';
+    const result: CommandImportResult = {
+      source: 'finalshell',
+      groups: ['常用'],
+      commands: [{ id: 'c1', group: '常用', name: '编译', cmd, noEnter: false }],
+      issues: [],
+      warnings: [],
+    };
+    const out = mergeCommands({ groups: [], snippets: [] }, result, {
+      selected: new Set(['c1']),
+      mode: { kind: 'keep' },
+      now: 1,
+      newId: () => 'n1',
+    });
+    expect(out.data.snippets[0]!.cmd).toBe(commandPreviewText(cmd).text);
   });
 });

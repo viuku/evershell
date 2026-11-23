@@ -69,7 +69,10 @@ function parseReg(text: string): Map<string, Values> {
   return out;
 }
 
-/** %XX → 字节 → UTF-8 */
+/**
+ * %XX → 字节 → 文字。Windows 版 PuTTY 按系统的 ANSI 代码页编码会话名，中文 Windows 上是 GBK；
+ * Unix 版多半是 UTF-8。照 decodeText 的做法：UTF-8 解不通时按 GBK 解。
+ */
 export function decodeSessionName(raw: string): string {
   const bytes: number[] = [];
   const enc = new TextEncoder();
@@ -81,7 +84,16 @@ export function decodeSessionName(raw: string): string {
       bytes.push(...enc.encode(raw[i]!));
     }
   }
-  return new TextDecoder('utf-8').decode(Uint8Array.from(bytes));
+  const data = Uint8Array.from(bytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(data);
+  } catch {
+    try {
+      return new TextDecoder('gbk', { fatal: true }).decode(data);
+    } catch {
+      return new TextDecoder('utf-8').decode(data);
+    }
+  }
 }
 
 function addSession(b: ResultBuilder, where: string, session: string, v: Values): void {

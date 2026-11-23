@@ -49,7 +49,9 @@ export function BottomPanels({ manager, session, backend, tab, onTab }: Props) {
           </label>
         )}
       </div>
-      {tab === 'files' && <FilesPanel files={files} session={session} follow={follow} />}
+      {tab === 'files' && (
+        <FilesPanel files={files} session={session} follow={follow} revealInFolder={backend.revealInFolder?.bind(backend)} />
+      )}
       {tab === 'commands' && <CommandsPanel manager={manager} session={session} backend={backend} />}
     </section>
   );

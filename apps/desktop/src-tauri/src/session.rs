@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ssh_core::{
-    Auth, ConnectConfig, Connection, HostKeyCheck, MonitorDetail, MonitorHandle, MonitorSnapshot, OutputAck, ShellEvent,
-    SystemInfo,
+    Auth, Charset, ConnectConfig, Connection, HostKeyCheck, KbdAnswers, KbdQuestion, KbdRequest, MonitorDetail,
+    MonitorHandle, MonitorSnapshot, OutputAck, Prompter, ShellEvent, SystemInfo,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::transfer::RecentKeys;
 
 pub type SessionId = String;
 
@@ -24,6 +26,9 @@ pub enum Error {
     Ssh(#[from] ssh_core::Error),
     #[error("会话不存在或已关闭")]
     NotFound,
+    /// 连接中途被取消（[`SessionManager::cancel_connect`]）
+    #[error("连接已取消")]
+    Cancelled,
 }
 
 pub struct ConnectParams {
@@ -35,6 +40,23 @@ pub struct ConnectParams {
     pub rows: u32,
     /// 服务器指纹记录，OpenSSH known_hosts 格式；对不上时连接在发密码前中止（ssh_core::Error::HostKey）
     pub known_hosts: String,
+    pub options: SessionOptions,
+}
+
+/// 键盘交互认证要问用户时调：提问的编号和内容。界面回答后调 [`SessionManager::answer`]
+pub type OnQuestion = Box<dyn Fn(u64, KbdRequest) + Send + Sync>;
+
+/// 连接的其余设置：连接“高级”页的心跳、终端类型、字符编码（docs/specs/advanced-options.md），
+/// 键盘交互认证时怎么问用户（docs/specs/keyboard-interactive.md）。都不给就是默认值
+#[derive(Default)]
+pub struct SessionOptions {
+    /// 心跳间隔（秒），0 表示不发；None 用内核的默认值
+    pub keepalive_secs: Option<u32>,
+    /// TERM，只接受 ssh_core::TERM_TYPES 里的；None 是第一种（xterm-256color）
+    pub term: Option<String>,
+    pub charset: Charset,
+    /// None 时服务器要人回答的提问会报错（内核没有 prompter）
+    pub on_question: Option<OnQuestion>,
 }
 
 pub struct Connected {
@@ -63,6 +85,13 @@ struct Entry {
 pub struct SessionManager {
     sessions: Arc<Mutex<HashMap<SessionId, Entry>>>,
     next_id: AtomicU64,
+    /// 正在连接、可以取消的（键由前端给）
+    pending: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// 取消比连接请求先到的（两次 invoke 的到达顺序没有保证）
+    cancelled_early: RecentKeys,
+    /// 等界面回答的提问（键盘交互认证），键是发给界面的编号。那次连接结束时它的条目都删掉
+    questions: Arc<Mutex<HashMap<u64, oneshot::Sender<Option<KbdAnswers>>>>>,
+    next_question: Arc<AtomicU64>,
 }
 
 impl SessionManager {
@@ -73,20 +102,72 @@ impl SessionManager {
     /// 建立连接、登录并打开 shell。远端输出和退出事件通过 `on_event` 送出，`Exit` 之后不再有事件。
     /// 输出显示完要调 [`Self::ack`] 回执，否则积压到上限后就不再送新的输出。
     /// 内部会 spawn 任务，必须在 tokio 运行时里调用。
+    /// TCP、SSH 握手、认证各有时限（ssh_core::connect_tcp、ssh_core::ConnectConfig），超时报中文错误
     pub async fn connect<F>(&self, params: ConnectParams, on_event: F) -> Result<Connected, Error>
     where
         F: Fn(ShellEvent) + Send + 'static,
     {
+        self.connect_cancellable(None, params, on_event).await
+    }
+
+    /// 同 [`Self::connect`]；`key` 有值时可以用 [`Self::cancel_connect`] 中途取消（关掉还在连接的标签）。
+    /// 取消时连接任务连同 russh 的后台任务一起结束，返回 [`Error::Cancelled`]
+    pub async fn connect_cancellable<F>(&self, key: Option<&str>, params: ConnectParams, on_event: F) -> Result<Connected, Error>
+    where
+        F: Fn(ShellEvent) + Send + 'static,
+    {
+        let Some(key) = key else {
+            return self.open(params, on_event).await;
+        };
+        if self.cancelled_early.take(key) {
+            return Err(Error::Cancelled);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(key.to_string(), tx);
+        let result = tokio::select! {
+            r = self.open(params, on_event) => r,
+            Ok(()) = rx => Err(Error::Cancelled),
+        };
+        self.pending.lock().unwrap().remove(key);
+        result
+    }
+
+    /// 取消 `key` 那次连接。已经连上的不管（界面拿到会话后自己关）；还没开始的记下，开始时直接取消
+    pub fn cancel_connect(&self, key: &str) {
+        match self.pending.lock().unwrap().remove(key) {
+            Some(tx) => {
+                let _ = tx.send(());
+            }
+            None => self.cancelled_early.push(key),
+        }
+    }
+
+    async fn open<F>(&self, params: ConnectParams, on_event: F) -> Result<Connected, Error>
+    where
+        F: Fn(ShellEvent) + Send + 'static,
+    {
+        let options = params.options;
+        let term = ssh_core::term_type(options.term.as_deref().unwrap_or(ssh_core::TERM_TYPES[0]))?;
         let stream = ssh_core::connect_tcp(&params.host, params.port).await?;
-        let cfg = ConnectConfig::new(HostKeyCheck::KnownHosts {
+        let mut cfg = ConnectConfig::new(HostKeyCheck::KnownHosts {
             host: params.host.clone(),
             port: params.port,
             known_hosts: params.known_hosts,
         });
+        if let Some(secs) = options.keepalive_secs {
+            cfg.set_keepalive_secs(secs);
+        }
+        if let Some(ask) = options.on_question {
+            let (prompter, questions) = Prompter::new();
+            cfg.prompter = Some(prompter);
+            self.forward_questions(questions, ask);
+        }
         let conn = Arc::new(Connection::connect(stream, &params.user, params.auth, &cfg).await?);
+        // 提问的通道到这里关掉：转交提问的任务随之结束、清掉它留下的条目
+        drop(cfg);
         let fingerprint = conn.host_key_fingerprint().map(str::to_owned);
         let (shell, mut events) = conn
-            .open_shell("xterm-256color", params.cols, params.rows)
+            .open_shell_with(term, options.charset, params.cols, params.rows)
             .await?;
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
@@ -111,13 +192,13 @@ impl SessionManager {
                     Op::Resize(cols, rows) => shell.resize(cols, rows).await,
                     Op::Close => {
                         if let Err(e) = conn.disconnect().await {
-                            log::debug!("[{op_id}] 断开时出错: {e}");
+                            log::debug!("[{op_id}] 断开时出错：{:?}", e.to_string());
                         }
                         break;
                     }
                 };
                 if let Err(e) = result {
-                    log::warn!("[{op_id}] 操作失败，关闭会话: {e}");
+                    log::warn!("[{op_id}] 操作失败，关闭会话：{:?}", e.to_string());
                     let _ = conn.disconnect().await;
                     break;
                 }
@@ -139,8 +220,36 @@ impl SessionManager {
             log::info!("[{ev_id}] 会话结束");
         });
 
-        log::info!("[{id}] 已连接 {}:{}", params.host, params.port);
+        log::info!("[{id}] 已连接 {:?}:{}", params.host, params.port);
         Ok(Connected { id, fingerprint })
+    }
+
+    /// 把内核的提问编上号交给 `ask`（界面），回答经 [`Self::answer`] 送回。连接结束（`cfg` 丢掉）后
+    /// `questions` 读到 None，这里删掉这次连接留下的条目，界面迟到的回答被忽略
+    fn forward_questions(&self, mut questions: mpsc::UnboundedReceiver<KbdQuestion>, ask: OnQuestion) {
+        let table = self.questions.clone();
+        let seq = self.next_question.clone();
+        tokio::spawn(async move {
+            let mut mine = Vec::new();
+            while let Some(q) = questions.recv().await {
+                let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                table.lock().unwrap().insert(id, q.reply);
+                mine.push(id);
+                ask(id, q.request);
+            }
+            let mut table = table.lock().unwrap();
+            for id in mine {
+                table.remove(&id);
+            }
+        });
+    }
+
+    /// 界面回答了编号 `id` 的提问，None 是点了取消。那次连接已经结束（超时、取消）的不管
+    pub fn answer(&self, id: u64, answers: Option<KbdAnswers>) {
+        let reply = self.questions.lock().unwrap().remove(&id);
+        if let Some(reply) = reply {
+            let _ = reply.send(answers);
+        }
     }
 
     pub fn write(&self, id: &str, data: Vec<u8>) -> Result<(), Error> {
@@ -231,5 +340,49 @@ impl SessionManager {
         let sessions = self.sessions.lock().unwrap();
         let entry = sessions.get(id).ok_or(Error::NotFound)?;
         entry.ops.send(op).map_err(|_| Error::NotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssh_core::KbdPrompt;
+
+    fn request() -> KbdRequest {
+        KbdRequest {
+            name: String::new(),
+            instructions: String::new(),
+            prompts: vec![KbdPrompt { prompt: "Verification code: ".into(), echo: false }],
+        }
+    }
+
+    /// 提问编上号交给界面，回答送回内核；连接结束后表里不留条目，迟到的回答被忽略
+    #[tokio::test]
+    async fn questions_are_forwarded_and_cleaned_up() {
+        let manager = SessionManager::new();
+        let (prompter, questions) = Prompter::new();
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        manager.forward_questions(questions, Box::new(move |id, req| tx.send((id, req)).unwrap()));
+
+        let reply = prompter.ask(request()).unwrap();
+        let (id, got) = asked.recv().await.unwrap();
+        assert_eq!(got, request());
+        manager.answer(id, Some(KbdAnswers::new(vec!["123456".into()])));
+        assert_eq!(reply.await.unwrap().map(|a| a.len()), Some(1));
+
+        // 取消
+        let reply = prompter.ask(request()).unwrap();
+        let (id, _) = asked.recv().await.unwrap();
+        assert_ne!(id, 0);
+        manager.answer(id, None);
+        assert!(reply.await.unwrap().is_none());
+
+        // 问着的时候连接结束了
+        let reply = prompter.ask(request()).unwrap();
+        let (late, _) = asked.recv().await.unwrap();
+        drop(prompter);
+        assert!(reply.await.is_err(), "连接结束后不再等回答");
+        manager.answer(late, Some(KbdAnswers::new(vec!["x".into()])));
+        assert!(manager.questions.lock().unwrap().is_empty());
     }
 }

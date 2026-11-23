@@ -72,7 +72,7 @@
   background: var(--strip-sep);
 }
 
-.tab:not(.tab--on):is(:first-child, .tab--row-start, .tab--on + *, .tab-chip + *, :hover, :hover + *)::before {
+.tab:not(.tab--on):is(:first-child, .tab--row-start, .tab--on + *, .tab-chip + *, :hover, :hover + *, .tab--menu, .tab--menu + *)::before {
   display: none;
 }
 
@@ -86,7 +86,8 @@
   border-radius: 8px;
 }
 
-.tab:not(.tab--on):hover::after {
+/* 右键菜单开着时，那个标签保持悬停的样子，看得出菜单是对哪个标签的 */
+.tab:not(.tab--on):is(:hover, .tab--menu)::after {
   background: var(--strip-hover);
 }
 
@@ -377,7 +378,9 @@
   min-width: 160px;
 }
 
+/* 最宽不超过窗口；放不下的项单行省略，悬停看全文（Menu.tsx 的 markTruncated） */
 .menu {
+  max-width: min(520px, calc(100vw - 16px));
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -431,9 +434,13 @@
 
 .menu__text {
   flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .menu__hint {
+  flex: 0 0 auto;
   margin-left: 16px;
   color: var(--muted);
   font-size: 11px;
@@ -447,8 +454,11 @@
 
 .menu__label {
   padding: 4px 8px 2px 24px;
+  overflow: hidden;
   color: var(--muted);
   font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 二级菜单：贴在那一项右边，打开时那一项保持高亮 */
@@ -480,9 +490,11 @@
 
 /* ---------- 悬停提示（TooltipLayer） ---------- */
 
+/* 宽度按文字算：不写的话贴近窗口右边的按钮（传输列表的放大镜、文件区的「⋯」）只剩一点宽度，一个字一行 */
 .tip {
   position: fixed;
   z-index: 70;
+  width: max-content;
   max-width: 320px;
   padding: 3px 8px;
   border: 1px solid var(--line);
@@ -664,6 +676,12 @@
 .hostkey__fp {
   display: block;
   overflow-wrap: anywhere;
+}
+
+/* 可能有人冒充服务器时的第一句话 */
+.hostkey__text p.hostkey__alarm {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .hostkey__default {

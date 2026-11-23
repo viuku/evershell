@@ -82,12 +82,12 @@ export function formatRelative(ts: number, now = Date.now()): string {
   return `${Math.floor(days / 365)} 年前`;
 }
 
+/** 剩余时间：先取整到秒（向上，不会剩 0.4 秒时写 0 秒）再拆分，免得出现「1 分 60 秒」 */
 export function formatEta(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return '';
-  if (secs < 60) return `剩余 ${Math.ceil(secs)} 秒`;
-  const m = Math.floor(secs / 60);
-  const s = Math.round(secs % 60);
-  return `剩余 ${m} 分 ${s} 秒`;
+  const total = Math.ceil(secs);
+  if (total < 60) return `剩余 ${total} 秒`;
+  return `剩余 ${Math.floor(total / 60)} 分 ${total % 60} 秒`;
 }
 
 export function formatPercent(n: number): string {

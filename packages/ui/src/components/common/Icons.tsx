@@ -247,10 +247,12 @@ export const CheckIcon = (p: P) => (
 );
 
 /** 黄色三角感叹号，和 Mac 警告框里的一样（主机密钥确认用） */
-export function CautionIcon({ size = 32, ...rest }: P) {
+/** 三角感叹号；danger 为真时是红色（可能有人冒充服务器这类警告），否则橙色 */
+export function CautionIcon({ size = 32, danger = false, ...rest }: P & { danger?: boolean }) {
+  const color = danger ? '#E5484D' : '#F5A524';
   return (
     <svg width={size} height={size} viewBox="0 0 40 40" aria-hidden="true" {...rest}>
-      <path d="M20 4 37 35H3Z" fill="#F5A524" stroke="#F5A524" strokeWidth={4} strokeLinejoin="round" />
+      <path d="M20 4 37 35H3Z" fill={color} stroke={color} strokeWidth={4} strokeLinejoin="round" />
       <rect x="18.1" y="13" width="3.8" height="13" rx="1.9" fill="#fff" />
       <circle cx="20" cy="30.4" r="2.2" fill="#fff" />
     </svg>
@@ -289,5 +291,14 @@ export const GlobeIcon = (p: P) => (
   <Svg {...p}>
     <circle cx="12" cy="12" r="9" />
     <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9s1.3-6.4 3.8-9" />
+  </Svg>
+);
+
+/** 横排三个点：「更多操作」 */
+export const MoreIcon = (p: P) => (
+  <Svg stroke="none" fill="currentColor" {...p}>
+    <circle cx="5.5" cy="12" r="1.9" />
+    <circle cx="12" cy="12" r="1.9" />
+    <circle cx="18.5" cy="12" r="1.9" />
   </Svg>
 );

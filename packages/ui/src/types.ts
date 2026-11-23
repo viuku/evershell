@@ -3,7 +3,24 @@
 
 export type AuthConfig =
   | { type: 'password'; password: string }
-  | { type: 'key'; privateKey: string; passphrase?: string };
+  | {
+      type: 'key';
+      privateKey: string;
+      passphrase?: string;
+      /** 私钥通过后服务器还要密码时用（多重认证，docs/specs/keyboard-interactive.md） */
+      password?: string;
+    };
+
+/**
+ * 键盘交互认证（二次验证）里服务器的一轮提问，和 crates/ssh-core 的 KbdRequest 对应。
+ * 文字是服务器给的，内核已清掉控制字符，界面仍只当纯文本显示（docs/specs/keyboard-interactive.md）
+ */
+export interface KeyboardInteractiveRequest {
+  name: string;
+  instructions: string;
+  /** echo：输入时显示明文（验证码一般不显示） */
+  prompts: { prompt: string; echo: boolean }[];
+}
 
 export interface ConnectOptions {
   host: string;
@@ -14,6 +31,24 @@ export interface ConnectOptions {
   rows: number;
   /** 服务器指纹记录（OpenSSH known_hosts 格式，见 core/known-hosts.ts）。对不上时 connect 抛 HostKeyError */
   knownHosts: string;
+  /**
+   * 连接还没建好时标签被关掉，界面会 abort 它：后端放弃这次连接、关掉套接字（桌面端支持）。
+   * 不支持的后端可以忽略，靠连接超时兜底
+   */
+  signal?: AbortSignal;
+  /**
+   * 连接“高级”页的设置（docs/specs/advanced-options.md），不给就是默认值。
+   * keepAliveSecs：心跳间隔（秒），0 表示不发；termType：TERM，只接受 xterm-256color、xterm、vt100；
+   * encoding：服务器的字符编码，只接受 UTF-8、GBK、Big5。整理见 core/connect.ts 的 connectSettings
+   */
+  keepAliveSecs?: number;
+  termType?: string;
+  encoding?: string;
+  /**
+   * 键盘交互认证（二次验证）要问用户时调，返回每个提示的回答，null 表示取消（连接随之中止）。
+   * 不给时服务器要人回答的提问会报错。同一次连接可能问好几轮
+   */
+  onKeyboardInteractive?(req: KeyboardInteractiveRequest): Promise<string[] | null>;
 }
 
 /** 一把服务器公钥，和 crates/ssh-core/src/known_hosts.rs 的 HostKey 对应 */
@@ -196,6 +231,8 @@ export interface MonitorSnapshot {
   procs: { pid: number; name: string; memBytes: number; cpuPercent: number }[];
   /** 真实文件系统的挂载点（不含 tmpfs、overlay 等）。device 如 /dev/vda1，fsType 如 ext4，拿不到时为空字符串 */
   disks: { mount: string; size: number; used: number; avail: number; device: string; fsType: string }[];
+  /** 磁盘那条命令卡住了（比如挂死的网络盘），disks 是上次的结果；旧后端不给时当 false */
+  disksStale?: boolean;
   /** 打开了 MonitorDetail.procs 才有：全部进程，顺序不定；否则为 null */
   allProcs: ProcDetail[] | null;
   /** 打开了 MonitorDetail.sockets 才有；否则为 null */
@@ -229,6 +266,22 @@ export interface TransferProgress {
   total: number;
 }
 
+/** 下载文件夹时本机重名、自动编号的一项，都是相对于下载下来的文件夹的路径（`/` 分隔） */
+export interface LocalRename {
+  /** 服务器上的名字 */
+  remote: string;
+  /** 本机实际用的名字，如 readme (1) */
+  local: string;
+}
+
+/** 下载文件夹的结果 */
+export interface DownloadDirResult {
+  /** 本机文件夹路径（重名时带序号） */
+  path: string;
+  /** 文件夹里因本机重名（Mac 的磁盘默认不区分大小写）自动编号的项 */
+  renamed: LocalRename[];
+}
+
 export interface SshSession {
   readonly hostKeyFingerprint: string | null;
   /** 同步调用、不等待，但实现必须保证按调用顺序发出 */
@@ -255,23 +308,30 @@ export interface SshSession {
   stat(path: string): Promise<FileEntry>;
   /** 整个文件读进内存，给编辑器用；比 maxBytes 大就报错，不读 */
   readFile(path: string, maxBytes: number, onProgress?: (p: TransferProgress) => void): Promise<Uint8Array>;
-  upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void>;
-  /** 桌面端保存到“下载”目录并返回本地路径；网页端交给浏览器下载并返回文件名 */
-  download(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string>;
+  /**
+   * 上传，已存在的覆盖。signal 中止时停下：服务器上写了一半的临时文件删掉，原来的同名文件不受影响，
+   * 返回的 Promise 以失败结束（界面按 signal.aborted 认出是取消，不看报错文字）
+   */
+  upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<void>;
+  /**
+   * 桌面端保存到“下载”目录并返回本地路径；网页端交给浏览器下载并返回文件名。
+   * signal 中止时停下并删掉本机写了一半的文件（网页端不交给浏览器保存），同 upload 以失败结束
+   */
+  download(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string>;
   /** 改权限，mode 是低 12 位（含 SUID、SGID、粘滞位）；递归时不跟进符号链接（docs/specs/file-ops.md） */
   chmod(path: string, mode: number, scope: PermScope): Promise<void>;
   /** 快速删除：服务器上执行一条 rm -rf 删掉 paths（绝对路径）。命令由内核拼，路径加引号 */
   removeFast(paths: string[]): Promise<void>;
   /**
-   * 下载整个文件夹到“下载”目录，返回本机路径；列文件夹内容时进度的 total 为 0。
-   * 网页端没有这项（浏览器存不了文件夹）
+   * 下载整个文件夹到“下载”目录，返回本机路径和因重名自动编号的项；列文件夹内容时进度的 total 为 0。
+   * signal 中止时停下并删掉本机建了一半的文件夹。网页端没有这项（浏览器存不了文件夹）
    */
-  downloadDir?(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string>;
+  downloadDir?(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<DownloadDirResult>;
   /**
    * 打包传输：服务器上把 dir 里的 names 打成 .tar.gz，下载后解压到“下载”目录，返回解压出来的每一项。
-   * 打包时进度的 total 为 0。网页端没有这项
+   * 打包时进度的 total 为 0。signal 中止时停下，删掉两头的临时包（服务器上还在打包的，打完再删）。网页端没有这项
    */
-  packDownload?(dir: string, names: string[], onProgress?: (p: TransferProgress) => void): Promise<string[]>;
+  packDownload?(dir: string, names: string[], onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string[]>;
 }
 
 /** 密码、私钥这类机密的保存位置。桌面端是加密的保险箱（钥匙在系统钥匙串里），网页端不支持。 */
@@ -390,6 +450,11 @@ export interface SshBackend {
   readonly sync?: SyncPlatform;
   /** 把本地生成的文件（如导出的连接）存给用户：桌面端存进“下载”目录并返回完整路径；网页端交给浏览器下载并返回文件名 */
   saveFile(name: string, data: Uint8Array): Promise<string>;
+  /**
+   * 在系统的文件管理器里选中下载下来的文件（Mac 是访达）。只接受“下载”目录里的路径，别的报错；
+   * 暂不支持的系统报错。网页端不知道文件存在哪，没有这项，界面也就不显示这个按钮
+   */
+  revealInFolder?(localPath: string): Promise<void>;
   /**
    * 一键导入：到本机各 SSH 软件默认存配置的位置读文件，只返回本平台查过的来源。
    * 读哪些位置由后端决定，不接受路径。网页端读不了本机文件，不提供。

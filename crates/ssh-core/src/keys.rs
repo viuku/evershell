@@ -3,7 +3,7 @@
 //! 解析用 russh 的 `decode_secret_key`，和真正连接时同一套，能连上的私钥这里都认得出。
 
 use russh::keys::ssh_key::public::KeyData;
-use russh::keys::{Algorithm, EcdsaCurve, HashAlg, decode_secret_key};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, decode_secret_key};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,19 +33,7 @@ pub enum KeyProblem {
 
 /// 认出私钥的类型、长度和指纹。设了口令的私钥要给对口令；没设口令时给的口令不用
 pub fn inspect_private_key(text: &str, passphrase: Option<&str>) -> Result<KeyInfo, KeyProblem> {
-    let text = text.trim();
-    if looks_public(text) {
-        return Err(KeyProblem::PublicKey);
-    }
-    let passphrase = passphrase.filter(|p| !p.is_empty());
-    let encrypted = looks_encrypted(text);
-    let key = match decode_secret_key(text, passphrase) {
-        Ok(key) => key,
-        Err(russh::keys::Error::KeyIsEncrypted) => return Err(KeyProblem::NeedsPassphrase),
-        Err(_) if encrypted && passphrase.is_none() => return Err(KeyProblem::NeedsPassphrase),
-        Err(_) if encrypted => return Err(KeyProblem::WrongPassphrase),
-        Err(_) => return Err(KeyProblem::Unrecognized),
-    };
+    let (key, encrypted) = decode(text, passphrase)?;
     let public = key.public_key();
     Ok(KeyInfo {
         algorithm: algorithm_name(&key.algorithm()),
@@ -53,6 +41,28 @@ pub fn inspect_private_key(text: &str, passphrase: Option<&str>) -> Result<KeyIn
         fingerprint: public.fingerprint(HashAlg::Sha256).to_string(),
         encrypted,
     })
+}
+
+/// 解开私钥用来登录，认不出来的原因和私钥库里显示的一样（[`KeyProblem`]）
+pub(crate) fn decode_for_login(text: &str, passphrase: Option<&str>) -> Result<PrivateKey, KeyProblem> {
+    decode(text, passphrase).map(|(key, _)| key)
+}
+
+/// 返回私钥和它是不是设了口令
+fn decode(text: &str, passphrase: Option<&str>) -> Result<(PrivateKey, bool), KeyProblem> {
+    let text = text.trim();
+    if looks_public(text) {
+        return Err(KeyProblem::PublicKey);
+    }
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    let encrypted = looks_encrypted(text);
+    match decode_secret_key(text, passphrase) {
+        Ok(key) => Ok((key, encrypted)),
+        Err(russh::keys::Error::KeyIsEncrypted) => Err(KeyProblem::NeedsPassphrase),
+        Err(_) if encrypted && passphrase.is_none() => Err(KeyProblem::NeedsPassphrase),
+        Err(_) if encrypted => Err(KeyProblem::WrongPassphrase),
+        Err(_) => Err(KeyProblem::Unrecognized),
+    }
 }
 
 /// 公钥：`ssh-ed25519 AAAA…`（authorized_keys、.pub 的样子）或 PEM / RFC 4716 的公钥
