@@ -43,12 +43,16 @@ export function normalizeAccount(account: string): string {
   return account.trim().toLowerCase();
 }
 
-/** 服务器给的 KDF 参数要在范围内才用，免得被设成一个能把电脑内存吃光的数 */
+/**
+ * 服务器给的 KDF 参数要在范围内才用（和 Rust 的 KdfParams::validate 一致，docs/specs/sync.md「加密和钥匙」）。
+ * 上限免得被设成一个能把电脑内存吃光的数；下限就是默认值（64 MiB、3 轮）：被攻破的服务器给弱参数，
+ * 客户端就会用它算出登录凭据交出去，服务器拿去离线猜同步密码会便宜得多
+ */
 export function kdfInRange(kdf: unknown): kdf is KdfParams {
   if (!kdf || typeof kdf !== 'object') return false;
   const k = kdf as Record<string, unknown>;
   const int = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
-  return k.alg === 'argon2id' && int(k.mKib, 8 * 1024, 1024 * 1024) && int(k.t, 1, 10) && int(k.p, 1, 4);
+  return k.alg === 'argon2id' && int(k.mKib, 64 * 1024, 1024 * 1024) && int(k.t, 3, 10) && int(k.p, 1, 4);
 }
 
 function badResponse(): SyncError {
@@ -127,7 +131,7 @@ export class SyncClient {
   async prelogin(account: string): Promise<{ salt: string; kdf: KdfParams }> {
     const r = (await this.call('POST', '/prelogin', { account }, { auth: false })) as Record<string, unknown> | null;
     if (!r || !isStr(r.salt)) throw badResponse();
-    if (!kdfInRange(r.kdf)) throw new SyncError('bad_kdf', '服务器提供的密钥参数超出允许范围');
+    if (!kdfInRange(r.kdf)) throw new SyncError('bad_kdf', reasonFor('bad_kdf'));
     return { salt: r.salt, kdf: r.kdf };
   }
 
@@ -273,7 +277,7 @@ export function reasonFor(code: string): string {
     case 'bad_request':
       return '服务器拒绝处理该请求';
     case 'bad_kdf':
-      return '服务器提供的密钥参数超出允许范围';
+      return '密钥参数不在允许范围内，同步服务器可能已被篡改';
     case 'decrypt':
       return '部分数据无法解密';
     case 'too_large':

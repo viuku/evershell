@@ -31,7 +31,7 @@
 | `key` | 私钥 id | `KeyRecord` | `keysStore` | 墓碑 |
 | `secret` | 保险箱条目 id（`<服务器 id>.password`、`<私钥 id>.privateKey` 等） | 机密原文，**只在 Rust 里加解密**，不经过前端 | 保险箱 | 墓碑 |
 | `snippet` | 命令 id | `Snippet` | `snippetsStore` | 墓碑 |
-| `known-host` | known_hosts 那一行的 SHA-256 前 16 个十六进制字符 | `{ "line": "..." }` | 保险箱条目 `known_hosts`（经 `KnownHostsStore`） | 墓碑 |
+| `known-host` | known_hosts 那一行的带钥匙哈希，32 个十六进制字符（见[“记录 id 不泄露内容”](#记录-id-不泄露内容)） | `{ "line": "..." }` | 保险箱条目 `known_hosts`（经 `KnownHostsStore`） | 墓碑 |
 | `history` | 历史 id | `HistoryEntry` | `historyStore` | 不发墓碑，见下 |
 | `recent` | 服务器 id | `{ "at": 毫秒 }` | `recentsStore` | 不发墓碑，见下 |
 | `meta` | `snippet-groups` | 分类名数组（顺序即显示顺序） | `groupsStore` | 不删 |
@@ -82,12 +82,47 @@
 - **包裹**：XChaCha20-Poly1305，附加数据 `evershell/sync/v1/wrap` + `\0` + 账号名。
 - **账号名**一律去掉首尾空白、转小写后再用（FinalShell 出过大小写不一致导致解不开的问题）。
 - **每条记录**：XChaCha20-Poly1305，随机 24 字节 nonce，上传 `base64(nonce ‖ 密文 ‖ 标签)`。附加数据把这条记录的身份全部绑进去：`evershell/sync/v1/record\0<账号>\0<集合>\0<id>\0<时间戳>\0<1 或 0（是否墓碑）>`。墓碑也加密一个空内容，服务器伪造不了删除，也挪不了、改不了时间戳。
-- **服务器给的 KDF 参数要在范围内**才用：内存 8 MiB～1 GiB、轮数 1～10、线程 1～4，算法只认 `argon2id`；不在范围内报错，免得被设成一个能把电脑内存吃光的数。
+- **服务器给的 KDF 参数要在范围内**才用：内存 64 MiB～1 GiB、轮数 3～10、线程 1～4，算法只认 `argon2id`；不在范围内报错（前端 `prelogin` 先查一遍，Rust 的 `KdfParams::validate` 再查一遍）。上限免得被设成一个能把电脑内存吃光的数。**下限就是默认值**（2026-11-23 从 8 MiB、1 轮提上来）：参数是服务器在 `prelogin` 里给的，被攻破的服务器给最低参数，客户端就会用弱参数算出登录凭据发过去，服务器拿它离线猜同步密码，每猜一次只要默认参数约 1/24 的代价。现有账号都是客户端用默认参数注册的（注册、改密码都不传参数，Rust 用 `KdfParams::default()`），提下限不影响它们。以后要提高默认参数时，不能把下限直接跟着提（老账号会登录不上）：要么先让老账号改一次同步密码，要么在本机记住账号的参数、拒绝比它弱的。后一种这次不做，下限等于默认值时它挡不住更多。
 - 机密原文、根钥匙、包裹钥匙都不离开 Rust：前端只拿到登录凭据（本来就是给服务器的）和密文。机密的墓碑也走 `sealSecret`（Rust 对空内容加密，条目在不在都行），普通的 `seal` / `open` 不收 `secret` 集合。
 - **保险箱被重建时不发删除**：登录时记下 `keyCheck()`（由保险箱钥匙和保险箱编号一起派生的校验值；编号是新建保险箱时随机生成的，存成保险箱里的一条保留条目 `sync.vault-id`，所以“钥匙没变、保险箱换了”也看得出来。不放成 `vault.json` 的新字段：老版本存东西时会丢掉不认识的字段，却会原样保留条目）。取校验值出错只算这一轮失败、稍后重试，不当成重建，每轮同步前比一遍。对不上或变成没有（保险箱打不开被换掉了、钥匙串丢了），说明本机机密是“丢了”而不是“删了”：停止同步，状态改成「需重新登录」（「本机保险箱已重建，请重新登录同步」）。重新登录后忘掉账本里 `secret`、`known-host` 两个集合的记录、从头拉一遍，云端的补回本机；这一遍里本机已经有的不被云端的旧值或墓碑覆盖（那是重建以后才存的），拉完的那次扫描再把它们发上去。另有一道兜底：账本里有若干条机密（或指纹记录）、一次扫描突然一条都没有了，同样当成保险箱重建处理，不发墓碑。
 - 依赖：`argon2`、`hkdf`、`sha2`（RustCrypto，纯 Rust，能编成 WASM，GPL 兼容），放进 `crates/vault`。
 
-服务器能看到的元数据（威胁模型里写明）：账号名、设备名和平台、每条记录的集合名、id、时间戳（含设备 id 和修改时间）、密文大小、什么时候同步。服务器能做的坏事：扣下某些记录不给、整个删掉；做不到的：看内容、改内容、伪造删除、把旧版本冒充新版本（客户端账本拒收比已知旧的）。
+服务器能看到的元数据（威胁模型里写明）：账号名、设备名和平台、每条记录的集合名、id、时间戳（含设备 id 和修改时间）、密文大小、什么时候同步。记录 id 反查不出内容（见下一节）。服务器能做的坏事：扣下某些记录不给、整个删掉；做不到的：看内容、改内容、伪造删除、把旧版本冒充新版本（客户端账本拒收比已知旧的）、降低同步密码的派生参数（见上面的下限）。
+
+### 记录 id 不泄露内容
+
+> 2026-11-23 查到服务器指纹的 id 能反查出服务器 IP，当天改。
+
+服务器上的记录 id 是明文（`records.id`），拿到数据库或备份的人都看得到。所以**记录 id 不能由内容直接算出来**：要么随机生成，要么用只有本账号设备才有的钥匙算。
+
+- **服务器指纹**（`known-host`）要让同一行在各设备上 id 相同（天然去重），所以 id 由内容算，但带钥匙：`hex(HMAC-SHA256(K_kh, 那一行))` 的前 32 个十六进制字符，`K_kh = HKDF-SHA256(保险箱钥匙, "evershell/sync/v1/known-host-id")`。同一账号的设备共用保险箱钥匙，同一行在各设备上 id 照样相同；没有钥匙就算不出来，没法拿公开的全网 SSH 扫描数据（IP + 主机公钥）逐行比对。在 Rust 里算（`SyncPlatform.knownHostIds`），前端拿不到钥匙。取 32 个字符（128 位），和下面的老 id（16 个字符）一眼分得开。
+- **老 id**：2026-11-23 以前的 id 是那一行**不带钥匙**的 SHA-256 前 16 个十六进制字符。拿到数据库的人用扫描数据逐行算哈希比对，就能查出这个账号连过哪些公网服务器（密码、私钥仍然拿不到）。
+- **其他集合**查过：文件夹、服务器、私钥、快捷命令、历史的 id 都是 `newId` 生成的（`前缀_创建时间（36 进制毫秒）` 加 8 位随机十六进制），最近连接用服务器 id，机密用 `<服务器或私钥 id>.password` / `.privateKey` / `.passphrase`，`meta` 是固定的几个名字，都不由内容算，反查不出地址和命令。能看出来的只有创建时间，以及机密 id 的后缀（哪台服务器存了密码、哪把私钥带口令），算作元数据，不改。
+
+#### 老 id 怎么迁移
+
+- **不给老 id 发墓碑**：墓碑也是服务器上的一行，id 照样留着（墓碑永久保留），发了也挡不住反查；没升级的设备收到墓碑还会把这些指纹删掉，它又看不懂新 id（见下），等于白丢指纹。老 id 的行要在服务器上真删，见“清理服务器上的老 id”。
+- **新版本不写老 id，读到时换算成新 id**：有内容的记录，核对“那一行的 SHA-256 前 16 位等于 id”，再用那一行算出新 id；墓碑没有内容，拿本机现有的每一行算老 id，对上的就是它删的那一行，对不上说明本机本来就没有，跳过。换算后时间戳不变，按新 id 走平常的“后写的赢”，并标为待上传，让服务器上也有新 id 的那份。第一次登录拉下来的老 id 记录也这样换算，同一个新 id 有好几条时留时间戳最大的。这样新老版本混用时，老版本做的增删也能同步过来；也不会因为换了 id 把别的设备早先删掉的指纹“复活”。
+- **本机同步状态升到第 2 版**（`version: 2`）。读到第 1 版时：
+  1. 原样备份到 `evershell.sync.v1.before-v2`（只备份一次）。
+  2. 游标归零，下一轮从头拉一遍：还是旧版本时核对失败没收下的新 id 记录，这次收下。
+  3. 记下 `knownHostsRekey: true`。下一轮先把账本里 `known-host` 的账目从老 id 挪到新 id：本机现有的每一行算出老 id 和新 id，老 id 的账目（时间戳、摘要）原样挪到新 id 名下，挪过来的标为待上传；本机已经没有那一行的账目（多是已经同步过的墓碑）丢掉。时间戳不变，所以别的设备在这之后的删除仍然比它新，不会因为升级被撤销。算新 id 要用保险箱钥匙，放在扫描里做（异步），做完清掉标记。
+  旧版本读到第 2 版，会当作“较新版本写的”，不同步、不写回（[data.md](../handbook/data.md#格式版本和迁移) 的规则）：防止退回旧版后，旧版把新 id 的账目当成删除发出去。要退回旧版只能先退出登录同步。
+- **新老版本混用期间**（有的设备升级了、有的还没）：
+  - 没升级的设备核对不了新 id 的记录，状态显示「同步失败」（“部分数据无法解密”），收不到新 id 的指纹；它自己增删的指纹照常用老 id 上传，升级了的设备换算后收下。它升级后自动恢复（游标归零重拉）。
+  - 升级了的设备一切照常。
+  - 缺口：升级前最后一轮同步之后才删掉的指纹（指纹没有改动通知，每轮同步才比一次，约 30 秒），升级后找不到对应的那一行，这次删除不会同步出去。升级要先退出应用，影响可以忽略。
+
+#### 清理服务器上的老 id
+
+同步接口没有“真删”，老 id 的行要在服务器上直接删。**所有设备都升级以后**（不再有设备写老 id），执行一次（Workers 用 `npx wrangler d1 execute evershell-sync --remote --command "…"`，自建的用 `sqlite3 /data/sync.db`）：
+
+```sql
+DELETE FROM records WHERE collection = 'known-host' AND length(id) = 16 AND id NOT GLOB '*[^0-9a-f]*';
+UPDATE accounts SET used_bytes = (SELECT COALESCE(SUM(size), 0) FROM records WHERE records.account_id = accounts.id);
+```
+
+删了不影响任何设备：升级了的设备早已把老 id 换算过，新 id 的那份都在。之后又有没升级的设备上传了老 id，等它升级后再执行一次。删掉以后，Cloudflare 自带的时间点恢复、以前导出的备份文件里仍有老 id，前者过了保留期就没了，后者要自己删。这一步碰所有者的真实数据，执行前问所有者。
 
 ## 同步服务
 
@@ -181,6 +216,8 @@ export interface SyncPlatform {
   moveSecret(from: string, to: string): Promise<void>;
   /** 保险箱钥匙的校验值（由钥匙派生）；还没有钥匙时为 null */
   keyCheck(): Promise<string | null>;
+  /** known_hosts 每一行的记录 id（带钥匙的哈希，见“记录 id 不泄露内容”），和输入一一对应；本机没有保险箱钥匙时报错 */
+  knownHostIds(lines: string[]): Promise<string[]>;
   /** 有值时这个平台暂时不同步，值是给用户看的原因（桌面端调试版） */
   readonly disabledReason?: string;
   /** 预览用的假服务器；正式平台不给，用全局 fetch */
@@ -192,13 +229,13 @@ export interface SyncPlatform {
 
 ### 桌面端 Rust（`apps/desktop/src-tauri/src/sync.rs`）
 
-命令和上面一一对应：`sync_device_name`、`sync_derive`、`sync_wrap_key`、`sync_adopt_key`、`sync_seal`、`sync_open`、`sync_secret_digests`、`sync_seal_secret`、`sync_open_secret`、`sync_move_secret`、`sync_key_check`，都是 `async fn`（架构分册的运行时约定），登记到 `lib.rs`。
+命令和上面一一对应：`sync_device_name`、`sync_derive`、`sync_wrap_key`、`sync_adopt_key`、`sync_seal`、`sync_open`、`sync_secret_digests`、`sync_seal_secret`、`sync_open_secret`、`sync_move_secret`、`sync_key_check`、`sync_known_host_ids`，都是 `async fn`（架构分册的运行时约定），登记到 `lib.rs`。
 
 - **调试版不同步**：`tauri dev` 和 `scripts/mac-preview.sh` 编的调试版和所有者的正式版共用本机数据（[pitfalls.md](../handbook/pitfalls.md#调试版和正式版共用所有者的真实数据)），两个同时同步会互相覆盖。前端看 `import.meta.env.DEV` 或 Tauri CLI 给的 `TAURI_ENV_DEBUG`，调试版的 `SyncPlatform.disabledReason` 有值，引擎不启动，点「同步状态」只弹原因。
 
 - 派生出的包裹钥匙放在一个托管状态里（`Zeroizing`，只留最近一次），`sync_adopt_key` 用完就清掉，`sync_wrap_key` 用完不清（注册失败重试用）。没有就报“请重新输入同步密码”。
-- `Secrets` 加几个方法：`digests()`（算法见上面“本机改动的发现”）、`seal_entry(id, aad)`、`open_entry(id, aad, data)`、`move_entry(from, to)`、`key_check()`、`adopt_key(new_key)`。`adopt_key` 分两步提交，任何一步被打断都不丢数据：新钥匙加密的保险箱先写成同目录的 `vault-adopting.json` → 换钥匙串 → 改名盖过 `vault.json`；打开时钥匙串里的钥匙打不开 `vault.json`、却能打开 `vault-adopting.json`，就补上改名，其他情况下多余的 `vault-adopting.json` 直接删掉。
-- 加密算法本身在 `crates/vault/src/sync.rs`（能编成 WASM，以后网页端用）：`KdfParams`（含范围检查）、`normalize_account`、`derive`、`wrap_key` / `unwrap_key`、`RecordKey::from_vault_key`、`seal_record` / `open_record`、`RecordAad`。机密类型不派生 `Debug`。
+- `Secrets` 加几个方法：`digests()`（算法见上面“本机改动的发现”）、`seal_entry(id, aad)`、`open_entry(id, aad, data)`、`move_entry(from, to)`、`key_check()`、`known_host_ids(lines)`、`adopt_key(new_key)`。`adopt_key` 分两步提交，任何一步被打断都不丢数据：新钥匙加密的保险箱先写成同目录的 `vault-adopting.json` → 换钥匙串 → 改名盖过 `vault.json`；打开时钥匙串里的钥匙打不开 `vault.json`、却能打开 `vault-adopting.json`，就补上改名，其他情况下多余的 `vault-adopting.json` 直接删掉。
+- 加密算法本身在 `crates/vault/src/sync.rs`（能编成 WASM，以后网页端用）：`KdfParams`（含范围检查）、`normalize_account`、`derive`、`wrap_key` / `unwrap_key`、`RecordKey::from_vault_key`、`seal_record` / `open_record`、`RecordAad`、`known_host_ids`。机密类型不派生 `Debug`。
 - **CSP**：`tauri.conf.json` 的 `connect-src` 加 `https: http://127.0.0.1:* http://localhost:*`，同步服务器要 https（本机测试除外）。脚本仍然只许 `'self'`，所以放开连接地址不会让外来脚本跑起来。
 
 ### 同步引擎（`packages/ui/src/core/sync/`）
@@ -208,6 +245,7 @@ export interface SyncPlatform {
 - `hlc.ts`：时钟。
 - `digest.ts`：稳定 JSON 和摘要。
 - `collections.ts`：每个集合一个适配器：读出 `Map<id, 内容>`、写入一条、删除一条；去重和改引用。
+- `known-host-ids.ts`：认出服务器指纹的老 id、把老 id 的记录换算成新 id（见“老 id 怎么迁移”）。新 id 由平台算。
 - `ledger.ts`：账本、本机改动的发现、待上传队列。
 - `client.ts`：接口的封装（上面的表），错误代码转成 `SyncError`。
 - `engine.ts`：一轮同步（先推后拉：推待上传的；拉 `since=游标` 直到 `more=false`；应用；更新游标），调度，状态。
@@ -236,7 +274,7 @@ export interface SyncPlatform {
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "server": "https://sync.example.com",
   "account": "ops",
   "deviceId": "3f9a1c2b7d4e5f60",
@@ -250,7 +288,7 @@ export interface SyncPlatform {
 }
 ```
 
-  `marks` 是「清空」水位线（见“同步什么”）。没开同步时没有这个键。退出登录时删掉它。
+  `marks` 是「清空」水位线（见“同步什么”）。没开同步时没有这个键。退出登录时删掉它。键名里的 `v1` 是当初起的名字，不跟着格式版本改；格式版本看里面的 `version`。第 1 版（2026-11-23 以前）升第 2 版时多一个 `knownHostsRekey`，原样备份在 `evershell.sync.v1.before-v2`，见“老 id 怎么迁移”。
 - 「清空」怎么发现：`clearHistory` / `clearRecents` 没改，引擎看到历史或最近连接从有变成空（而且不是在应用远端记录）时写水位线；挤出去的不会把列表清空，不会误判。
 - 默认的 3 条快捷命令：开着同步时如果还没写进本机存储，先写下来，免得每次启动 id 都变、被当成删了又新建。
 - 保险箱条目 `sync.session`：登录令牌。退出登录时删掉。
@@ -266,9 +304,9 @@ export interface SyncPlatform {
 
 ## 怎么测
 
-- `crates/vault`：派生用固定参数（小内存）和固定盐得到固定结果；包裹 / 解包；记录加解密；附加数据任何一项不同都解不开；KDF 参数越界报错。
+- `crates/vault`：派生用固定参数（小内存）和固定盐得到固定结果；包裹 / 解包；记录加解密；附加数据任何一项不同都解不开；KDF 参数越界报错（含低于默认值）；指纹 id 用固定钥匙得到固定结果（Node 独立算过），换钥匙就变、和摘要钥匙分开。
 - 桌面端 Rust：`adopt_key` 后旧条目都能用新钥匙读出、钥匙串换了新钥匙；写文件失败时什么都不变；摘要不含 `known_hosts` 和 `sync.`；`seal_entry` / `open_entry` 往返。
 - 同步服务（vitest，`node:sqlite` 内存库，直接调 Hono 的 `app.request`）：注册、登录、`prelogin` 对不存在的账号返回稳定的假盐；邀请码三种配置；登录失败限流；推送的“后写的赢”和 `stale`；拉取分页；令牌吊销（退出、移除设备、改密码）；空间限制；时钟太快被拒；CORS 预检；`history` 只留 1000 条。D1 那一套用 `wrangler dev --local` 手动跑一遍。
-- 同步引擎（vitest）：HLC；发现新增、修改、删除；历史挤出去不发墓碑；水位线；第一次合并的去重和改引用；同 id 冲突；两个模拟客户端连同一个内存里的服务器（Hono 的 `app.request` 当 `fetch`）来回改、删、离线后再合并，最后两边一致；服务器回滚旧版本被拒收；401、断网、5xx 的状态。
+- 同步引擎（vitest）：HLC；发现新增、修改、删除；指纹 id 不是不带钥匙的哈希；第 1 版同步状态的迁移（账目挪到新 id、时间戳不变、游标归零、备份）；混用期间老版本上传的老 id 记录被换算收下（增、删都算），升级后别的设备早先的删除不被撤销；读到第 2 版的旧版本不同步；历史挤出去不发墓碑；水位线；第一次合并的去重和改引用；同 id 冲突；两个模拟客户端连同一个内存里的服务器（Hono 的 `app.request` 当 `fetch`）来回改、删、离线后再合并，最后两边一致；服务器回滚旧版本被拒收；401、断网、5xx 的状态。
 - 界面：`?mock` 深色、浅色各看一遍开启、面板、修改密码、退出、移除设备。
 - 端到端：本机起 `services/sync` 的 Node 版，桌面端（同一时刻只能开一个）连上去开同步，第二台设备用测试代码模拟，两边来回改。最后所有者在自己的 Cloudflare 上部署，在 Mac 上开同步试用。

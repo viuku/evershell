@@ -11,7 +11,7 @@ import * as account from './account';
 import { normalizeServer } from './client';
 import { SyncEngine } from './engine';
 import { SyncError, emptyCounts, type EnableResult, type SyncCounts, type SyncDevice, type SyncStatus } from './model';
-import { STATE_KEY, normalizeState, type LoadedState, type StateHolder } from './state';
+import { STATE_BACKUP_V1_KEY, STATE_KEY, loadStoredState, type LoadedState, type StateHolder } from './state';
 
 // 云同步给界面用的接口（docs/specs/sync.md「界面用的接口」）。界面只从这里拿东西，
 // 引擎、账本、加密细节都在同目录的其他文件里。这里把 core/ 的单例组装成一个引擎，只在主窗口跑。
@@ -35,7 +35,12 @@ let stateStore: PersistentStore<LoadedState> | null = null;
 
 /** 同步状态存在 evershell.sync.v1；只有主窗口建这个 store、写这个键 */
 function stateHolder(): StateHolder {
-  stateStore ??= new PersistentStore<LoadedState>(STATE_KEY, null, (raw) => normalizeState(raw));
+  stateStore ??= new PersistentStore<LoadedState>(STATE_KEY, null, (raw) =>
+    // 第 1 版升第 2 版前原样备份，只备份一次
+    loadStoredState(raw, (json) => {
+      if (readText(STATE_BACKUP_V1_KEY) == null) writeText(STATE_BACKUP_V1_KEY, json);
+    }),
+  );
   const store = stateStore;
   return {
     load: () => store.get(),

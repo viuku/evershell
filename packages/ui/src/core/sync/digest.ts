@@ -30,13 +30,3 @@ export function cyrb53(str: string, seed = 0): number {
 export function digest(value: unknown): string {
   return cyrb53(stableJson(value)).toString(36);
 }
-
-export async function sha256Hex(text: string): Promise<string> {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-/** known_hosts 一行的记录 id：SHA-256 的前 16 个十六进制字符。同一行在哪台设备上都是同一个 id，天然去重 */
-export async function knownHostId(line: string): Promise<string> {
-  return (await sha256Hex(line)).slice(0, 16);
-}

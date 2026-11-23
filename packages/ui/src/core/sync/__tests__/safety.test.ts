@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createMockSyncPlatform, memoryVault } from '../../../mock/mock-sync';
 import * as account from '../account';
-import { knownHostId } from '../digest';
 import { SyncEngine, VAULT_RESET_MESSAGE } from '../engine';
 import { formatHlc, parseHlc } from '../hlc';
 import { ledgerGet } from '../ledger';
@@ -267,7 +266,7 @@ describe('known_hosts 写入失败', () => {
     a.stores.hosts.set({ version: 1, folders: [], servers: [server('srv_same_page', { updatedAt: clock.t })] });
     clock.advance(1000);
     await a.engine.syncNow();
-    const id = await knownHostId('web.example ssh-ed25519 AAAA');
+    const [id] = await a.platform.knownHostIds(['web.example ssh-ed25519 AAAA']);
 
     const orig = b.knownHosts.editLines.bind(b.knownHosts);
     let fail = true;
@@ -287,14 +286,14 @@ describe('known_hosts 写入失败', () => {
     if (!saved || saved === 'future') throw new Error('同步状态没存');
     expect(saved.cursor).toBe(cursorBefore);
     expect(ledgerGet(saved.ledger, 'server', 'srv_same_page')).toBeDefined();
-    expect(ledgerGet(saved.ledger, 'known-host', id)).toBeUndefined();
+    expect(ledgerGet(saved.ledger, 'known-host', id!)).toBeUndefined();
     expect(b.stores.hosts.get().servers.map((s) => s.id)).toEqual(['srv_same_page']);
 
     clock.advance(60_000);
     await b.engine.syncNow();
     expect(b.status.get().state).toBe('ok');
     expect(await b.knownHosts.lines()).toEqual(['web.example ssh-ed25519 AAAA']);
-    expect(srv.record('ops', 'known-host', id)!.deleted).toBe(false);
+    expect(srv.record('ops', 'known-host', id!)!.deleted).toBe(false);
     clock.advance(1000);
     await a.engine.syncNow();
     expect(await a.knownHosts.lines()).toEqual(['web.example ssh-ed25519 AAAA']);
@@ -348,11 +347,11 @@ describe('升级后认识了新的集合', () => {
     const b = await makeClient(srv, clock, 'B');
     await loginClient(b);
     // 假装 B 是不认识 known-host 集合的旧版本：本机没有这行、账本里没有，游标已经走过去了
-    const id = await knownHostId('web.example ssh-ed25519 AAAA');
+    const [id] = await b.platform.knownHostIds(['web.example ssh-ed25519 AAAA']);
     b.engine.stop();
     await b.knownHosts.editLines(() => []);
     const saved = JSON.parse(b.state.json!);
-    delete saved.ledger['known-host'][id];
+    delete saved.ledger['known-host'][id!];
     saved.collectionsVersion = 0;
     b.state.json = JSON.stringify(saved);
 
@@ -360,7 +359,7 @@ describe('升级后认识了新的集合', () => {
     expect(engine.session!.cursor).toBe(0);
     await engine.syncNow();
     expect(await b.knownHosts.lines()).toEqual(['web.example ssh-ed25519 AAAA']);
-    expect(srv.record('ops', 'known-host', id)!.deleted).toBe(false);
+    expect(srv.record('ops', 'known-host', id!)!.deleted).toBe(false);
     expect(engine.session!.collectionsVersion).toBeGreaterThan(0);
   });
 });

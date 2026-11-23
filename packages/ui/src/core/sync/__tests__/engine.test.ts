@@ -87,7 +87,10 @@ describe('注册：本机全部发上去', () => {
     expect(srv.accounts.has('ops')).toBe(true);
     expect(serverRecords(srv, 'ops', 'server').map((r) => r.id).sort()).toEqual(['srv_1', 'srv_trash']);
     expect(serverRecords(srv, 'ops', 'secret').map((r) => r.id).sort()).toEqual(['key_1.privateKey', 'srv_1.password']);
-    expect(serverRecords(srv, 'ops', 'known-host')).toHaveLength(2);
+    // 指纹的记录 id 是平台用保险箱钥匙算的（32 个十六进制字符），不是不带钥匙的哈希
+    const khIds = await a.platform.knownHostIds(['a.example ssh-ed25519 AAAA', 'b.example ssh-ed25519 BBBB']);
+    expect(serverRecords(srv, 'ops', 'known-host').map((r) => r.id).sort()).toEqual([...khIds].sort());
+    expect(khIds.every((id) => /^[0-9a-f]{32}$/.test(id))).toBe(true);
     expect(serverRecords(srv, 'ops', 'meta').map((r) => r.id)).toEqual(['snippet-groups']);
     // 上传的服务器记录不含 lastConnectedAt
     const sealed = srv.record('ops', 'server', 'srv_1')!;
@@ -97,7 +100,7 @@ describe('注册：本机全部发上去', () => {
     expect(a.status.get()).toMatchObject({ state: 'ok', server: 'https://sync.test', account: 'ops', deviceName: 'MacBook Pro' });
     expect(a.vault.map.get(SESSION_SECRET)).toBeTruthy();
     const saved = a.state.load();
-    expect(saved !== 'future' && saved).toMatchObject({ version: 1, account: 'ops', pending: [], cursor: expect.any(Number) });
+    expect(saved !== 'future' && saved).toMatchObject({ version: 2, account: 'ops', pending: [], cursor: expect.any(Number), knownHostsRekey: false });
     expect(a.timers.next).toBe(INTERVAL_MS);
   });
 
@@ -509,7 +512,7 @@ describe('出错的状态和调度', () => {
   it('同步状态是更新版本写的：不同步、不写回，提示升级', async () => {
     const a = await makeClient(srv, clock);
     a.engine.stop();
-    a.state.json = JSON.stringify({ version: 2, server: 'https://sync.test', whatever: true });
+    a.state.json = JSON.stringify({ version: 3, server: 'https://sync.test', whatever: true });
     const { SyncEngine } = await import('../engine');
     const engine = new SyncEngine({
       platform: a.platform,
@@ -526,7 +529,7 @@ describe('出错的状态和调度', () => {
     await engine.syncNow();
     expect(a.status.get()).toMatchObject({ state: 'error', message: '同步状态由较新版本的 EverShell 写入，请升级到最新版本后再同步' });
     expect(srv.requests).toHaveLength(0);
-    expect(JSON.parse(a.state.json!)).toEqual({ version: 2, server: 'https://sync.test', whatever: true });
+    expect(JSON.parse(a.state.json!)).toEqual({ version: 3, server: 'https://sync.test', whatever: true });
   });
 
   it('重启后接着同步：读回同步状态和令牌', async () => {

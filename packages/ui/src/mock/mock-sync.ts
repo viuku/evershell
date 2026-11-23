@@ -1,4 +1,5 @@
 import type { KdfParams, RecordAad, SecretStore, SyncPlatform } from '../types';
+import { kdfInRange } from '../core/sync/client';
 import { cyrb53 } from '../core/sync/digest';
 import { formatHlc } from '../core/sync/hlc';
 
@@ -86,10 +87,6 @@ function wrapWith(kek: string, key: string): string {
   return toBase64(JSON.stringify({ v: 'mock-wrap', check: fakeHash('wrap', kek), key }));
 }
 
-function kdfOk(k: KdfParams): boolean {
-  return k.alg === 'argon2id' && k.mKib >= 8 * 1024 && k.mKib <= 1024 * 1024 && k.t >= 1 && k.t <= 10 && k.p >= 1 && k.p <= 4;
-}
-
 /** 假平台要能列出保险箱里的条目（真平台在 Rust 里列） */
 export interface MockVault extends SecretStore {
   ids(): string[];
@@ -156,7 +153,8 @@ export function createMockSyncPlatform(
     },
     async derive(password, account, salt, kdf) {
       const params = kdf ?? DEFAULT_KDF;
-      if (!kdfOk(params)) throw new Error('服务器提供的密钥参数超出允许范围');
+      // 和 Rust 一样再查一遍范围（含下限）
+      if (!kdfInRange(params)) throw new Error('密码派生参数不受支持');
       if (opts.deriveDelayMs) await delay(opts.deriveDelayMs);
       const s = salt ?? randomBase64(16);
       const d = deriveRoot(password, account, s);
@@ -232,6 +230,12 @@ export function createMockSyncPlatform(
         await vault.set(VAULT_ID_ENTRY, id);
       }
       return fakeHash('key-check', vaultKey, id);
+    },
+    async knownHostIds(lines) {
+      // 和 Rust 一样跟着保险箱钥匙变、没有钥匙就报错；也是 32 个十六进制字符
+      if (!vaultKey) throw new Error('本机缺少保险箱钥匙，请重新登录云同步');
+      const key = vaultKey;
+      return lines.map((line) => (fakeHash('known-host-id', key, line) + fakeHash('known-host-id-2', key, line)).slice(0, 32));
     },
   };
 }
