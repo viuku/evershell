@@ -1,12 +1,13 @@
 // 管理后台（docs/specs/sync-admin.md）的接口测试：和 app.test.ts 一样用 node:sqlite 内存库 + app.request。
 
-import { readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_CSP } from '../src/admin.ts';
 import { ADMIN_CSS, ADMIN_HTML, ADMIN_JS } from '../src/admin/page.ts';
 import { createApp, type Config, type Runtime } from '../src/app.ts';
 import { SCHEMA_VERSION } from '../src/backup.ts';
+import { cloudflareClientIp } from '../src/limit.ts';
 import { openInvite } from '../src/settings.ts';
 import { sqliteStore } from '../src/store-sqlite.ts';
 
@@ -37,7 +38,7 @@ function setup(over: Partial<Config> & { runtime?: Runtime; backupMaxPages?: num
   const config: Config = { pepper: PEPPER, inviteCode: '', quotaBytes: 50 * MIB, adminPassword: ADMIN_PW, ...rest };
   const app = createApp(() => ({
     ok: true,
-    deps: { store, config, runtime, now: () => clock, backupMaxPages, backupMaxBytes },
+    deps: { store, config, runtime, now: () => clock, backupMaxPages, backupMaxBytes, clientIp: cloudflareClientIp },
   }));
   let cookie = '';
 
@@ -61,9 +62,10 @@ function setup(over: Partial<Config> & { runtime?: Runtime; backupMaxPages?: num
     return { status: res.status, headers: res.headers, text, json };
   }
 
-  /** 登录后台，把 Cookie 记下来给后面的请求用 */
-  async function login(password = ADMIN_PW) {
-    const res = await call('POST', '/admin/api/login', { body: { password }, cookie: null });
+  /** 登录后台，把 Cookie 记下来给后面的请求用；ip 走 CF-Connecting-IP */
+  async function login(password = ADMIN_PW, ip?: string) {
+    const headers = ip ? { 'cf-connecting-ip': ip } : undefined;
+    const res = await call('POST', '/admin/api/login', { body: { password }, cookie: null, headers });
     const set = res.headers.get('set-cookie');
     if (res.status === 204 && set) cookie = set.split(';')[0];
     return res;
@@ -164,28 +166,38 @@ describe('后台登录', () => {
       expect(res.status, password).toBe(401);
       expect(res.json).toEqual({ error: 'bad_password', message: '管理密码不正确' });
     }
-    expect(t.raw.prepare('SELECT DISTINCT account FROM login_failures').all()).toEqual([{ account: 'ADMIN' }]);
+    expect(t.raw.prepare('SELECT DISTINCT scope FROM auth_failures').all()).toEqual([{ scope: 'ADMIN' }]);
     const bad = await t.call('POST', '/admin/api/login', { body: { password: 42 }, cookie: null });
     expect(bad.status).toBe(400);
   });
 
-  it('15 分钟内失败 10 次后密码对了也回 429，过了 15 分钟恢复；和叫 admin 的普通账号互不影响', async () => {
+  it('同一网络 15 分钟内失败 10 次后密码对了也回 429，别的网络照常，过了 15 分钟恢复；和叫 admin 的普通账号互不影响', async () => {
     const t = setup();
     await t.register('admin', 1);
     for (let i = 0; i < 10; i++) {
-      expect((await t.login('nope nope nope')).status).toBe(401);
+      expect((await t.login('nope nope nope', '203.0.113.9')).status).toBe(401);
       t.advance(1000);
     }
-    const blocked = await t.login();
+    const blocked = await t.login(ADMIN_PW, '203.0.113.9');
     expect(blocked.status).toBe(429);
     expect(blocked.json).toEqual({ error: 'too_many_attempts', message: '登录失败次数过多，请 15 分钟后重试' });
+    // 所有者在自己的网络照常登录后台（规则见 docs/specs/sync.md「限流」，和 /v1 的登录一样）
+    expect((await t.login(ADMIN_PW, '198.51.100.7')).status).toBe(204);
     // 普通账号 admin 照常登录（它的失败记录是小写的 admin）
     expect((await t.userLogin('admin', 2)).status).toBe(200);
 
     t.advance(15 * MIN - 10_000);
-    expect((await t.login()).status).toBe(204);
-    // 登录成功后清零
-    expect(t.raw.prepare("SELECT COUNT(*) AS n FROM login_failures WHERE account = 'ADMIN'").get()).toEqual({ n: 0 });
+    expect((await t.login(ADMIN_PW, '203.0.113.9')).status).toBe(204);
+    // 登录成功后清掉这个网络的记录
+    expect(t.raw.prepare("SELECT COUNT(*) AS n FROM auth_failures WHERE scope = 'ADMIN'").get()).toEqual({ n: 0 });
+  });
+
+  it('所有网络合计失败 100 次后谁都不能登录后台，/v1 的登录照常', async () => {
+    const t = setup();
+    await t.register('ops', 1);
+    for (let i = 0; i < 100; i++) expect((await t.login('nope nope nope', `203.0.113.${i % 20}`)).status).toBe(401);
+    expect((await t.login(ADMIN_PW, '198.51.100.7')).status).toBe(429);
+    expect((await t.userLogin('ops', 2)).status).toBe(200);
   });
 
   it('成功：204 + 12 小时的 __Host- Cookie，Secure、HttpOnly、SameSite=Strict', async () => {
@@ -502,8 +514,8 @@ describe('删账号、移除设备', () => {
     const count = (sql: string) => (t.raw.prepare(sql).get() as { n: number }).n;
     expect(count('SELECT COUNT(*) AS n FROM records WHERE account_id = 1')).toBe(0);
     expect(count('SELECT COUNT(*) AS n FROM sessions WHERE account_id = 1')).toBe(0);
-    expect(count("SELECT COUNT(*) AS n FROM login_failures WHERE account = 'ops'")).toBe(0);
-    expect(count("SELECT COUNT(*) AS n FROM login_failures WHERE account = 'dev'")).toBe(1);
+    expect(count("SELECT COUNT(*) AS n FROM auth_failures WHERE scope = 'ops'")).toBe(0);
+    expect(count("SELECT COUNT(*) AS n FROM auth_failures WHERE scope = 'dev'")).toBe(1);
     expect(count('SELECT COUNT(*) AS n FROM accounts')).toBe(1);
     expect((await t.call('GET', '/v1/records', { token: b })).json.records).toHaveLength(1);
     // 删掉以后可以重新注册同名账号
@@ -577,6 +589,7 @@ describe('备份', () => {
     expect(res.text).toContain(`-- 表结构版本：${SCHEMA_VERSION}`);
     expect(res.text).toContain('npx wrangler d1 execute evershell-sync --remote --file=');
     expect(res.text).not.toContain('PLAIN-INVITE');
+    expect(res.text).not.toContain('auth_failures');
     expect(res.text).not.toContain('login_failures');
 
     const restored = new DatabaseSync(':memory:');
@@ -665,7 +678,8 @@ describe('备份', () => {
   });
 
   it('表结构版本和最新的迁移文件对得上', () => {
-    expect(readFileSync(new URL(`../migrations/${SCHEMA_VERSION}_settings.sql`, import.meta.url), 'utf8')).toContain('settings');
+    const files = readdirSync(new URL('../migrations/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort();
+    expect(files[files.length - 1].slice(0, 4)).toBe(SCHEMA_VERSION);
   });
 });
 

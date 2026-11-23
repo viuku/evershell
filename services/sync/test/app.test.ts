@@ -1,10 +1,11 @@
 // 同步服务的接口测试：node:sqlite 内存库 + 直接调 Hono 的 app.request，不起端口、不联网。
 // D1 和 node:sqlite 共用 store-sql.ts 里的同一套 SQL，这里测到的就是 D1 上跑的语句。
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, readConfig, type Config, type Resolved } from '../src/app.ts';
+import { cloudflareClientIp } from '../src/limit.ts';
 import type { Store } from '../src/store.ts';
 import { sqliteStore } from '../src/store-sqlite.ts';
 
@@ -20,10 +21,16 @@ function setup(over: Partial<Config> & { pullMaxBytes?: number } = {}) {
   const { store } = sqliteStore(raw);
   const { pullMaxBytes, ...rest } = over;
   const config: Config = { pepper: PEPPER, inviteCode: '', quotaBytes: 50 * 1024 * 1024, ...rest };
-  const app = createApp(() => ({ ok: true, deps: { store, config, now: () => clock, pullMaxBytes } }));
+  // 和 Workers 版一样从 CF-Connecting-IP 取 IP；不带这个头的请求算同一个网络
+  const app = createApp(() => ({ ok: true, deps: { store, config, now: () => clock, pullMaxBytes, clientIp: cloudflareClientIp } }));
 
-  async function call(method: string, path: string, opts: { body?: Body; token?: string; headers?: Record<string, string> } = {}) {
+  async function call(
+    method: string,
+    path: string,
+    opts: { body?: Body; token?: string; headers?: Record<string, string>; ip?: string } = {},
+  ) {
     const headers: Record<string, string> = { ...opts.headers };
+    if (opts.ip) headers['cf-connecting-ip'] = opts.ip;
     if (opts.body !== undefined) headers['content-type'] = 'application/json';
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
     const body = opts.body === undefined ? undefined : typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
@@ -38,8 +45,8 @@ function setup(over: Partial<Config> & { pullMaxBytes?: number } = {}) {
     return res.json.token as string;
   }
 
-  async function login(account: string, dev = 2, key = authKey(1)) {
-    return call('POST', '/v1/login', { body: { account, authKey: key, device: device(dev) } });
+  async function login(account: string, dev = 2, key = authKey(1), ip?: string) {
+    return call('POST', '/v1/login', { body: { account, authKey: key, device: device(dev) }, ip });
   }
 
   const push = (token: string, records: unknown[]) => call('POST', '/v1/records', { token, body: { records } });
@@ -138,7 +145,9 @@ describe('配置', () => {
         .join('\n')
         .trim();
     const read = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
-    const migrations = ['migrations/0001_init.sql', 'migrations/0002_settings.sql'].map((m) => strip(read(m)));
+    const files = readdirSync(new URL('../migrations/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort();
+    expect(files).toEqual(['0001_init.sql', '0002_settings.sql', '0003_auth_failures.sql']);
+    const migrations = files.map((f) => strip(read(`migrations/${f}`)));
     expect(migrations.join('\n\n')).toBe(strip(read('schema.sql')));
   });
 });
@@ -257,36 +266,6 @@ describe('登录', () => {
     expect(ghost.json.error).toBe('bad_credentials');
   });
 
-  it('同一账号 15 分钟内失败 10 次后拒绝登录，凭据对了也不行；过了 15 分钟恢复', async () => {
-    const t = setup();
-    await t.register('ops');
-    for (let i = 0; i < 10; i++) {
-      expect((await t.login('ops', 2, authKey(2))).status).toBe(401);
-      t.advance(1000);
-    }
-    const blocked = await t.login('OPS');
-    expect(blocked.status).toBe(429);
-    expect(blocked.json).toEqual({ error: 'too_many_attempts', message: '登录失败次数过多，请 15 分钟后重试' });
-    // 别的账号不受影响
-    await t.register('dev', 5);
-    expect((await t.login('dev', 6)).status).toBe(200);
-
-    t.advance(15 * MIN - 10_000);
-    expect((await t.login('ops')).status).toBe(200);
-  });
-
-  it('不存在的账号也限流；登录成功后清零', async () => {
-    const t = setup();
-    for (let i = 0; i < 10; i++) await t.login('ghost');
-    expect((await t.login('ghost')).status).toBe(429);
-
-    await t.register('ops');
-    for (let i = 0; i < 9; i++) await t.login('ops', 2, authKey(2));
-    expect((await t.login('ops')).status).toBe(200);
-    for (let i = 0; i < 10; i++) expect((await t.login('ops', 2, authKey(2))).status).toBe(401);
-    expect((await t.login('ops')).status).toBe(429);
-  });
-
   it('同一台设备再次登录顶掉旧令牌，设备列表里只有一条', async () => {
     const t = setup();
     const first = await t.register('ops', 1);
@@ -294,6 +273,144 @@ describe('登录', () => {
     expect((await t.call('GET', '/v1/account', { token: first })).status).toBe(401);
     const me = await t.call('GET', '/v1/account', { token: second });
     expect(me.json.devices).toHaveLength(1);
+  });
+});
+
+// ---- 限流（docs/specs/sync.md「限流」） ----
+
+/** 账号主人、攻击者、另一个网络 */
+const HOME = '198.51.100.7';
+const EVIL = '203.0.113.9';
+const OTHER = '192.0.2.44';
+
+describe('限流', () => {
+  const failures = (t: ReturnType<typeof setup>, where = '1') =>
+    (t.raw.prepare(`SELECT COUNT(*) AS n FROM auth_failures WHERE ${where}`).get() as { n: number }).n;
+  const invite = (t: ReturnType<typeof setup>, account: string, code: string, ip: string, dev = 1) =>
+    t.call('POST', '/v1/register', { body: registration(account, dev, { invite: code }), ip });
+
+  it('同一网络对同一账号失败 10 次后挡住这个网络，凭据对了也不行；别的网络照常；过了 15 分钟恢复', async () => {
+    const t = setup();
+    await t.register('ops');
+    for (let i = 0; i < 10; i++) {
+      expect((await t.login('ops', 2, authKey(2), EVIL)).status).toBe(401);
+      t.advance(1000);
+    }
+    const blocked = await t.login('OPS', 2, authKey(1), EVIL);
+    expect(blocked.status).toBe(429);
+    expect(blocked.json).toEqual({ error: 'too_many_attempts', message: '登录失败次数过多，请 15 分钟后重试' });
+    // 账号主人在自己的网络照常登录；这个网络登录别的账号也照常
+    expect((await t.login('ops', 3, authKey(1), HOME)).status).toBe(200);
+    await t.register('dev', 5);
+    expect((await t.login('dev', 6, authKey(1), EVIL)).status).toBe(200);
+
+    t.advance(15 * MIN - 10_000);
+    expect((await t.login('ops', 2, authKey(1), EVIL)).status).toBe(200);
+  });
+
+  it('被挡住的请求不再记失败，锁着的时候不写库', async () => {
+    const t = setup();
+    for (let i = 0; i < 15; i++) await t.login('ops', 2, authKey(2), EVIL);
+    expect(failures(t)).toBe(10);
+    expect(t.raw.prepare('SELECT DISTINCT scope, network FROM auth_failures').all()).toEqual([{ scope: 'ops', network: EVIL }]);
+  });
+
+  it('不存在的账号也限流；登录成功只清这个网络的失败记录，别的网络的留着', async () => {
+    const t = setup();
+    for (let i = 0; i < 10; i++) await t.login('ghost', 2, authKey(1), EVIL);
+    expect((await t.login('ghost', 2, authKey(1), EVIL)).status).toBe(429);
+
+    await t.register('ops');
+    for (let i = 0; i < 9; i++) await t.login('ops', 2, authKey(2), HOME);
+    for (let i = 0; i < 9; i++) await t.login('ops', 2, authKey(2), OTHER);
+    expect((await t.login('ops', 2, authKey(1), HOME)).status).toBe(200);
+    expect(failures(t, `scope = 'ops' AND network = '${HOME}'`)).toBe(0);
+    expect(failures(t, `scope = 'ops' AND network = '${OTHER}'`)).toBe(9);
+    expect((await t.login('ops', 2, authKey(2), OTHER)).status).toBe(401);
+    expect((await t.login('ops', 2, authKey(1), OTHER)).status).toBe(429);
+    // 账号主人的网络又能错 10 次
+    for (let i = 0; i < 10; i++) expect((await t.login('ops', 2, authKey(2), HOME)).status).toBe(401);
+    expect((await t.login('ops', 2, authKey(1), HOME)).status).toBe(429);
+  });
+
+  it('同一网络换着账号名猜：合计失败 30 次后这个网络哪个账号都不能试，别的网络不受影响', async () => {
+    const t = setup();
+    await t.register('ops');
+    for (let i = 0; i < 30; i++) expect((await t.login(`guess${i % 5}`, 2, authKey(2), EVIL)).status).toBe(401);
+    expect((await t.login('ops', 2, authKey(1), EVIL)).status).toBe(429);
+    expect((await t.login('guess9', 2, authKey(1), EVIL)).status).toBe(429);
+    expect((await t.login('ops', 2, authKey(1), HOME)).status).toBe(200);
+  });
+
+  it('同一账号所有网络合计失败 100 次后锁住账号：哪个网络都不能登录，已经登录的设备照常同步；过了 15 分钟恢复', async () => {
+    const t = setup();
+    const token = await t.register('ops');
+    for (let i = 0; i < 100; i++) {
+      expect((await t.login('ops', 2, authKey(2), `203.0.113.${i % 20}`)).status).toBe(401);
+    }
+    expect((await t.login('ops', 2, authKey(1), HOME)).status).toBe(429);
+    // 别的账号照常
+    await t.register('dev', 5);
+    expect((await t.login('dev', 6, authKey(1), HOME)).status).toBe(200);
+    // 已经登录的设备：推送、拉取、看账号、改名都照常
+    expect((await t.push(token, [rec('x', START)])).status).toBe(200);
+    expect((await t.pull(token)).json.records).toHaveLength(1);
+    expect((await t.call('GET', '/v1/account', { token })).status).toBe(200);
+    expect((await t.call('PATCH', '/v1/device', { token, body: { name: '新名字' } })).status).toBe(204);
+
+    t.advance(15 * MIN);
+    expect((await t.login('ops', 2, authKey(1), HOME)).status).toBe(200);
+  });
+
+  it('邀请码：同一网络错 10 次后挡住这个网络，填对也不行；别的网络照常注册；过了 15 分钟恢复', async () => {
+    const t = setup({ inviteCode: 'secret-code' });
+    for (let i = 0; i < 10; i++) {
+      const res = await invite(t, 'mallory', `guess-${i}`, EVIL);
+      expect(res.status).toBe(403);
+      expect(res.json.error).toBe('bad_invite');
+      t.advance(1000);
+    }
+    const blocked = await invite(t, 'mallory', 'secret-code', EVIL);
+    expect(blocked.status).toBe(429);
+    expect(blocked.json).toEqual({ error: 'too_many_attempts', message: '尝试次数过多，请 15 分钟后重试' });
+    expect(t.raw.prepare('SELECT COUNT(*) AS n FROM accounts').get()).toEqual({ n: 0 });
+    expect(t.raw.prepare('SELECT DISTINCT scope FROM auth_failures').all()).toEqual([{ scope: 'INVITE' }]);
+
+    expect((await invite(t, 'ops', 'secret-code', HOME, 2)).status).toBe(201);
+    // 邀请码的失败只挡注册，这个网络登录照常
+    expect((await t.login('ops', 3, authKey(1), EVIL)).status).toBe(200);
+
+    t.advance(15 * MIN);
+    expect((await invite(t, 'mallory', 'secret-code', EVIL)).status).toBe(201);
+  });
+
+  it('邀请码：所有网络合计错 100 次后暂停所有人用邀请码注册，登录照常', async () => {
+    const t = setup({ inviteCode: 'secret-code' });
+    expect((await invite(t, 'ops', 'secret-code', HOME)).status).toBe(201);
+    for (let i = 0; i < 100; i++) expect((await invite(t, 'mallory', `guess-${i}`, `203.0.113.${i % 20}`)).status).toBe(403);
+    expect((await invite(t, 'dev', 'secret-code', HOME, 2)).status).toBe(429);
+    expect((await t.login('ops', 3, authKey(1), HOME)).status).toBe(200);
+    t.advance(15 * MIN);
+    expect((await invite(t, 'dev', 'secret-code', HOME, 2)).status).toBe(201);
+  });
+
+  it('开放注册没有邀请码可猜，不受限流影响', async () => {
+    const t = setup();
+    for (let i = 0; i < 30; i++) await t.login(`guess${i % 5}`, 2, authKey(2), EVIL);
+    expect((await t.login('guess9', 2, authKey(1), EVIL)).status).toBe(429);
+    expect((await t.call('POST', '/v1/register', { body: registration('ops'), ip: EVIL })).status).toBe(201);
+  });
+
+  it('IPv6 按 /64 算一个网络；::ffff: 开头的映射地址按 IPv4 算', async () => {
+    const t = setup();
+    await t.register('ops');
+    for (let i = 0; i < 10; i++) await t.login('ops', 2, authKey(2), `2001:db8:1:2::${i.toString(16)}`);
+    expect((await t.login('ops', 2, authKey(1), '2001:db8:1:2:ffff:ffff:ffff:ffff')).status).toBe(429);
+    expect((await t.login('ops', 2, authKey(1), '2001:db8:1:3::1')).status).toBe(200);
+    expect(failures(t, `network = '2001:db8:1:2::/64'`)).toBe(10);
+
+    for (let i = 0; i < 10; i++) await t.login('ops', 2, authKey(2), '192.0.2.1');
+    expect((await t.login('ops', 2, authKey(1), '::ffff:192.0.2.1')).status).toBe(429);
   });
 });
 
@@ -392,8 +509,9 @@ describe('清空云端数据', () => {
     const blocked = await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(1) } });
     expect(blocked.status).toBe(429);
     expect(blocked.json.error).toBe('too_many_attempts');
-    // 登录也被挡住：失败记在同一个账号上
+    // 同一网络的登录也被挡住：失败记在同一个账号上；别的网络照常
     expect((await t.login('ops', 2)).status).toBe(429);
+    expect((await t.login('ops', 3, authKey(1), HOME)).status).toBe(200);
     t.advance(15 * MIN);
     expect((await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(1) } })).status).toBe(204);
   });

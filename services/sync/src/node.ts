@@ -9,6 +9,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { dirname } from 'node:path';
 import { adminState } from './admin.ts';
 import { createApp, readConfig, type Deps } from './app.ts';
+import { proxiedClientIp } from './limit.ts';
 import { loadSettings } from './settings.ts';
 import { sqliteStore } from './store-sqlite.ts';
 
@@ -30,7 +31,16 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 const dbPath = env.DB_PATH || '/data/sync.db';
 if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
 const db = sqliteStore(dbPath);
-const deps: Deps = { store: db.store, config: cfg.config, runtime: 'node' };
+// 请求方的 IP 由 handle() 从连接上取，作为 app.fetch 的第二个参数传进来（客户端改不了它，不像请求头）
+interface NodeBindings {
+  clientIp?: string;
+}
+const deps: Deps = {
+  store: db.store,
+  config: cfg.config,
+  runtime: 'node',
+  clientIp: (c) => (c.env as NodeBindings | undefined)?.clientIp,
+};
 const app = createApp(() => ({ ok: true, deps }));
 
 async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -61,7 +71,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     body,
     duplex: 'half',
   } as RequestInit);
-  const response = await app.fetch(request);
+  // 前面有反向代理时对端是本机或内网地址，改用代理加的 X-Forwarded-For（docs/specs/sync.md「限流」）
+  const bindings: NodeBindings = { clientIp: proxiedClientIp(req.socket.remoteAddress, req.headers['x-forwarded-for']) };
+  const response = await app.fetch(request, bindings);
   const out = new Uint8Array(await response.arrayBuffer());
   res.writeHead(response.status, Object.fromEntries(response.headers));
   res.end(out);

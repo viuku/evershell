@@ -43,6 +43,10 @@ rule "内核里直接用了 std::time::Instant 或 tokio::time（用 crate::now 
 rule "services/sync/src/admin/ 里出现了 innerHTML（用 textContent / createElement，见 docs/specs/sync-admin.md）" \
   grep -rn "innerHTML" services/sync/src/admin
 
+# 安全：限流按请求方 IP 分网络计数，取 IP 的请求头只在 limit.ts、node.ts 里读，别处直接信了就能被伪造（docs/specs/sync.md「限流」）
+rule "services/sync/src 里在 limit.ts、node.ts 以外读了 CF-Connecting-IP / X-Forwarded-For（改用 deps.clientIp，见 docs/specs/sync.md「限流」）" \
+  sh -c "grep -rni -E 'cf-connecting-ip|x-forwarded-for|x-real-ip' services/sync/src | grep -v -E '^services/sync/src/(limit|node)\.ts:'"
+
 # 坑：aws-lc-rs 编不出 WASM，加密后端只用 ring
 rule "依赖里出现了 aws-lc（只能用 ring，见 pitfalls.md；用 cargo tree -i 找是谁拉进来的）" \
   grep -n -E '^name = "aws-lc' Cargo.lock

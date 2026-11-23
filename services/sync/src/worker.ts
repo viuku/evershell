@@ -3,6 +3,7 @@
 // 部署后用 curl 打一下 /v1/info 就能看出来。
 
 import { createApp, readConfig, type ConfigVars } from './app.ts';
+import { cloudflareClientIp } from './limit.ts';
 import { d1Store } from './store-d1.ts';
 
 interface Env extends ConfigVars {
@@ -12,7 +13,7 @@ interface Env extends ConfigVars {
 const app = createApp<Env>((env) => {
   const cfg = readConfig(env);
   if (!cfg.ok) return cfg;
-  return { ok: true, deps: { store: d1Store(env.DB), config: cfg.config, runtime: 'cloudflare' } };
+  return { ok: true, deps: { store: d1Store(env.DB), config: cfg.config, runtime: 'cloudflare', clientIp: cloudflareClientIp } };
 });
 
 export default {

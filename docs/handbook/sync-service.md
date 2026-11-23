@@ -62,6 +62,8 @@ npm run deploy                                 # 打印出 https://evershell-syn
 - **管理密码请所有者自己在「终端」里输入**（`npx wrangler secret put ADMIN_PASSWORD` 会提示输入），AI 不经手；忘了就再执行一遍换一个新的。
 - 部署完用一个临时账号把注册、推送、拉取、退出走一遍，再到管理后台把临时账号删掉（见下面“删除账号”）。
 
+**升级到按网络限流的版本**（2026-11-23，迁移 `0003`）：在 `services/sync` 里执行 `npx wrangler d1 migrations apply evershell-sync --remote`，**紧接着** `npm run deploy`。这次必须先迁移再部署，中间别停：迁移把旧表 `login_failures` 换成 `auth_failures`，迁移完到部署完的几秒里，旧代码找不到旧表，登录和注册会报错（已经登录的设备照常同步）。还没装管理后台的部署，同一条命令会把 `0002`、`0003` 一起执行。部署完按下面“限流”一节实测一次 IP。
+
 **已经部署过、升级到带管理后台的版本**（2026-11 以前部署的）：在 `services/sync` 里执行 `npx wrangler d1 migrations apply evershell-sync --remote`（建 `settings` 表）、`npx wrangler secret put ADMIN_PASSWORD`，再 `npm run deploy`。迁移和部署谁先谁后都行：没迁移时服务照常按环境变量工作，只是后台保存“注册与空间”会提示先迁移。
 
 每个账号的空间上限、注册方式、邀请码都在管理后台改。`wrangler.jsonc` 里关掉了 Cloudflare 的调用日志：它会记下请求头，可能带上登录令牌；代码自己的日志不记令牌、凭据和记录内容。
@@ -72,17 +74,19 @@ npm run deploy                                 # 打印出 https://evershell-syn
 
 ```sh
 docker build -t evershell-sync services/sync
-docker run -d --name evershell-sync -p 8790:8790 -v evershell-sync:/data \
+docker run -d --name evershell-sync -p 127.0.0.1:8790:8790 -v evershell-sync:/data \
   -e PEPPER=<随机串> -e INVITE_CODE=<邀请码> -e ADMIN_PASSWORD=<管理密码> evershell-sync
 ```
 
 客户端要求 https（本机 `127.0.0.1` / `localhost` 除外），所以前面要放一个反向代理加证书，比如 Caddy 一行 `sync.example.com { reverse_proxy 127.0.0.1:8790 }`。代理要把 `Authorization` 头、CORS 头、`Cookie` / `Set-Cookie` 和 `x-evershell-admin` 头原样传过去。管理后台同样要 https：登录 Cookie 带 `Secure`，用 http 打开（本机除外）会登录后马上提示“无法保持登录状态”。表结构由服务每次启动时自己补齐，自建不用手动迁移。
 
+端口只绑在 `127.0.0.1` 上，只让本机的反向代理访问：服务看到对端是本机或内网地址时，会改用代理加的 `X-Forwarded-For` 来分网络限流（见下面“限流”）；端口直接暴露到公网，限流照样按真实地址算，但同一内网里能直连的机器可以伪造这个头。
+
 ## 本机开发和测试
 
 - 单元测试：`scripts/check.sh sync`（内存数据库，不联网）。
 - 本机跑 Node 版：`cd services/sync && npm run dev`，地址 `http://127.0.0.1:8790`，桌面端能直接连；管理后台在 `http://127.0.0.1:8790/admin`。本机用的 PEPPER、开放注册、管理密码、数据库位置（`.data/sync.db`，不提交）都在 `services/sync/dev.env` 里，同名的环境变量优先（比如 `INVITE_CODE=abc npm run dev` 试邀请码；端口被占用就 `PORT=8795 npm run dev`）。注意后台保存过“注册与空间”以后，`INVITE_CODE` 就不再起作用了。
-- 本机跑 Workers 版（模拟 D1）：`npm run dev:worker`，地址 `http://127.0.0.1:8791`，先在模拟的 D1 上建表，再读同一份 `dev.env`。
+- 本机跑 Workers 版（模拟 D1）：`npm run dev:worker`，地址 `http://127.0.0.1:8791`，先在模拟的 D1 上建表，再读同一份 `dev.env`。请求不带 `CF-Connecting-IP` 头时记成 `127.0.0.1`，带了就原样用，可以拿它模拟不同的网络（[pitfalls.md](pitfalls.md#wrangler-dev-原样透传客户端带的-cf-connecting-ip2026-11-23)）。
 
 ## 管理后台
 
@@ -97,8 +101,24 @@ docker run -d --name evershell-sync -p 8790:8790 -v evershell-sync:/data \
 
 - 没设 `ADMIN_PASSWORD`、或不足 12 个字符时后台关闭，登录时会提示。
 - 登录 12 小时有效，不存库。换了 `ADMIN_PASSWORD`，所有已登录的后台立刻失效；单击「退出登录」只清掉本机浏览器里的登录状态。
-- 密码输错 15 分钟内满 10 次，15 分钟内不能再登录（记在 `login_failures` 表里，账号名写 `ADMIN`）。
+- 密码输错次数过多会暂时不能登录，规则和同步登录一样（见下面“限流”），记在 `auth_failures` 表里，对象写 `ADMIN`。
 - 后台能做的事和被攻破时的后果见 [docs/specs/sync-admin.md](../specs/sync-admin.md#安全)。
+
+## 限流
+
+登录、注册的邀请码、清空云端数据、管理后台登录，输错的次数按“网络 + 对象”分开记：同一网络对同一账号（或邀请码、后台）15 分钟 10 次、同一网络合计 30 次、同一对象所有网络合计 100 次，到了就回 429「尝试次数过多，请 15 分钟后重试」。已经登录的设备不受影响。规则和理由见 [sync.md「限流」](../specs/sync.md#限流)。
+
+- **被锁住了**：等 15 分钟，或者换个网络（手机热点）。急用时手动清掉那个对象的记录（账号名、`INVITE` 或 `ADMIN`）：Cloudflare 用 `npx wrangler d1 execute evershell-sync --remote --command "DELETE FROM auth_failures WHERE scope = 'ADMIN'"`，自建用 `sqlite3 /data/sync.db "DELETE FROM auth_failures WHERE scope = 'ADMIN'"`。
+- **第一次部署后实测一次 IP**：Cloudflare 的文档没有明说客户端自己带的 `CF-Connecting-IP` 会不会被覆盖。用一个不存在的账号、带一个假的头输错一次：
+
+  ```sh
+  curl -s https://evershell-sync.<子域>.workers.dev/v1/login -H 'content-type: application/json' -H 'cf-connecting-ip: 192.0.2.1' \
+    -d '{"account":"ip-check","authKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","device":{"id":"0000000000000000","name":"ip-check","platform":"curl"}}'
+  npx wrangler d1 execute evershell-sync --remote --command "SELECT network FROM auth_failures WHERE scope = 'ip-check'"
+  npx wrangler d1 execute evershell-sync --remote --command "DELETE FROM auth_failures WHERE scope = 'ip-check'"
+  ```
+
+  查出来是自己真实的公网地址就对了；是 `192.0.2.1` 说明能伪造，按网络算的两条挡不住，要告诉所有者再定办法。
 
 ## 备份和恢复
 

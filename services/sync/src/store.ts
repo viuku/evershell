@@ -86,12 +86,27 @@ export interface RecordKey {
   id: string;
 }
 
+/** 失败记录的“对象 + 网络”：对象是账号名，或 limit.ts 的 INVITE / ADMIN；网络见 limit.ts 的 networkOf */
+export interface FailureKey {
+  scope: string;
+  network: string;
+}
+
+export interface FailureCounts {
+  pair: number;
+  network: number;
+  scope: number;
+}
+
 export interface Store {
   findAccount(name: string): Promise<AccountRow | null>;
   /** 账号已存在时返回 null，不抛错 */
   createAccount(account: NewAccount): Promise<number | null>;
-  /** 同一台设备再次登录时顶掉它的旧令牌，设备列表里一台设备只出现一次；顺带清掉这个账号的登录失败记录 */
-  createSession(accountId: number, account: string, tokenHash: string, device: DeviceInfo, now: number): Promise<void>;
+  /**
+   * 同一台设备再次登录时顶掉它的旧令牌，设备列表里一台设备只出现一次；
+   * 顺带清掉 succeeded 这个网络在这个对象下的失败记录（别的网络的留着）
+   */
+  createSession(accountId: number, tokenHash: string, device: DeviceInfo, now: number, succeeded: FailureKey): Promise<void>;
   findSession(tokenHash: string): Promise<SessionRow | null>;
   touchSession(tokenHash: string, now: number): Promise<void>;
   deleteSession(tokenHash: string): Promise<void>;
@@ -99,9 +114,14 @@ export interface Store {
   renameDevice(accountId: number, deviceId: string, name: string): Promise<void>;
   listDevices(accountId: number): Promise<DeviceRow[]>;
 
-  countLoginFailures(account: string, since: number): Promise<number>;
+  // ---- 失败限流（docs/specs/sync.md「限流」，limit.ts） ----
+
+  /** at > since 的失败次数：同一对象同一网络、同一网络所有对象合计、同一对象所有网络合计 */
+  countFailures(scope: string, network: string, since: number): Promise<FailureCounts>;
   /** 记一次失败，顺带删掉 before 之前的旧记录，表不会越积越大 */
-  addLoginFailure(account: string, at: number, before: number): Promise<void>;
+  addFailure(scope: string, network: string, at: number, before: number): Promise<void>;
+  /** 清掉这个网络在这个对象下的失败记录（成功以后） */
+  clearFailures(key: FailureKey): Promise<void>;
 
   /** 换登录凭据和包裹好的钥匙，并吊销除 keepTokenHash 以外的所有令牌，在一个事务里完成 */
   changePassword(
@@ -131,9 +151,8 @@ export interface Store {
   dbBytes(): Promise<number | null>;
   /** 全部账号和它们的设备，账号按注册先后、设备按最后在线倒序 */
   adminAccounts(): Promise<AdminAccount[]>;
-  /** 一个事务里删掉账号的记录、会话、登录失败记录和账号本身；账号不存在也不报错 */
+  /** 一个事务里删掉账号的记录、会话、登录失败记录（各个网络的）和账号本身；账号不存在也不报错 */
   deleteAccount(accountId: number): Promise<void>;
-  clearLoginFailures(account: string): Promise<void>;
 
   /** 备份用：accounts、sessions 两张表的全部行（一个事务里读）和 settings 的全部行 */
   exportTables(): Promise<{ accounts: DumpRow[]; sessions: DumpRow[]; settings: DumpRow[] }>;
