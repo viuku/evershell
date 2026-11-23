@@ -55,6 +55,8 @@ export function withTrustOnce(knownHosts: string, trustOnce: string): string {
 
 /** 读改写的队列按保险箱算：会话、编辑连接、云同步各建了一个 KnownHostsStore，共用同一个队列才不会互相覆盖 */
 const chains = new WeakMap<SecretStore, Promise<unknown>>();
+/** 写的时候发现被别的窗口抢先改过，最多重做几次 */
+const MAX_ATTEMPTS = 10;
 
 export class KnownHostsStore {
   constructor(private readonly secrets: SecretStore) {}
@@ -118,17 +120,32 @@ export class KnownHostsStore {
   // 读失败时整个修改作废并报错：拿空内容加一行写回，会把以前记下的指纹全部覆盖掉
   private modify(edit: (text: string) => string): Promise<void> {
     const prev = chains.get(this.secrets) ?? Promise.resolve();
-    const next = prev.then(async () => {
+    const next = prev.then(() => this.commit(edit));
+    chains.set(this.secrets, next.catch(() => {}));
+    return next;
+  }
+
+  /**
+   * 读、改、写。上面的队列只管一个窗口，连接管理器窗口有它自己的：保险箱能「比较后写入」时，
+   * 写之前那条已经被别的窗口改过就按新内容重做，不把别人刚写的盖掉（不然同步会把丢掉的行当成删除发出去）。
+   * 这条路上读不出来直接报错、不写
+   */
+  private async commit(edit: (text: string) => string): Promise<void> {
+    const { secrets } = this;
+    if (!secrets.available || !secrets.setIf) {
       let text: string;
       try {
         text = await this.loadStrict();
       } catch (err) {
         throw new Error(`无法读取已有的主机密钥记录，为避免将其覆盖，本次未写入（${errorText(err)}）`);
       }
-      await this.save(edit(text));
-    });
-    chains.set(this.secrets, next.catch(() => {}));
-    return next;
+      return this.save(edit(text));
+    }
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      const raw = await secrets.get(SECRET_ID);
+      if (await secrets.setIf(SECRET_ID, raw, edit(raw ?? ''))) return;
+    }
+    throw new Error('无法保存服务器指纹：其他窗口正在修改，请稍后重试');
   }
 
   private async save(text: string): Promise<void> {

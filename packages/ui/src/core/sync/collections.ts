@@ -4,7 +4,6 @@ import type { KeyRecord, KeysData } from '../key-library';
 import { DEFAULT_GROUP, type Snippet } from '../snippets-store';
 import { HISTORY_MAX, type HistoryEntry } from '../history-store';
 import { RECENTS_MAX, type RecentEntry } from '../recents-store';
-import { knownHostId } from './digest';
 import type { SyncCounts } from './model';
 import type { Marks } from './state';
 
@@ -315,12 +314,19 @@ export function parseKnownHost(raw: unknown): { line: string } | null {
   return { line: raw.line };
 }
 
-export async function knownHostSnapshot(src: KnownHostLines): Promise<Map<string, { line: string }>> {
+/** 算一批行的记录 id，正式的是 SyncPlatform.knownHostIds（带钥匙的哈希，docs/specs/sync.md「记录 id 不泄露内容」） */
+export type KnownHostIds = (lines: string[]) => Promise<string[]>;
+
+/** 记录 id → 那一行；同一行只留一条。没有行时不调平台（没有保险箱钥匙时平台会报错） */
+export async function knownHostSnapshot(lines: string[], idsFor: KnownHostIds): Promise<Map<string, { line: string }>> {
   const out = new Map<string, { line: string }>();
-  for (const line of await src.lines()) {
-    const id = await knownHostId(line);
+  if (!lines.length) return out;
+  const ids = await idsFor(lines);
+  if (ids.length !== lines.length) throw new Error('平台返回的指纹记录 id 数量与行数不匹配');
+  lines.forEach((line, i) => {
+    const id = ids[i]!;
     if (!out.has(id)) out.set(id, { line });
-  }
+  });
   return out;
 }
 

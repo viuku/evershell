@@ -288,6 +288,11 @@ export interface SecretStore {
   get(id: string): Promise<string | null>;
   set(id: string, secret: string): Promise<void>;
   remove(id: string): Promise<void>;
+  /**
+   * 现在存的和 expected 一样（null 表示没有这一条）才写，返回写了没有；比较和写入不会被别的写入插进来。
+   * 几个窗口各自读改写同一条（服务器指纹）时用它，后写的不会把先写的盖掉。平台给不了就不实现，调用方退回 set
+   */
+  setIf?(id: string, expected: string | null, secret: string): Promise<boolean>;
 }
 
 /** 同步密码派生用的参数，随账号存在同步服务器上 */
@@ -344,6 +349,12 @@ export interface SyncPlatform {
    * 引擎记下登录时的值，对不上说明保险箱被重建过，要停下来重新登录，免得把“机密都没了”当成删除发出去
    */
   keyCheck(): Promise<string | null>;
+  /**
+   * 服务器指纹（known_hosts）每一行的同步记录 id，和输入一一对应：由保险箱钥匙派生的带钥匙哈希，32 个十六进制字符。
+   * 记录 id 在服务器上是明文，不带钥匙就能拿公开的扫描数据反查出服务器地址（docs/specs/sync.md「记录 id 不泄露内容」）。
+   * 本机没有保险箱钥匙时报错
+   */
+  knownHostIds(lines: string[]): Promise<string[]>;
   /** 有值时这个平台暂时不同步，值是给用户看的原因（桌面端调试版：和正式版共用本机数据） */
   readonly disabledReason?: string;
   /** 预览用的假同步服务器；正式平台不给，用全局 fetch */

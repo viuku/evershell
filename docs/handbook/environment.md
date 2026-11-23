@@ -54,7 +54,7 @@ Claude App 起的 shell 读 `~/.zshrc` 不读 `~/.zprofile`，而 rustup 把 PAT
 | 2222 / 2223 | test-sshd 普通版 / `--noisy` 版 | `PORT=xxxx scripts/test-sshd.sh start` |
 | 8787 | Node 中转默认端口（`PORT` 可改） | `check.sh web` 自己用随机的 18xxx |
 | 8788 | Workers 中转本地调试（wrangler dev） | |
-| 8790 | 同步服务 Node 版本机调试（`PORT` 可改） | 单元测试不占端口 |
+| 8790 | 同步服务 Node 版本机调试（`PORT` 可改）；`.claude/launch.json` 的 `sync` 用它，`preview_start` 后打开 `/admin` 看管理后台 | 单元测试不占端口 |
 | 8791 | 同步服务 Workers 版本机调试（`npm run dev:worker`） | |
 
 查谁占着、是不是本文件夹开的：`lsof -nP -iTCP:5173 -sTCP:LISTEN` 拿进程号，再 `lsof -a -p <进程号> -d cwd` 看它在哪个文件夹。

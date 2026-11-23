@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useStore } from '../../core/store';
 import {
+  DEVICE_NAME_MAX,
   changePassword,
   describeEnableResult,
   listDevices,
@@ -14,14 +15,16 @@ import {
   syncNow,
   syncStatus,
   validateEnableForm,
+  type CloudCategoryKey,
   type EnableResult,
   type SyncDevice,
 } from '../../core/sync';
-import { COUNT_LABELS, newPasswordError, relativeTime, statusDetail, statusWord } from '../../core/sync-text';
+import { COUNT_CATEGORY, COUNT_LABELS, newPasswordError, relativeTime, statusDetail, statusWord } from '../../core/sync-text';
 import { useDialogs } from '../common/Dialogs';
 import { ComputerIcon, GlobeIcon, SpinnerIcon, SuccessIcon, WarnIcon } from '../common/Icons';
 import { Modal } from '../common/Modal';
 import { Segmented } from '../common/Segmented';
+import { CloudDataDialog } from './CloudDataDialog';
 
 // 云同步窗口（设计稿方案 A：https://claude.ai/artifact/NDmqP3LDsJnQrT4uELxsbh，规格 docs/specs/sync.md）。
 // 没开同步时是登录 / 注册；开了以后是状态、设备和账号操作；登录失效时是重新登录。
@@ -31,11 +34,19 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function SyncDialog({ onClose }: { onClose(): void }) {
   const status = useStore(syncStatus);
+  const dialogs = useDialogs();
   // 开启流程走完、点「完成」之前一直停在开启页，哪怕状态已经变成“已同步”
   const [enabling, setEnabling] = useState(status.state === 'off');
+  // 清空云端数据成功后本机退出同步、状态变成「未开启」：这时整个窗口直接关掉，不切到登录页
+  const [clearing, setClearing] = useState(false);
+  if (clearing && status.state === 'off') return null;
   if (enabling || status.state === 'off') return <EnableView onClose={onClose} onFinished={() => setEnabling(false)} />;
   if (status.state === 'relogin') return <ReloginView onClose={onClose} />;
-  return <PanelView onClose={onClose} />;
+  const cleared = () => {
+    onClose();
+    void dialogs.alert('云端数据已清空', '所有设备已退出云同步，各设备本机的数据保留。如需继续同步，请重新登录。');
+  };
+  return <PanelView onClose={onClose} onClearing={setClearing} onCleared={cleared} />;
 }
 
 // ---------- 开启：登录 / 注册 ----------
@@ -278,7 +289,15 @@ function EnableView({ onClose, onFinished }: { onClose(): void; onFinished(): vo
 
 // ---------- 开了以后：状态、设备、账号操作 ----------
 
-function PanelView({ onClose }: { onClose(): void }) {
+function PanelView({
+  onClose,
+  onClearing,
+  onCleared,
+}: {
+  onClose(): void;
+  onClearing(on: boolean): void;
+  onCleared(): void;
+}) {
   const status = useStore(syncStatus);
   const dialogs = useDialogs();
   const [name, setName] = useState(status.deviceName ?? '');
@@ -287,6 +306,8 @@ function PanelView({ onClose }: { onClose(): void }) {
   const [devicesError, setDevicesError] = useState('');
   const [flash, setFlash] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
+  /** 云端数据开着时选中的类别 */
+  const [cloudCategory, setCloudCategory] = useState<CloudCategoryKey | null>(null);
 
   const loadDevices = () => {
     setDevicesError('');
@@ -369,6 +390,7 @@ function PanelView({ onClose }: { onClose(): void }) {
               id="sync-device-name"
               className="field sync-info__name"
               value={name}
+              maxLength={DEVICE_NAME_MAX}
               onChange={(e) => setName(e.target.value)}
               onBlur={saveName}
               onKeyDown={(e) => {
@@ -380,11 +402,20 @@ function PanelView({ onClose }: { onClose(): void }) {
           <span className="sync-info__label sync-info__label--top">同步内容</span>
           <div className="sync-counts">
             {COUNT_LABELS.map(([key, label]) => (
-              <div key={key} className="sync-counts__cell">
+              <button
+                key={key}
+                type="button"
+                className="sync-counts__cell"
+                aria-label={`查看云端的${label.slice(1)}`}
+                onClick={() => setCloudCategory(COUNT_CATEGORY[key])}
+              >
                 <strong>{status.counts[key]}</strong>
                 <span className="sync-muted">{label}</span>
-              </div>
+              </button>
             ))}
+            <button type="button" className="btn sync-counts__more" onClick={() => setCloudCategory('server')}>
+              查看云端数据…
+            </button>
           </div>
         </div>
 
@@ -431,6 +462,9 @@ function PanelView({ onClose }: { onClose(): void }) {
             setFlash('同步密码已修改');
           }}
         />
+      )}
+      {cloudCategory && (
+        <CloudDataDialog initial={cloudCategory} onClose={() => setCloudCategory(null)} onClearing={onClearing} onCleared={onCleared} />
       )}
     </Modal>
   );

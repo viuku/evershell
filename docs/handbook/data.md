@@ -25,7 +25,7 @@
 | 网页版 `?mock` 的假保险箱 | `evershell.mock-secrets` | 无 | 只用于预览 |
 | 保险箱（桌面端） | 条目：服务器密码 `<服务器 id>.password`；私钥库的私钥 `<私钥 id>.privateKey`、口令 `<私钥 id>.passphrase`；`known_hosts`；同步的登录令牌 `sync.session`、保险箱编号 `sync.vault-id`。文件在应用数据目录下的 `vault.json`（Mac 上是 `~/Library/Application Support/dev.evershell.desktop/`）；`sync.vault-id` 是随机的保险箱编号（2026-10-28 加，同步用来认出保险箱被重建过；放成条目而不是新字段，因为老版本会丢掉不认识的字段）；打不开时旧文件改名为 `vault-unreadable-<时间>.json`；同步换钥匙时中途的文件是 `vault-adopting.json` | 文件头 `version: 1` | 按条同步（`secret`，只在 Rust 里加解密）；`known_hosts` 走上面那行，`sync.` 开头的不同步 |
 | 保险箱钥匙 | 系统钥匙串：服务名 `dev.evershell.desktop`，账户 `vault-key` | | 它就是同步的数据钥匙；用同步密码另锁一份存在同步服务器上 |
-| 云同步的状态 | `evershell.sync.v1`：服务器、账号、设备 id 和名称、游标、时钟、账本、待上传、「清空」水位线（`packages/ui/src/core/sync/state.ts`），只有主窗口写；没开同步时没有这个键 | 数据里 `version: 1` | 本机状态，不同步 |
+| 云同步的状态 | `evershell.sync.v1`：服务器、账号、设备 id 和名称、游标、时钟、账本、待上传、「清空」水位线、解不开的远端记录（`packages/ui/src/core/sync/state.ts`），只有主窗口写；没开同步时没有这个键 | 数据里 `version: 2`（2026-11-23 从 1 升上来，第 1 版备份在 `evershell.sync.v1.before-v2`，见[规格](../specs/sync.md#老-id-怎么迁移)；2026-11-24 加可选的 `undecryptable`，没升版本，旧版本读到会忽略，见[规格](../specs/sync.md#本机存储)） | 本机状态，不同步 |
 
 桌面端的主窗口、编辑窗口、连接管理器各有一份内存里的数据，共用上面这些存储：一个窗口写了，`core/storage.ts` 会通知其他窗口换成新内容（Tauri 事件 `store-sync`；浏览器多开页签靠自带的 storage 事件），不然另一个窗口下次写会拿旧数据盖掉。两个窗口几乎同时改同一个键时后写的赢（[docs/specs/manager-window.md](../specs/manager-window.md)）。
 

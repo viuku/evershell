@@ -161,6 +161,10 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 新兼容日期下 WebSocket 默认 `binaryType` 是 blob，`new Uint8Array(blob)` 得到空数组，数据全丢。中转里显式设 `binaryType = 'arraybuffer'`。
 
+### wrangler dev 原样透传客户端带的 CF-Connecting-IP（2026-11-23）
+
+**症状**：本机 `wrangler dev --local` 测同步服务的限流时，请求带一个别的 `CF-Connecting-IP` 头，就算成另一个网络，绕过了按网络的限制。**原因**：本地模拟的运行时不带这个头时填 `127.0.0.1`，带了就不改；线上 Cloudflare 会不会覆盖客户端带的这个头，官方文档没有明说。**处理**：本机测试正好拿它模拟不同的网络；线上部署后实测一次（[sync-service.md](sync-service.md#限流)）。线上确认会覆盖后，这条改成“本机和线上不一样”。
+
 ### wrangler dev 每次断开打印 “Network connection lost”（M0）
 
 确认过不是我们代码里的异常，是本地开发代理打的日志，不用管。部署到真实 Cloudflare 后再看一次。

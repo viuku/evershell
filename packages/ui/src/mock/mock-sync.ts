@@ -1,4 +1,5 @@
 import type { KdfParams, RecordAad, SecretStore, SyncPlatform } from '../types';
+import { kdfInRange } from '../core/sync/client';
 import { cyrb53 } from '../core/sync/digest';
 import { formatHlc } from '../core/sync/hlc';
 
@@ -86,10 +87,6 @@ function wrapWith(kek: string, key: string): string {
   return toBase64(JSON.stringify({ v: 'mock-wrap', check: fakeHash('wrap', kek), key }));
 }
 
-function kdfOk(k: KdfParams): boolean {
-  return k.alg === 'argon2id' && k.mKib >= 8 * 1024 && k.mKib <= 1024 * 1024 && k.t >= 1 && k.t <= 10 && k.p >= 1 && k.p <= 4;
-}
-
 /** 假平台要能列出保险箱里的条目（真平台在 Rust 里列） */
 export interface MockVault extends SecretStore {
   ids(): string[];
@@ -104,6 +101,11 @@ export function memoryVault(initial: Record<string, string> = {}): MockVault & {
     get: async (id) => map.get(id) ?? null,
     set: async (id, v) => void map.set(id, v),
     remove: async (id) => void map.delete(id),
+    setIf: async (id, expected, v) => {
+      if ((map.get(id) ?? null) !== expected) return false;
+      map.set(id, v);
+      return true;
+    },
   };
 }
 
@@ -156,7 +158,8 @@ export function createMockSyncPlatform(
     },
     async derive(password, account, salt, kdf) {
       const params = kdf ?? DEFAULT_KDF;
-      if (!kdfOk(params)) throw new Error('服务器提供的密钥参数超出允许范围');
+      // 和 Rust 一样再查一遍范围（含下限）
+      if (!kdfInRange(params)) throw new Error('密码派生参数不受支持');
       if (opts.deriveDelayMs) await delay(opts.deriveDelayMs);
       const s = salt ?? randomBase64(16);
       const d = deriveRoot(password, account, s);
@@ -233,6 +236,12 @@ export function createMockSyncPlatform(
       }
       return fakeHash('key-check', vaultKey, id);
     },
+    async knownHostIds(lines) {
+      // 和 Rust 一样跟着保险箱钥匙变、没有钥匙就报错；也是 32 个十六进制字符
+      if (!vaultKey) throw new Error('本机缺少保险箱钥匙，请重新登录云同步');
+      const key = vaultKey;
+      return lines.map((line) => (fakeHash('known-host-id', key, line) + fakeHash('known-host-id-2', key, line)).slice(0, 32));
+    },
   };
 }
 
@@ -273,6 +282,8 @@ export interface MockSyncServerOptions {
   quotaBytes?: number;
   /** 每个请求多等一会儿，预览时像真的网络 */
   delayMs?: number;
+  /** 预览用：打开「云端数据」时冒充另一台设备改一条，见 demoActivity */
+  demoActivity?: boolean;
 }
 
 const HLC_RE = /^(\d{15})-[0-9a-f]{4}-[0-9a-f]{16}$/;
@@ -284,6 +295,14 @@ type Reply = { status: number; body?: unknown };
 
 function err(status: number, error: string, message = error): Reply {
   return { status, body: { error, message } };
+}
+
+/** 设备名称和真服务器一样查（services/sync/src/app.ts 的 parseText）：去掉首尾空白后 1～64 个字符、不含控制字符 */
+function validDeviceName(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  const len = [...s].length;
+  return len >= 1 && len <= 64 && !/\p{Cc}/u.test(s);
 }
 
 export class MockSyncServer {
@@ -375,7 +394,7 @@ export class MockSyncServer {
       };
     }
     if (method === 'PATCH' && path === '/v1/device') {
-      if (typeof b.name !== 'string' || !b.name.trim()) return err(400, 'invalid');
+      if (!validDeviceName(b.name)) return err(400, 'invalid');
       for (const s of this.sessions.values()) if (s.account === acc.name && s.deviceId === session.deviceId) s.deviceName = b.name;
       return { status: 204 };
     }
@@ -395,9 +414,25 @@ export class MockSyncServer {
       for (const [t, s] of this.sessions) if (s.account === acc.name && t !== token) this.sessions.delete(t);
       return { status: 204 };
     }
+    if (method === 'POST' && path === '/v1/account/clear') {
+      if (typeof b.authKey !== 'string') return err(400, 'invalid');
+      const now = this.now();
+      const recent = (this.failures.get(acc.name) ?? []).filter((t) => now - t < 15 * 60_000);
+      if (recent.length >= 10) return err(429, 'too_many_attempts');
+      if (b.authKey !== acc.authKey) {
+        this.failures.set(acc.name, [...recent, now]);
+        return err(403, 'bad_credentials');
+      }
+      // 照服务端：记录、全部会话（包括当前这个）都删掉，序号归零
+      acc.records.clear();
+      acc.seq = 0;
+      for (const [t, s] of this.sessions) if (s.account === acc.name) this.sessions.delete(t);
+      return { status: 204 };
+    }
     if (method === 'POST' && path === '/v1/records') return this.push(acc, b);
     if (method === 'GET' && path === '/v1/records') {
       const since = Number(query.get('since') ?? 0) || 0;
+      if (since === 0) this.demoActivity(acc);
       const limit = Math.min(1000, Math.max(1, Number(query.get('limit') ?? 500) || 500));
       const all = [...acc.records.values()].filter((r) => r.seq > since).sort((x, y) => x.seq - y.seq);
       const page = all.slice(0, limit);
@@ -415,6 +450,7 @@ export class MockSyncServer {
     if (typeof name !== 'string' || !name || typeof b.authKey !== 'string' || typeof b.salt !== 'string' || typeof b.wrappedKey !== 'string' || !b.kdf || !device) {
       return err(400, 'invalid');
     }
+    if (!validDeviceName(device.name)) return err(400, 'invalid');
     if (this.accounts.has(name)) return err(409, 'account_exists');
     this.accounts.set(name, { name, authKey: b.authKey, salt: b.salt, kdf: b.kdf as KdfParams, wrappedKey: b.wrappedKey, seq: 0, records: new Map() });
     return { status: 201, body: { token: this.newSession(name, device) } };
@@ -427,6 +463,7 @@ export class MockSyncServer {
     if (recent.length >= 10) return err(429, 'too_many_attempts');
     const acc = this.accounts.get(name);
     const device = b.device as Record<string, unknown> | undefined;
+    if (device && !validDeviceName(device.name)) return err(400, 'invalid');
     if (!acc || b.authKey !== acc.authKey || !device) {
       this.failures.set(name, [...recent, now]);
       return err(401, 'bad_credentials');
@@ -509,12 +546,54 @@ export class MockSyncServer {
     acc.records = new Map([...snap.records].map(([k, r]) => [k, { ...r }]));
   }
 
+  /**
+   * 预览用：第一次从头拉取（打开「云端数据」）时，冒充另一台设备在云端新建一台服务器，
+   * 这样云端数据窗口里能看到「仅云端」，覆盖本机、覆盖云端也有差异可改。只做一次
+   */
+  private demoActivity(acc: Account): void {
+    const demo = this.demo;
+    if (!this.opts.demoActivity || !demo || demo.account !== acc.name || demo.injected) return;
+    // 第一次是登录时的合并，跳过；之后从头拉的就是打开了云端数据
+    demo.fullPulls++;
+    if (demo.fullPulls < 2) return;
+    demo.injected = true;
+    const at = this.now();
+    const id = 'srv_demo_tmp';
+    const hlc = formatHlc(at, 0, demo.device);
+    const value = {
+      id,
+      parentId: null,
+      name: 'tmp-test',
+      host: '203.0.113.77',
+      port: 22,
+      user: 'root',
+      note: '',
+      proto: 'ssh',
+      auth: 'password',
+      keyId: null,
+      keyLabel: null,
+      advanced: { jumpServerId: null, proxy: 'none', proxyHost: '', proxyPort: 1080, keepAliveSecs: 30, encoding: 'UTF-8', termType: 'xterm-256color' },
+      forwards: [],
+      createdAt: at,
+      updatedAt: at,
+      deletedAt: null,
+    };
+    const aad = { account: acc.name, collection: 'server', id, hlc, deleted: false };
+    acc.records.set(`server/${id}`, { collection: 'server', id, hlc, deleted: false, data: mockSeal(demo.key, aad, JSON.stringify(value)), seq: ++acc.seq });
+  }
+
+  private demo: { account: string; key: string; device: string; injected: boolean; fullPulls: number } | null = null;
+
   /** 预置一个有数据的账号，用来看「登录并开启同步」的合并结果 */
   seedDemo(account = 'demo', password = 'demo1234'): void {
     if (this.accounts.has(account)) return;
     const salt = btoa(fakeHash('demo-salt', account).slice(0, 16));
     const { authKey, kek } = deriveRoot(password, account, salt);
     const key = btoa(fakeHash('demo-vault-key', account));
+    const otherDevice = 'de00000000000001';
+    this.demo = { account, key, device: otherDevice, injected: false, fullPulls: 0 };
+    // 另一台登录着的设备，云端数据里的「修改设备」能对上名字
+    this.sessions.set(`demo-other-${account}`, { account, deviceId: otherDevice, deviceName: 'Mac mini', platform: 'macos', lastSeenAt: this.now() - 360_000 });
     const acc: Account = { name: account, authKey, salt, kdf: DEFAULT_KDF, wrappedKey: wrapWith(kek, key), seq: 0, records: new Map() };
     const device = 'de00000000000001';
     const at = this.now() - 86_400_000;
@@ -566,7 +645,7 @@ export function createPreviewSyncFetch(): typeof fetch {
     let s = servers.get(base);
     if (!s) {
       const registration = /closed/i.test(base) ? 'closed' : /invite/i.test(base) ? 'invite' : 'open';
-      s = new MockSyncServer({ registration, invite: 'evershell', delayMs: 250 });
+      s = new MockSyncServer({ registration, invite: 'evershell', delayMs: 250, demoActivity: true });
       s.seedDemo();
       servers.set(base, s);
     }

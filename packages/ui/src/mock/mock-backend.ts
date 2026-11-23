@@ -602,6 +602,12 @@ class MockSecrets implements MockVault {
     writeJson(SECRETS_KEY, Object.fromEntries(this.map));
   }
 
+  async setIf(id: string, expected: string | null, secret: string): Promise<boolean> {
+    if ((this.map.get(id) ?? null) !== expected) return false;
+    await this.set(id, secret);
+    return true;
+  }
+
   async remove(id: string): Promise<void> {
     this.map.delete(id);
     writeJson(SECRETS_KEY, Object.fromEntries(this.map));

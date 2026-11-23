@@ -11,13 +11,17 @@ import * as account from './account';
 import { normalizeServer } from './client';
 import { SyncEngine } from './engine';
 import { SyncError, emptyCounts, type EnableResult, type SyncCounts, type SyncDevice, type SyncStatus } from './model';
-import { STATE_KEY, normalizeState, type LoadedState, type StateHolder } from './state';
+import type { CloudData, OverwriteCounts } from './cloud';
+import { STATE_BACKUP_V1_KEY, STATE_KEY, loadStoredState, type LoadedState, type StateHolder } from './state';
 
 // 云同步给界面用的接口（docs/specs/sync.md「界面用的接口」）。界面只从这里拿东西，
 // 引擎、账本、加密细节都在同目录的其他文件里。这里把 core/ 的单例组装成一个引擎，只在主窗口跑。
 
 export type { SyncCounts, SyncDevice, SyncState, SyncStatus, EnableResult } from './model';
 export { SyncError } from './model';
+export type { CloudCategory, CloudCategoryKey, CloudCompare, CloudData, CloudItem, OverwriteCounts } from './cloud';
+export { describeOverwrite, hasDifference } from './cloud';
+export { DEVICE_NAME_MAX } from './account';
 
 export const syncStatus = new Store<SyncStatus>({
   state: 'off',
@@ -35,7 +39,12 @@ let stateStore: PersistentStore<LoadedState> | null = null;
 
 /** 同步状态存在 evershell.sync.v1；只有主窗口建这个 store、写这个键 */
 function stateHolder(): StateHolder {
-  stateStore ??= new PersistentStore<LoadedState>(STATE_KEY, null, (raw) => normalizeState(raw));
+  stateStore ??= new PersistentStore<LoadedState>(STATE_KEY, null, (raw) =>
+    // 第 1 版升第 2 版前原样备份，只备份一次
+    loadStoredState(raw, (json) => {
+      if (readText(STATE_BACKUP_V1_KEY) == null) writeText(STATE_BACKUP_V1_KEY, json);
+    }),
+  );
   const store = stateStore;
   return {
     load: () => store.get(),
@@ -213,9 +222,9 @@ export async function changePassword(password: string): Promise<void> {
   return account.changePassword(requireEngine(), password);
 }
 
-/** 立即同步一轮；正在同步时等这一轮结束 */
+/** 立即同步一轮（同步窗口的「立即同步」「重试」）；正在同步时等这一轮结束。有解不开的记录时，把它们从服务器上重拉一遍再试 */
 export async function syncNow(): Promise<void> {
-  return engine?.syncNow();
+  return engine?.syncNow({ retryUndecryptable: true });
 }
 
 export async function listDevices(): Promise<SyncDevice[]> {
@@ -229,4 +238,24 @@ export async function removeDevice(id: string): Promise<void> {
 /** 改本机名称：本机存储和服务器都改 */
 export async function renameDevice(name: string): Promise<void> {
   return account.renameDevice(requireEngine(), name);
+}
+
+/** 读云端全部记录、解密、和本机比（docs/specs/sync-admin.md）；onProgress 报已读取的条数 */
+export async function loadCloudData(onProgress?: (read: number) => void): Promise<CloudData> {
+  return account.loadCloud(requireEngine(), onProgress);
+}
+
+/** 以云端为准覆盖本机；历史命令、最近连接不参与 */
+export async function overwriteLocal(): Promise<OverwriteCounts> {
+  return account.overwriteLocal(requireEngine());
+}
+
+/** 以本机为准覆盖云端；历史命令、最近连接不参与 */
+export async function overwriteCloud(): Promise<OverwriteCounts> {
+  return account.overwriteCloud(requireEngine());
+}
+
+/** 核对同步密码后清空云端，本机随之退出同步（和「退出登录」一样） */
+export async function clearCloud(password: string): Promise<void> {
+  return account.clearCloud(requireEngine(), password);
 }

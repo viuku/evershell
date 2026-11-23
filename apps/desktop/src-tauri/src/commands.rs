@@ -595,6 +595,18 @@ pub async fn secret_set(secrets: State<'_, Secrets>, id: String, secret: String)
     blocking(move || secrets.set(&id, &secret)).await
 }
 
+/// 现在存的和 expected 一样才写，返回写了没有（见 `Secrets::set_if`）
+#[tauri::command]
+pub async fn secret_set_if(
+    secrets: State<'_, Secrets>,
+    id: String,
+    expected: Option<String>,
+    secret: String,
+) -> Result<bool, String> {
+    let secrets = secrets.inner().clone();
+    blocking(move || secrets.set_if(&id, expected.as_deref(), &secret)).await
+}
+
 #[tauri::command]
 pub async fn secret_remove(secrets: State<'_, Secrets>, id: String) -> Result<(), String> {
     let secrets = secrets.inner().clone();

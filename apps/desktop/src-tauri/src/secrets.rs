@@ -110,18 +110,24 @@ impl Secrets {
     /// 不存在时返回 None
     pub fn get(&self, id: &str) -> Result<Option<String>, String> {
         check_id(id)?;
-        let mut inner = self.lock();
-        if let Some(opened) = inner.open(false)?
-            && let Some(secret) = opened.vault.get(&opened.key, id).map_err(|e| e.to_string())?
-        {
-            return Ok(Some(secret));
-        }
-        inner.migrate_legacy(id)
+        self.lock().get(id)
     }
 
     pub fn set(&self, id: &str, secret: &str) -> Result<(), String> {
         check_id(id)?;
         self.lock().set(id, secret)
+    }
+
+    /// 现在存的和 `expected` 一样（`None` 表示没有这一条）才写，返回写了没有。比较和写入在同一把锁里：
+    /// 主窗口和连接管理器窗口各自读改写同一条（服务器指纹）时，后写的不会把先写的盖掉，对不上的那边重读再改
+    pub fn set_if(&self, id: &str, expected: Option<&str>, secret: &str) -> Result<bool, String> {
+        check_id(id)?;
+        let mut inner = self.lock();
+        if inner.get(id)?.as_deref() != expected {
+            return Ok(false);
+        }
+        inner.set(id, secret)?;
+        Ok(true)
     }
 
     /// 不存在时视为成功
@@ -240,6 +246,14 @@ impl Secrets {
             inner.update(|vault, key| vault.set(key, VAULT_ID_ENTRY, &id))?;
         }
         Ok(Some(vault::sync::key_check(&key, &id)))
+    }
+
+    /// 服务器指纹每一行的同步记录 id（带钥匙的哈希，算法见 `vault::sync::known_host_ids`），和输入一一对应。
+    /// 本机没有保险箱钥匙时报错，不新建：新建的钥匙和云端对不上，算出的 id 也对不上
+    pub fn known_host_ids(&self, lines: &[String]) -> Result<Vec<String>, String> {
+        let mut inner = self.lock();
+        let opened = inner.open(false)?.ok_or(NO_VAULT_KEY)?;
+        Ok(vault::sync::known_host_ids(&opened.key, lines.iter().map(String::as_str)))
     }
 
     /// 同步加解密普通记录用的记录钥匙。本机没有保险箱钥匙时报错，不新建
@@ -384,6 +398,15 @@ impl Inner {
         };
         let vault = Vault::new(&key).map_err(|e| e.to_string())?;
         Ok(Some(Opened { key, vault }))
+    }
+
+    fn get(&mut self, id: &str) -> Result<Option<String>, String> {
+        if let Some(opened) = self.open(false)?
+            && let Some(secret) = opened.vault.get(&opened.key, id).map_err(|e| e.to_string())?
+        {
+            return Ok(Some(secret));
+        }
+        self.migrate_legacy(id)
     }
 
     fn set(&mut self, id: &str, secret: &str) -> Result<(), String> {
@@ -588,6 +611,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn set_if_only_writes_when_unchanged() {
+        let dir = TempDir::new("set-if");
+        let secrets = Secrets::new(dir.vault(), MemoryKeychain::default());
+        // 没有这一条时，只有 expected 为 None 才写
+        assert!(!secrets.set_if("known_hosts", Some(""), "a").unwrap());
+        assert!(secrets.set_if("known_hosts", None, "a\n").unwrap());
+        // 别的窗口读到的是旧内容：不写，内容不变
+        assert!(!secrets.set_if("known_hosts", None, "b\n").unwrap());
+        assert!(!secrets.set_if("known_hosts", Some("old\n"), "b\n").unwrap());
+        assert_eq!(secrets.get("known_hosts").unwrap().as_deref(), Some("a\n"));
+        // 拿现在的内容重做一遍就能写
+        assert!(secrets.set_if("known_hosts", Some("a\n"), "a\nb\n").unwrap());
+        assert_eq!(secrets.get("known_hosts").unwrap().as_deref(), Some("a\nb\n"));
+        assert!(secrets.set_if("", None, "x").is_err());
     }
 
     #[test]
@@ -912,6 +952,28 @@ mod tests {
         let reopened = Secrets::new(dir.vault(), keychain);
         assert_eq!(reopened.get("a").unwrap().as_deref(), Some("x"));
         assert_eq!(dir.files(), ["vault.json"]);
+    }
+
+    #[test]
+    fn known_host_ids_need_the_vault_key_and_follow_it() {
+        let dir = TempDir::new("known-host-ids");
+        let keychain = MemoryKeychain::default();
+        let secrets = Secrets::new(dir.vault(), keychain.clone());
+        let lines = vec!["web.example ssh-ed25519 AAAA".to_owned(), "[192.0.2.7]:2222 ssh-ed25519 BBBB".to_owned()];
+        assert!(secrets.known_host_ids(&lines).is_err(), "没有钥匙时报错");
+        assert!(keychain.items().is_empty(), "没有钥匙时不新建");
+
+        let key = secrets.ensure_key().unwrap();
+        let ids = secrets.known_host_ids(&lines).unwrap();
+        assert_eq!(ids, vault::sync::known_host_ids(&key, lines.iter().map(String::as_str)));
+        assert!(secrets.known_host_ids(&[]).unwrap().is_empty());
+
+        // 换成云端的钥匙后跟着变：同一账号的设备用的都是云端那把，同一行 id 相同
+        let cloud = VaultKey::generate().unwrap();
+        secrets.adopt_key(cloud.clone()).unwrap();
+        let after = secrets.known_host_ids(&lines).unwrap();
+        assert_ne!(after, ids);
+        assert_eq!(after, vault::sync::known_host_ids(&cloud, lines.iter().map(String::as_str)));
     }
 
     #[test]

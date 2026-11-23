@@ -39,6 +39,14 @@ rule "内核里直接起了 tokio / 系统线程（用 crate::spawn，见 pitfal
 rule "内核里直接用了 std::time::Instant 或 tokio::time（用 crate::now / crate::sleep，见 architecture.md 运行时约定）" \
   sh -c "grep -rn -E 'std::time::Instant|tokio::time' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src | grep -v -E 'crates/ssh-core/src/lib.rs:[0-9]+:(pub\(crate\) use std::time::Instant;| +tokio::time::sleep\(d\)\.await)\$'"
 
+# 安全：同步服务管理后台的页面不拼 HTML，账号名、设备名是用户填的（docs/specs/sync-admin.md「管理后台」）
+rule "services/sync/src/admin/ 里出现了 innerHTML（用 textContent / createElement，见 docs/specs/sync-admin.md）" \
+  grep -rn "innerHTML" services/sync/src/admin
+
+# 安全：限流按请求方 IP 分网络计数，取 IP 的请求头只在 limit.ts、node.ts 里读，别处直接信了就能被伪造（docs/specs/sync.md「限流」）
+rule "services/sync/src 里在 limit.ts、node.ts 以外读了 CF-Connecting-IP / X-Forwarded-For（改用 deps.clientIp，见 docs/specs/sync.md「限流」）" \
+  sh -c "grep -rni -E 'cf-connecting-ip|x-forwarded-for|x-real-ip' services/sync/src | grep -v -E '^services/sync/src/(limit|node)\.ts:'"
+
 # 坑：aws-lc-rs 编不出 WASM，加密后端只用 ring
 rule "依赖里出现了 aws-lc（只能用 ring，见 pitfalls.md；用 cargo tree -i 找是谁拉进来的）" \
   grep -n -E '^name = "aws-lc' Cargo.lock
