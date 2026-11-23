@@ -21,6 +21,7 @@
 | 终端外观 | `evershell.terminal-appearance.v1`、背景图 `evershell.terminal-bg-image`（data URL；2026-11-23 起选图后先在本机缩到长边 2560、压成 JPEG，不超过约 1 MB，之前存的原图不动） | 键名里的 v1 | 本机偏好，不同步 |
 | 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、`evershell.manager.*`；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
 | 主机密钥记录 | 桌面端：保险箱条目 `known_hosts`；网页端：`evershell.knownHosts`（`packages/ui/src/core/known-hosts.ts`） | OpenSSH known_hosts 文本格式 | 按行同步（`known-host`） |
+| 一次性改动的标记 | `evershell.migrated.keepalive-15`：已把还是旧默认 30 秒的心跳改成 15 秒（2026-11-24 所有者定，`core/hosts-store.ts` 的 `migrateKeepAliveDefault`） | 无 | 不同步，每台设备各跑一次 |
 | 网页端的中转设置 | `evershell.relay`（`apps/web/src/relay-bar.tsx`） | 无 | 不同步 |
 | 网页版 `?mock` 的假保险箱 | `evershell.mock-secrets` | 无 | 只用于预览 |
 | 保险箱（桌面端） | 条目：服务器密码 `<服务器 id>.password`；私钥库的私钥 `<私钥 id>.privateKey`、口令 `<私钥 id>.passphrase`；`known_hosts`；同步的登录令牌 `sync.session`、保险箱编号 `sync.vault-id`。文件在应用数据目录下的 `vault.json`（Mac 上是 `~/Library/Application Support/dev.evershell.desktop/`）；`sync.vault-id` 是随机的保险箱编号（2026-10-28 加，同步用来认出保险箱被重建过；放成条目而不是新字段，因为老版本会丢掉不认识的字段）；打不开时旧文件改名为 `vault-unreadable-<时间>.json`；同步换钥匙时中途的文件是 `vault-adopting.json` | 文件头 `version: 1` | 按条同步（`secret`，只在 Rust 里加解密）；`known_hosts` 走上面那行，`sync.` 开头的不同步 |

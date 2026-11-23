@@ -258,6 +258,11 @@ export interface ContextMenuState {
   x: number;
   y: number;
   items: MenuItem[];
+  /**
+   * 从按钮弹出时给按钮的上沿：y 往下放不下，就把菜单的下沿贴到这里（朝上开），不盖住按钮。
+   * 不给时和右键一样，放不下就往上挪
+   */
+  flipY?: number;
 }
 
 /** 右键菜单：固定定位在鼠标位置，超出窗口时往回挪 */
@@ -270,9 +275,11 @@ export function ContextMenu({ state, onClose }: { state: ContextMenuState; onClo
     const el = ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
+    const fitsBelow = state.y + r.height + 4 <= window.innerHeight;
+    const y = !fitsBelow && state.flipY !== undefined ? state.flipY - r.height : state.y;
     setPos({
       x: Math.max(4, Math.min(state.x, window.innerWidth - r.width - 4)),
-      y: Math.max(4, Math.min(state.y, window.innerHeight - r.height - 4)),
+      y: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),
     });
   }, [state]);
 

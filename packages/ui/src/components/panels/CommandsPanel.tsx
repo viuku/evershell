@@ -4,6 +4,7 @@ import {
   commandEditorWidth,
   editorClearAfterSend,
   editorSendTarget,
+  groupClickAction,
   lastSentSnippet,
   selectedGroup,
   sendTo,
@@ -131,13 +132,21 @@ export function CommandsPanel({ manager, session, backend }: Props) {
     removeGroup(g);
   };
 
+  /** 分类的菜单：右键菜单和单击选中的分类弹出的菜单共用这两个处理，只是文字不同 */
+  const groupItems = (g: string, labels: { rename: string; remove: string }): MenuItem[] => [
+    { label: labels.rename, onSelect: () => void renameGroupAsk(g) },
+    { label: labels.remove, danger: true, onSelect: () => void removeGroupAsk(g) },
+  ];
+
   // ---------- 命令 ----------
 
   const newSnippet = () => setEditing({ mode: 'new', title: '新建命令', group, cmd: '' });
 
-  const removeSnippetAsk = async (s: Snippet) => {
+  /** 确认后删除，返回是否删了（编辑弹窗里删了要关掉弹窗） */
+  const removeSnippetAsk = async (s: Snippet): Promise<boolean> => {
     const ok = await dialogs.confirm({ title: '删除命令', message: `确定要删除「${s.name}」吗？`, okText: '删除', danger: true });
     if (ok) removeSnippet(s.id);
+    return ok;
   };
 
   const openMenu = (e: ReactMouseEvent, items: MenuItem[]) => {
@@ -177,24 +186,36 @@ export function CommandsPanel({ manager, session, backend }: Props) {
     <div className="cmds">
       <div className="cmds__main">
         <div role="group" aria-label="分类" className="cmds__groups">
-          {groups.map((g) => (
-            <button
-              key={g}
-              type="button"
-              className={`cmds__group${g === group ? ' cmds__group--on' : ''}`}
-              aria-pressed={g === group}
-              onClick={() => selectedGroup.set(g)}
-              onContextMenu={(e) =>
-                openMenu(e, [
-                  { label: '重命名…', onSelect: () => void renameGroupAsk(g) },
-                  { label: '删除…', danger: true, onSelect: () => void removeGroupAsk(g) },
-                ])
-              }
-            >
-              <FolderOutlineIcon size={14} />
-              {g}
-            </button>
-          ))}
+          {groups.map((g) => {
+            const on = groupClickAction(g, group) === 'menu';
+            // 每个分类都包一层 Dropdown：选中前后是同一个按钮，用键盘选中后焦点不丢
+            return (
+              <Dropdown
+                key={g}
+                ariaLabel={`分类「${g}」`}
+                items={groupItems(g, { rename: '重命名分类…', remove: '删除分类…' })}
+                trigger={({ ref, onClick, ...menu }) => (
+                  <button
+                    ref={ref}
+                    type="button"
+                    className={`cmds__group${on ? ' cmds__group--on' : ''}`}
+                    aria-pressed={on}
+                    {...(on ? menu : {})}
+                    onClick={on ? onClick : () => selectedGroup.set(g)}
+                    onContextMenu={(e) => openMenu(e, groupItems(g, { rename: '重命名…', remove: '删除…' }))}
+                  >
+                    <FolderOutlineIcon size={14} />
+                    {g}
+                    {on && (
+                      <span className="cmds__caret" aria-hidden="true">
+                        ▾
+                      </span>
+                    )}
+                  </button>
+                )}
+              />
+            );
+          })}
           <button type="button" className="cmds__add" onClick={() => void newGroup()}>
             ＋ 新建分类
           </button>
@@ -306,6 +327,13 @@ export function CommandsPanel({ manager, session, backend }: Props) {
           groups={groups}
           onClose={() => setEditing(null)}
           onSaved={(g) => selectedGroup.set(g)}
+          onDelete={
+            editing.mode === 'edit'
+              ? async () => {
+                  if (await removeSnippetAsk(editing.snippet)) setEditing(null);
+                }
+              : undefined
+          }
         />
       )}
       {menu && <ContextMenu state={menu} onClose={() => setMenu(null)} />}
@@ -384,12 +412,15 @@ function SnippetDialog({
   groups,
   onClose,
   onSaved,
+  onDelete,
 }: {
   editing: Editing;
   groups: string[];
   onClose(): void;
   /** 存好后切到命令所在的分类 */
   onSaved(group: string): void;
+  /** 编辑已有命令时才有：先确认，删了由调用方关掉弹窗 */
+  onDelete?(): void;
 }) {
   const init = editing.mode === 'edit' ? editing.snippet : null;
   // 分类全删光时只有一个默认分类可选，存的时候会自动建出来
@@ -456,6 +487,11 @@ function SnippetDialog({
           ))}
         </select>
         <div className="form__actions">
+          {onDelete && (
+            <button type="button" className="btn snp__delete" onClick={onDelete}>
+              删除…
+            </button>
+          )}
           <button type="button" className="btn" onClick={onClose}>
             取消
           </button>

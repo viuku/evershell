@@ -572,7 +572,7 @@ export class MockSyncServer {
       auth: 'password',
       keyId: null,
       keyLabel: null,
-      advanced: { jumpServerId: null, proxy: 'none', proxyHost: '', proxyPort: 1080, keepAliveSecs: 30, encoding: 'UTF-8', termType: 'xterm-256color' },
+      advanced: { jumpServerId: null, proxy: 'none', proxyHost: '', proxyPort: 1080, keepAliveSecs: 15, encoding: 'UTF-8', termType: 'xterm-256color' },
       forwards: [],
       createdAt: at,
       updatedAt: at,
@@ -603,7 +603,7 @@ export class MockSyncServer {
       const aad = { account, collection, id, hlc, deleted: false };
       acc.records.set(`${collection}/${id}`, { collection, id, hlc, deleted: false, data: mockSeal(key, aad, JSON.stringify(value)), seq: ++acc.seq });
     };
-    const advanced = { jumpServerId: null, proxy: 'none', proxyHost: '', proxyPort: 1080, keepAliveSecs: 30, encoding: 'UTF-8', termType: 'xterm-256color' };
+    const advanced = { jumpServerId: null, proxy: 'none', proxyHost: '', proxyPort: 1080, keepAliveSecs: 15, encoding: 'UTF-8', termType: 'xterm-256color' };
     const folder = { id: 'dir_demo_cloud', name: '云端示例', parentId: null, createdAt: at, updatedAt: at, deletedAt: null };
     put('folder', folder.id, folder);
     const servers: [string, string, string][] = [

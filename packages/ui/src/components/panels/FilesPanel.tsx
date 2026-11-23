@@ -34,13 +34,15 @@ import { useRemoteEdit } from '../editor/remote-edit-context';
 import { PermissionsDialog } from './PermissionsDialog';
 import { TransfersButton } from './TransfersButton';
 import { useDragSelect } from './use-drag-select';
-import { CloseIcon, DisclosureIcon, FileIcon, FolderFillIcon, NewFolderIcon, RefreshIcon, UpIcon, UploadIcon } from '../common/Icons';
+import { CloseIcon, DisclosureIcon, FileIcon, FolderFillIcon, MoreIcon, NewFolderIcon, RefreshIcon, UpIcon, UploadIcon } from '../common/Icons';
 import { ContextMenu, type ContextMenuState, type MenuItem } from '../common/Menu';
 
 interface Props {
   files: FileBrowser | null;
   session: SessionInfo;
   follow: boolean;
+  /** 在访达中选中下载下来的文件（SshBackend.revealInFolder）；网页端没有 */
+  revealInFolder?: (localPath: string) => Promise<void>;
 }
 
 /** 进目录时超过这么久还没列出来，就把文件表换成“正在载入”；更快的话直接换成新列表，不闪 */
@@ -49,6 +51,11 @@ const LOADING_DELAY_MS = 250;
 const TYPE_AHEAD_MS = 800;
 /** 拖着文件这么久没收到 dragover 就当已经拖走了（鼠标停着不动时浏览器最慢约 550ms 发一次） */
 const DRAG_IDLE_MS = 1000;
+/** 「⋯」的菜单开着时单击它：按下时菜单已经收起，这么短时间内的这一下不再打开 */
+const MORE_REOPEN_MS = 300;
+
+/** 菜单是从哪里弹出来的：右键，或工具栏的「⋯」按钮（关掉后焦点回到按钮上） */
+type MenuState = ContextMenuState & { from?: 'more' };
 
 /** 拖着本机文件停在哪：table 是文件表的空白处或文件上（传到当前目录），row 是某个文件夹那一行，tree 是左边树上 */
 interface DropTarget {
@@ -92,17 +99,19 @@ function errorText(err: unknown): string {
 }
 
 /** SFTP 文件面板：左边目录树，右边文件表 */
-export function FilesPanel({ files, session, follow }: Props) {
+export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   const state = useMaybeStore(files ? files.store : null);
   // 网络慢时进目录要等一会儿，不提示的话像没点上（所有者 2026-10-23 报的）
   const slowLoading = useLingering(!!state?.loading, LOADING_DELAY_MS);
   const dialogs = useDialogs();
   const remoteEdit = useRemoteEdit();
-  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [menu, setMenu] = useState<MenuState | null>(null);
   const [pathDraft, setPathDraft] = useState<string | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
   const pathRef = useRef<HTMLInputElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const moreClosedAt = useRef(0);
   const rowId = useId();
   /** 正在读进编辑器的文件：路径 → 进度（0～1，还没开始读时为 null）。网络慢时那一行显示“打开中”，不然像没点上 */
   const [opening, setOpening] = useState<ReadonlyMap<string, number | null>>(new Map());
@@ -376,6 +385,17 @@ export function FilesPanel({ files, session, follow }: Props) {
     setMenu({ x: e.clientX, y: e.clientY, items });
   };
 
+  /**
+   * 工具栏的「⋯」：弹出和右键完全一样的菜单，作用于选中的项；没选中时同在空白处右键，只有能用的项可点。
+   * 手机上没有右键，这是同一份菜单的可点入口
+   */
+  const openMore = () => {
+    if (performance.now() - moreClosedAt.current < MORE_REOPEN_MS) return;
+    const r = moreRef.current?.getBoundingClientRect();
+    if (!r) return;
+    setMenu({ x: r.left, y: r.bottom + 4, flipY: r.top - 4, items: contextItems(here(), current()), from: 'more' });
+  };
+
   const runKey = (action: FileKeyAction) => {
     const dir = here();
     const list = current();
@@ -542,7 +562,19 @@ export function FilesPanel({ files, session, follow }: Props) {
           <button type="button" className="tb tb--sm" aria-label="刷新" onClick={() => files.refresh()}>
             <RefreshIcon size={14} />
           </button>
-          <TransfersButton />
+          <button
+            ref={moreRef}
+            type="button"
+            className="tb tb--sm"
+            aria-label="更多操作"
+            data-tip="更多操作"
+            aria-haspopup="menu"
+            aria-expanded={menu?.from === 'more'}
+            onClick={openMore}
+          >
+            <MoreIcon size={14} />
+          </button>
+          <TransfersButton reveal={revealInFolder} />
         </div>
         {state.opError && (
           <div role="alert" className="inline-error">
@@ -693,8 +725,13 @@ export function FilesPanel({ files, session, follow }: Props) {
           state={menu}
           onClose={() => {
             setMenu(null);
-            // 焦点回到文件列表：菜单里点开的对话框关掉后焦点也会回到这里，可以接着用键盘
-            tableRef.current?.focus();
+            // 焦点回到弹出菜单的地方（文件列表或「⋯」按钮）：菜单里点开的对话框关掉后焦点也会回到这里，可以接着用键盘
+            if (menu.from === 'more') {
+              moreClosedAt.current = performance.now();
+              moreRef.current?.focus();
+            } else {
+              tableRef.current?.focus();
+            }
           }}
         />
       )}

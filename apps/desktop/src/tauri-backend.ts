@@ -1,10 +1,12 @@
 import { HostKeyError } from '@evershell/ui';
 import type {
   ConnectOptions,
+  DownloadDirResult,
   EditorWindowHost,
   FileEntry,
   HostKeyProblem,
   KdfParams,
+  KeyboardInteractiveRequest,
   LocalTextFile,
   ManagerWindowHost,
   MonitorDetail,
@@ -43,7 +45,12 @@ const toLocalConfigs = (list: LocalConfigReply[]) =>
   list.map((c) => ({ ...c, files: c.files.map((f) => ({ path: f.path, bytes: Uint8Array.from(f.bytes) })) }));
 
 /** 远端输出是原始字节（ArrayBuffer），退出事件是一条 JSON */
-type ShellEvent = ArrayBuffer | Uint8Array | { exit: number | null; reason: string | null };
+type ShellEvent =
+  | ArrayBuffer
+  | Uint8Array
+  | { exit: number | null; reason: string | null }
+  /** 键盘交互认证（二次验证）要问用户，用 ssh_auth_answer 回答（docs/specs/keyboard-interactive.md） */
+  | { kbd: { id: number; request: KeyboardInteractiveRequest } };
 
 /** 原始字节请求（write / 上传的一块）的元数据放在请求头里 */
 const SESSION_HEADER = 'x-session';
@@ -55,15 +62,47 @@ const UPLOAD_HEADER = 'x-upload';
  */
 const UPLOAD_CHUNK = 1024 * 1024;
 
-/** sftp_download_dir 的结果，见 commands.rs 的 DownloadDirReply */
-interface DownloadDirReply {
-  path: string;
-  /** 本机磁盘不区分大小写等原因改了名的项（remote → local，都是相对路径）。界面现在只用 path */
-  renamed: { remote: string; local: string }[];
-}
-
 /** 连接参数里的 AbortSignal 中止时（关掉还在连接的标签），取消还没连上的连接，Rust 那边的连接任务随之结束 */
 let connectSeq = 0;
+
+/** 问用户（没给回调就当作取消），把回答送回 Rust；回答不打印 */
+async function answerQuestion(
+  id: number,
+  request: KeyboardInteractiveRequest,
+  ask: ConnectOptions['onKeyboardInteractive'],
+): Promise<void> {
+  const answers = ask ? await ask(request).catch(() => null) : null;
+  await invoke('ssh_auth_answer', { id, answers }).catch(() => {});
+}
+
+/**
+ * 能取消的下载各自的编号（sftp_transfer_cancel 用）。带上页面加载的时刻：开发时页面重新加载，
+ * 序号从头数，不会和 Rust 那边还没结束的旧下载撞上
+ */
+const TRANSFER_PREFIX = `t${Date.now().toString(36)}-`;
+let transferSeq = 0;
+
+/** 已经取消了：和 Rust 那边的报错一样（界面按 signal.aborted 认出是取消，不看文字） */
+function throwIfAborted(signal: AbortSignal | undefined, what: '上传' | '下载'): void {
+  if (signal?.aborted) throw new Error(`${what}已取消`);
+}
+
+/**
+ * 能取消的下载、下载文件夹、打包传输：给 Rust 一个编号，signal 中止时用 sftp_transfer_cancel 取消，
+ * Rust 停下并删掉本机写了一半的东西。取消可能比下载请求先到 Rust，那边会记下（和 ssh_connect_cancel 一样）
+ */
+async function cancellable<T>(signal: AbortSignal | undefined, run: (transferId: string | null) => Promise<T>): Promise<T> {
+  if (!signal) return run(null);
+  throwIfAborted(signal, '下载');
+  const transferId = `${TRANSFER_PREFIX}${++transferSeq}`;
+  const cancel = () => void invoke('sftp_transfer_cancel', { transferId }).catch(() => {});
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await run(transferId);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
 
 /** Rust 侧返回的错误是字符串，统一包成 Error 交给界面显示 */
 function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -164,7 +203,8 @@ class TauriSession implements SshSession {
   }
 
   // 一块一块送：每块作为原始字节正文发出，不转 JSON 数组；上一块 Rust 收下了再送下一块（服务器写得慢时跟着慢）
-  async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void> {
+  async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal, '上传');
     const progress = new Channel<TransferProgress>();
     progress.onmessage = (p) => onProgress?.(p);
     const upload = await call<number>('sftp_upload_begin', {
@@ -173,36 +213,54 @@ class TauriSession implements SshSession {
       total: data.size,
       onProgress: progress,
     });
+    // 放弃这次上传：服务器上写了一半的临时文件清掉，原文件不动。单击取消时马上发，不等手上这一块送完
+    let aborted = false;
+    const abort = () => {
+      if (aborted) return;
+      aborted = true;
+      invoke('sftp_upload_abort', { upload }).catch(() => {});
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       for (let at = 0; at < data.size; at += UPLOAD_CHUNK) {
+        throwIfAborted(signal, '上传');
         const bytes = new Uint8Array(await data.slice(at, at + UPLOAD_CHUNK).arrayBuffer());
         await invoke('sftp_upload_chunk', bytes, { headers: { [UPLOAD_HEADER]: String(upload) } });
       }
+      throwIfAborted(signal, '上传');
     } catch (err) {
-      // 读本机文件失败、或者服务器那头已经出错：放弃这次上传，服务器上写了一半的临时文件会被清掉
-      invoke('sftp_upload_abort', { upload }).catch(() => {});
+      // 读本机文件失败、服务器那头已经出错、或者取消了（含开始上传时就已取消的）
+      abort();
       rethrow(err);
+    } finally {
+      signal?.removeEventListener('abort', abort);
     }
     await call('sftp_upload_finish', { upload });
   }
 
-  download(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+  download(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string> {
     const progress = new Channel<TransferProgress>();
     progress.onmessage = (p) => onProgress?.(p);
-    return call('sftp_download', { id: this.id, path: remotePath, onProgress: progress });
+    return cancellable(signal, (transferId) =>
+      call('sftp_download', { id: this.id, path: remotePath, transferId, onProgress: progress }),
+    );
   }
 
-  async downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+  downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<DownloadDirResult> {
     const progress = new Channel<TransferProgress>();
     progress.onmessage = (p) => onProgress?.(p);
-    const reply = await call<DownloadDirReply>('sftp_download_dir', { id: this.id, path: remotePath, onProgress: progress });
-    return reply.path;
+    // 结果和 commands.rs 的 DownloadDirReply 一样：本机路径，和因本机磁盘不区分大小写等原因改了名的项
+    return cancellable(signal, (transferId) =>
+      call<DownloadDirResult>('sftp_download_dir', { id: this.id, path: remotePath, transferId, onProgress: progress }),
+    );
   }
 
-  packDownload(dir: string, names: string[], onProgress?: (p: TransferProgress) => void): Promise<string[]> {
+  packDownload(dir: string, names: string[], onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string[]> {
     const progress = new Channel<TransferProgress>();
     progress.onmessage = (p) => onProgress?.(p);
-    return call('sftp_pack_download', { id: this.id, dir, names, onProgress: progress });
+    return cancellable(signal, (transferId) =>
+      call('sftp_pack_download', { id: this.id, dir, names, transferId, onProgress: progress }),
+    );
   }
 
   chmod(path: string, mode: number, scope: PermScope): Promise<void> {
@@ -264,11 +322,12 @@ const sync: SyncPlatform = {
 
 export const tauriBackend: SshBackend = {
   async connect(options: ConnectOptions, handlers) {
-    const { signal, ...opts } = options;
+    const { signal, onKeyboardInteractive, ...opts } = options;
     const onEvent = new Channel<ShellEvent>();
     onEvent.onmessage = (msg) => {
       if (msg instanceof ArrayBuffer) handlers.onData(new Uint8Array(msg));
       else if (msg instanceof Uint8Array) handlers.onData(msg);
+      else if ('kbd' in msg) void answerQuestion(msg.kbd.id, msg.kbd.request, onKeyboardInteractive);
       else handlers.onExit(msg.exit, msg.reason ?? null);
     };
     const connectId = signal ? `c${++connectSeq}` : null;
@@ -289,6 +348,8 @@ export const tauriBackend: SshBackend = {
   // WKWebView 不处理 <a download>，交给 Rust 写进"下载"目录
   saveFile: (name, data) =>
     invoke<string>('save_download', data, { headers: { 'x-name': encodeURIComponent(name) } }).catch(rethrow),
+  // 只接受「下载」文件夹里的路径，Rust 那边规范化后再查一遍（commands.rs 的 reveal_in_folder）
+  revealInFolder: (localPath) => call('reveal_in_folder', { path: localPath }),
   async findLocalConfigs() {
     return toLocalConfigs(await call<LocalConfigReply[]>('import_find_local'));
   },

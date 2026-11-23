@@ -72,7 +72,7 @@
   background: var(--strip-sep);
 }
 
-.tab:not(.tab--on):is(:first-child, .tab--row-start, .tab--on + *, .tab-chip + *, :hover, :hover + *)::before {
+.tab:not(.tab--on):is(:first-child, .tab--row-start, .tab--on + *, .tab-chip + *, :hover, :hover + *, .tab--menu, .tab--menu + *)::before {
   display: none;
 }
 
@@ -86,7 +86,8 @@
   border-radius: 8px;
 }
 
-.tab:not(.tab--on):hover::after {
+/* 右键菜单开着时，那个标签保持悬停的样子，看得出菜单是对哪个标签的 */
+.tab:not(.tab--on):is(:hover, .tab--menu)::after {
   background: var(--strip-hover);
 }
 
@@ -489,9 +490,11 @@
 
 /* ---------- 悬停提示（TooltipLayer） ---------- */
 
+/* 宽度按文字算：不写的话贴近窗口右边的按钮（传输列表的放大镜、文件区的「⋯」）只剩一点宽度，一个字一行 */
 .tip {
   position: fixed;
   z-index: 70;
+  width: max-content;
   max-width: 320px;
   padding: 3px 8px;
   border: 1px solid var(--line);

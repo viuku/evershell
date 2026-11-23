@@ -761,3 +761,27 @@
   font-size: 20px;
   font-weight: 600;
 }
+
+/* 连接时的二次验证弹框（components/common/Dialogs.tsx 的 VerifyDialog），连接管理器的「测试连接」也用。
+   服务器给的提示是要读的内容，用正文颜色，不用说明框默认的灰字；底色用正文色调出的灰，
+   深浅色下都和白色 / 黑色的输入框分得开，不会被当成能输入的地方 */
+.verify__server {
+  max-height: 168px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+  font-size: 11.5px;
+  /* 英文提示按单词换行，没有空格的长串照样能折 */
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.verify__label {
+  overflow: hidden;
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.verify__note {
+  font-size: 11.5px;
+}

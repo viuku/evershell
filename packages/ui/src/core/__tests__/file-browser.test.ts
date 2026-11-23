@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { FileEntry, PermScope, SshSession, TransferProgress } from '../../types';
 import { chmodTargets, FileBrowser, packedLocation, removeFastCommand, renameTarget } from '../file-browser';
 import { selectOnly } from '../selection';
-import { localLocation, transfersStore } from '../transfers-store';
+import { cancelTransfer, localLocation, transfersStore } from '../transfers-store';
 
 const entry = (name: string, kind: FileEntry['kind'] = 'file', size = 10): FileEntry => ({
   name,
@@ -225,7 +225,8 @@ describe('会话断开后的传输', () => {
       { path: 'a', file: new File(['x'], 'a') },
       { path: 'b', file: new File(['x'], 'b') },
     ]);
-    expect(transfersStore.get().map((t) => t.status)).toEqual(['done', 'error']);
+    // 一批按传输的先后排
+    expect(transfersStore.get().map((t) => `${t.name}:${t.status}`)).toEqual(['a:error', 'b:done']);
   });
 
   it('下载也一样', async () => {
@@ -256,5 +257,84 @@ describe('下载记下保存位置', () => {
     expect(packedLocation(['/d/x'])).toBe('/d/x');
     expect(packedLocation(['/d/x', '/d/y', '/d/z'])).toBe('/d/x 等 3 项');
     expect(packedLocation([])).toBeNull();
+  });
+});
+
+/** 卡住的上传：记下每次收到的 signal，中止时像真后端一样以失败结束 */
+function stallUploads(fake: FakeSession) {
+  const started: { path: string; signal: AbortSignal | undefined; release: () => void; fail: (err: Error) => void }[] = [];
+  fake.upload = (path, _data, _onProgress, signal) =>
+    new Promise<void>((resolve, reject) => {
+      started.push({ path, signal, release: resolve, fail: reject });
+      signal?.addEventListener('abort', () => reject(new Error('上传已取消')));
+    });
+  return started;
+}
+
+const idOf = (name: string) => transfersStore.get().find((t) => t.name === name)!.id;
+const rows = () => transfersStore.get().map((t) => `${t.name}:${t.status}`);
+const picked = (...names: string[]) => names.map((n) => ({ path: n, file: new File(['x'], n) }));
+
+describe('取消传输', () => {
+  it('一批上传先全部排队；取消正在传的和排队中的，其余照传，取消的不算失败', async () => {
+    const { fake, files } = await ready();
+    const started = stallUploads(fake);
+    const uploading = files.upload('/srv', picked('a', 'b', 'c', 'd'));
+    await settle();
+    expect(rows()).toEqual(['a:running', 'b:queued', 'c:queued', 'd:queued']);
+    expect(started.map((s) => s.path)).toEqual(['/srv/a']);
+    cancelTransfer(idOf('c'));
+    cancelTransfer(idOf('a'));
+    expect(started[0]!.signal?.aborted).toBe(true);
+    await settle();
+    expect(started.map((s) => s.path)).toEqual(['/srv/a', '/srv/b']);
+    started[1]!.release();
+    await settle();
+    started[2]!.release();
+    await uploading;
+    expect(started.map((s) => s.path)).toEqual(['/srv/a', '/srv/b', '/srv/d']);
+    expect(rows()).toEqual(['a:cancelled', 'b:done', 'c:cancelled', 'd:done']);
+    expect(files.store.get().opError).toBeNull();
+  });
+
+  it('会话断开时，剩下的里已经取消的照常写已取消，没取消的合成一条', async () => {
+    const { fake, files } = await ready();
+    const started = stallUploads(fake);
+    const uploading = files.upload('/srv', picked('a', 'b', 'c', 'd'));
+    await settle();
+    cancelTransfer(idOf('b'));
+    fake.dead = true;
+    started[0]!.fail(new Error('会话不存在或已关闭'));
+    await uploading;
+    expect(started).toHaveLength(1);
+    expect(rows()).toEqual(['其余 2 项:error', 'a:error', 'b:cancelled']);
+  });
+
+  it('下载文件夹：记下保存位置和因重名自动编号的项；打包传输取消后不报错', async () => {
+    const { fake, files } = await ready();
+    const session = fake as unknown as SshSession & {
+      downloadDir: SshSession['downloadDir'];
+      packDownload: SshSession['packDownload'];
+    };
+    session.downloadDir = async () => ({
+      path: '/Users/me/Downloads/logs',
+      renamed: [{ remote: 'readme', local: 'readme (1)' }],
+    });
+    session.packDownload = (_dir, _names, _onProgress, signal) =>
+      new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('下载已取消'))));
+    await files.downloadMany('/srv', [entry('logs', 'dir')]);
+    expect(transfersStore.get()[0]).toMatchObject({
+      status: 'done',
+      savedTo: '/Users/me/Downloads/logs',
+      revealPath: '/Users/me/Downloads/logs',
+      renamed: [{ remote: 'readme', local: 'readme (1)' }],
+    });
+
+    const packing = files.packDownload('/srv', [entry('a.txt'), entry('b.txt')]);
+    await settle();
+    cancelTransfer(idOf('a.txt 等 2 项（打包）'));
+    await packing;
+    expect(transfersStore.get()[0]).toMatchObject({ status: 'cancelled' });
+    expect(files.store.get().opError).toBeNull();
   });
 });

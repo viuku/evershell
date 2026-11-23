@@ -23,6 +23,36 @@ pub fn untrusted(s: &str, max: usize) -> String {
     out
 }
 
+/// 服务器给的、要原样显示给用户看的多行文字（键盘交互认证的说明和提示）：换行保留（`\r\n`、单独的 `\r`
+/// 都换成 `\n`），制表符换成空格，其他控制字符和改变文字方向、零宽的字符直接删掉，不像 [`untrusted`] 那样转义成
+/// `\u{…}`：这些文字是给人读的，转义出来的乱码没有意义。超过 `max` 个字符的截断
+pub fn untrusted_multiline(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if count == max {
+            out.push('…');
+            break;
+        }
+        let c = match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\t' => ' ',
+            '\n' => '\n',
+            c if c.is_control() || is_bidi_or_invisible(c) => continue,
+            c => c,
+        };
+        out.push(c);
+        count += 1;
+    }
+    out
+}
+
 /// 改变文字方向的（U+202A–202E、U+2066–2069、U+200E/F、U+061C）和零宽的格式字符
 fn is_bidi_or_invisible(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}')
@@ -147,6 +177,15 @@ mod tests {
         assert_eq!(untrusted("abc\u{202E}gpj.exe", 100), "abc\\u{202e}gpj.exe");
         assert_eq!(untrusted("中文正常显示", 100), "中文正常显示");
         assert_eq!(untrusted("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn multiline_keeps_newlines_drops_controls() {
+        assert_eq!(untrusted_multiline("Duo login\r\n\r\n 1. Push\r 2. Call", 100), "Duo login\n\n 1. Push\n 2. Call");
+        assert_eq!(untrusted_multiline("\x1b[31mPass\x07code:\tx", 100), "[31mPasscode: x");
+        assert_eq!(untrusted_multiline("abc\u{202E}gpj\u{200B}", 100), "abcgpj");
+        assert_eq!(untrusted_multiline("验证码：", 100), "验证码：");
+        assert_eq!(untrusted_multiline("abcdef", 3), "abc…");
     }
 
     #[test]

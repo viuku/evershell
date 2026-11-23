@@ -21,8 +21,8 @@
 | 密码 | 是 | |
 | 私钥（Ed25519、RSA，可带口令） | 是 | |
 | 不需要密码（SSH 的 none 认证） | 是（2026-10-18） | 没存密码时先试它；空密码只靠它，不发空密码，免得服务器的防暴力破解记一次失败（[architecture.md](architecture.md#运行时约定)） |
-| 键盘交互（keyboard-interactive，二次验证常用） | **还不支持** | 需求文档 3.1 要求做，开服务器二次验证的用户现在连不上。服务器只允许它时报「该服务器仅允许键盘交互认证（常用于二次验证），EverShell 暂不支持该认证方式」（2026-11-24） |
-| 多重认证（`AuthenticationMethods publickey,password`） | 内核支持，界面还没接（2026-11-24） | 私钥通过后服务器还要密码时，连接参数里带了密码就接着认证；界面的私钥登录现在不带密码，报「私钥已通过验证，服务器还要求密码认证，当前连接未提供密码」 |
+| 键盘交互（keyboard-interactive，二次验证常用） | 是（2026-11-24） | 服务器不接受密码认证、只接受键盘交互时用它；问登录密码的提示用保存的密码自动回答，其余（验证码等）弹「二次验证」框问用户（[keyboard-interactive.md](../specs/keyboard-interactive.md)）。只在 russh 自带的服务端上测过，真服务器（Google Authenticator、Duo、走 PAM 的密码）未测 |
+| 多重认证（`AuthenticationMethods publickey,password`、`publickey,keyboard-interactive`、`password,keyboard-interactive`） | 是（2026-11-24） | 私钥通过后服务器还要密码时，没存密码就弹密码框问一次（能记住）；还要键盘交互时接着走二次验证。别的组合（比如两把私钥）报「……EverShell 暂不支持这种多重认证」 |
 | 服务器不接受所选的方式 | 说明原因（2026-11-24） | 按服务器在 none 那一步列出的方式判断，报「服务器不接受密码登录，仅允许：公钥」这类，不白发密码 |
 
 ## 主机密钥记录
@@ -64,7 +64,7 @@
 
 ## 终端显示
 
-**现状**：xterm.js 6，只装了自适应大小的插件；TERM 固定 `xterm-256color`；滚动缓冲 5000 行。
+**现状**：xterm.js 6，只装了自适应大小的插件；TERM 按连接“高级”页的设置（`xterm-256color`、`xterm`、`vt100`，默认第一种）；服务器的编码可选 UTF-8、GBK、Big5，GBK、Big5 的输出在内核里转成 UTF-8（2026-11-24，[advanced-options.md](../specs/advanced-options.md)；GBK 在 test-sshd 上用 `printf` 和 `od` 测过，真 GBK 服务器未测）；滚动缓冲 5000 行。
 
 **建议加的**（附录 C 2.5、2.6）：Unicode 11 插件（中文和 emoji 宽度才对）、WebGL 渲染器（失败时退回默认渲染）。
 

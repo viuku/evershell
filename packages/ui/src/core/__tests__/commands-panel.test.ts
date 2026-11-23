@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sendTo, toTerminalInput, type CommandSender } from '../commands-panel';
+import { groupClickAction, sendTo, toTerminalInput, type CommandSender } from '../commands-panel';
 
 /** 记下发了什么，connected 是已连接的会话 */
 function fakeSender(connected: string[]) {
@@ -84,5 +84,19 @@ describe('sendTo', () => {
     const { sender, sent } = fakeSender(['s1']);
     sendTo(sender, 's1', 'current', 'cd /srv/app\ngit checkout ', { noEnter: true });
     expect(sent).toEqual([{ to: 's1', cmd: 'cd /srv/app\rgit checkout ', enter: false }]);
+  });
+});
+
+describe('groupClickAction', () => {
+  it('单击没选中的分类：切过去', () => {
+    expect(groupClickAction('Docker', '常用')).toBe('select');
+  });
+
+  it('单击已选中的分类：弹出重命名、删除分类的菜单', () => {
+    expect(groupClickAction('常用', '常用')).toBe('menu');
+  });
+
+  it('还没有选中的分类时只是切过去', () => {
+    expect(groupClickAction('常用', null)).toBe('select');
   });
 });

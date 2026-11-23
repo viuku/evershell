@@ -1,8 +1,9 @@
-import { Fragment, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { dragRegion, shortcutLabel } from '../core/platform';
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { dragRegion, duplicateSessionLabel, shortcutLabel } from '../core/platform';
 import type { InfoKind, TabGroup, TabInfo } from '../core/session-manager';
+import { tabsToClose, type CloseScope } from '../core/tab-list';
 import { CloseIcon, FolderOutlineIcon, MenuIcon, PlusIcon } from './common/Icons';
-import { Dropdown, type MenuItem } from './common/Menu';
+import { ContextMenu, Dropdown, type MenuItem } from './common/Menu';
 import { SidebarToggle } from './sidebar/SidebarToggle';
 
 interface Props {
@@ -12,6 +13,11 @@ interface Props {
   groups: Readonly<Record<string, TabGroup>>;
   onSelect(id: string): void;
   onClose(id: string): void;
+  /** 右键菜单的「关闭其他标签」「关闭右侧标签」，id 是右键单击的那个标签 */
+  onCloseTabs(id: string, scope: CloseScope): void;
+  /** 右键菜单的「复制会话」「重新连接」，只有会话标签有 */
+  onDuplicate(sessionId: string): void;
+  onReconnect(sessionId: string): void;
   /** 点组的名字块：收起 / 展开 */
   onToggleGroup(sessionId: string): void;
   onNewTab(): void;
@@ -38,12 +44,35 @@ const INFO_LABEL: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '
  * 顶部标签栏：状态栏开关（收起时）、连接管理器按钮、标签、「+」、≡ 菜单。
  * 标签多了像 FinalShell 一样换行，「+」始终跟在最后一个标签后面。空白处可拖动窗口。
  * 会话开着信息页时，会话标签和信息页组成 Chrome 式标签组：前面一个带颜色的名字块，下面一条同色的线，
- * 选中的标签描一圈同色的边；点名字块收起整组
+ * 选中的标签描一圈同色的边；点名字块收起整组。
+ * 标签上单击右键：会话标签有「复制会话」「重新连接」和关闭的三项，信息页和新标签页只有关闭的三项
  */
 export function TabBar(props: Props) {
   const { tabs, activeId, groups, onSelect, onClose, onToggleGroup, onNewTab, onOpenManager, onShowSidebar, menuItems, leadingInset } = props;
+  const { onCloseTabs, onDuplicate, onReconnect } = props;
   const navRef = useRef<HTMLElement>(null);
   const rows = useRows(navRef, tabs, activeId, groups);
+  /** 右键菜单开在哪个标签上 */
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  // 菜单开着时会话可能连上、断开，或者标签被别处关掉：跟着标签现在的样子重算
+  const menuState = useMemo(() => {
+    const t = menu && tabs.find((x) => x.id === menu.id);
+    if (!menu || !t) return null;
+    const items: MenuItem[] = [
+      { label: '关闭标签', hint: shortcutLabel('w'), onSelect: () => onClose(t.id) },
+      { label: '关闭其他标签', disabled: tabsToClose(tabs, t.id, 'others').length === 0, onSelect: () => onCloseTabs(t.id, 'others') },
+      { label: '关闭右侧标签', disabled: tabsToClose(tabs, t.id, 'right').length === 0, onSelect: () => onCloseTabs(t.id, 'right') },
+    ];
+    const s = t.session;
+    if (s && !t.info) {
+      items.unshift(
+        { label: '复制会话', hint: duplicateSessionLabel(), onSelect: () => onDuplicate(s.id) },
+        { label: '重新连接', disabled: s.status === 'connecting', onSelect: () => onReconnect(s.id) },
+        { type: 'separator' },
+      );
+    }
+    return { x: menu.x, y: menu.y, items };
+  }, [menu, tabs, onClose, onCloseTabs, onDuplicate, onReconnect]);
 
   return (
     <div className="tabbar" style={leadingInset ? { paddingLeft: leadingInset } : undefined} {...dragRegion}>
@@ -70,6 +99,7 @@ export function TabBar(props: Props) {
             t.info && 'tab--info',
             group && 'tab--grouped',
             rows.rowStarts.has(t.id) && 'tab--row-start',
+            menuState && menu?.id === t.id && 'tab--menu',
           ];
           const where = s ? `${s.user}@${s.host}:${s.port}` : undefined;
           return (
@@ -80,6 +110,13 @@ export function TabBar(props: Props) {
                 className={cls.filter(Boolean).join(' ')}
                 style={group ? ({ '--group': `var(--group-${group.color})` } as CSSProperties) : undefined}
                 title={t.info && s ? `${INFO_LABEL[t.info]} · ${s.name}` : where}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  // 用键盘打开（Shift+F10、菜单键）时没有鼠标位置，贴在标签下面
+                  const r = e.currentTarget.getBoundingClientRect();
+                  const byKey = e.clientX === 0 && e.clientY === 0;
+                  setMenu({ id: t.id, x: byKey ? r.left : e.clientX, y: byKey ? r.bottom : e.clientY });
+                }}
               >
                 <button
                   type="button"
@@ -119,6 +156,7 @@ export function TabBar(props: Props) {
           </button>
         )}
       />
+      {menuState && <ContextMenu state={menuState} onClose={() => setMenu(null)} />}
     </div>
   );
 }

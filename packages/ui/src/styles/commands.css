@@ -58,6 +58,19 @@
   color: var(--accent);
 }
 
+/* 菜单弹出时按钮深一点，看得出菜单是从它弹出来的 */
+.cmds__group--on[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+/* 选中的分类名字后面的「▾」：单击弹出重命名、删除分类的菜单 */
+.cmds__caret {
+  margin-left: -1px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
 /* 「＋ 新建分类」「＋ 新建命令」 */
 .cmds__add {
   display: inline-flex;
@@ -164,6 +177,12 @@
   line-height: 1.5;
 }
 
+/* 编辑命令弹窗左下角的「删除…」，「取消」「确定」靠右 */
+.btn.snp__delete {
+  margin-right: auto;
+  color: var(--danger);
+}
+
 .cmds__gear {
   display: grid;
   place-items: center;
@@ -266,4 +285,80 @@
   resize: none;
   font-size: 12px;
   line-height: 1.5;
+}
+
+/* ---------- 导入快捷命令的预览（CommandImportDialog.tsx） ---------- */
+/* 其余 .imp__* 和导入连接共用，在 manager.css；这里只放命令那一格的展开 */
+
+.imp__cmdCell {
+  display: flex;
+  min-width: 0;
+}
+
+/* 多行命令那一格：「▸」+ 第一行 +「共 N 行」，单击在下面展开全文 */
+.imp__cmdMore {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  height: 20px;
+  margin-left: -3px;
+  padding: 0 5px 0 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+}
+
+.imp__cmdMore:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.imp__cmdMore:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.imp__cmdArrow {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 12px;
+  color: var(--muted);
+}
+
+/* 灰色小标签「共 N 行」：第一行再长也不被挤掉 */
+.imp__cmdMore .imp__lines {
+  flex: 0 0 auto;
+  margin-left: 2px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--muted) 16%, transparent);
+  line-height: 16px;
+}
+
+/* 展开的全文：对齐命令那一列，字和收起时的第一行对齐。manager.css 在后面载入，.imp__cols 的 padding 要压过去 */
+.imp__cols.imp__fullRow {
+  display: grid;
+  padding-top: 1px;
+  padding-bottom: 5px;
+}
+
+.imp__full {
+  grid-column: 2 / -1;
+  max-height: 260px;
+  margin: 0 0 0 8px;
+  padding: 5px 8px 5px 15px;
+  overflow: auto;
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: var(--sheet);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  /* 和终端一样写满一行再折，不在 -p 这类连字符后面断开；确认框里的命令（.dialog-detail）也是这样 */
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
 }

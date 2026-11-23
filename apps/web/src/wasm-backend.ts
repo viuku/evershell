@@ -4,6 +4,7 @@ import type {
   ConnectOptions,
   FileEntry,
   HostKeyProblem,
+  KeyboardInteractiveRequest,
   MonitorDetail,
   MonitorSnapshot,
   PermScope,
@@ -112,14 +113,18 @@ class WasmSession implements SshSession {
     return this.inner.readFile(path, BigInt(maxBytes), onProgress).catch(rethrow);
   }
 
-  async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void> {
+  // 取消：WASM 每写一块到服务器之前问一下 signal，中止了就停下，服务器上写了一半的临时文件删掉、原文件不动
+  async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error('上传已取消');
     const bytes = new Uint8Array(await data.arrayBuffer());
-    await this.inner.upload(remotePath, bytes, onProgress).catch(rethrow);
+    await this.inner.upload(remotePath, bytes, onProgress, signal ? () => signal.aborted : undefined).catch(rethrow);
   }
 
-  /** 字节取回后交给浏览器下载，返回文件名 */
-  async download(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
-    const bytes = await this.inner.download(remotePath, onProgress).catch(rethrow);
+  /** 字节取回后交给浏览器下载，返回文件名。取消了的不交给浏览器 */
+  async download(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) throw new Error('下载已取消');
+    const bytes = await this.inner.download(remotePath, onProgress, signal ? () => signal.aborted : undefined).catch(rethrow);
+    if (signal?.aborted) throw new Error('下载已取消');
     const name = remotePath.split('/').filter(Boolean).pop() ?? 'download';
     // 拷一份，避免 SharedArrayBuffer 类型的歧义；wasm 返回的数组本来就是独立拷贝
     const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
@@ -155,19 +160,26 @@ export function createWasmBackend(getRelay: () => RelayConfig): SshBackend {
         `&token=${encodeURIComponent(relay.token)}`;
 
       const key = opts.auth.type === 'key' ? opts.auth : null;
+      const ask = opts.onKeyboardInteractive;
       const session = await WebSession.connect(
         url,
         opts.host,
         opts.port,
         opts.knownHosts,
         opts.user,
-        opts.auth.type === 'password' ? opts.auth.password : null,
+        // 私钥认证时的密码是私钥之后服务器还要的那一步（多重认证）
+        opts.auth.type === 'password' ? opts.auth.password : key?.password || null,
         key?.privateKey ?? null,
         key?.passphrase || null,
         opts.cols,
         opts.rows,
         handlers.onData,
         (code: number | null, reason: string | null) => handlers.onExit(code, reason),
+        opts.termType ?? null,
+        opts.encoding ?? null,
+        opts.keepAliveSecs ?? null,
+        // 二次验证：WASM 调它、等它的 Promise（docs/specs/keyboard-interactive.md）
+        ask ? (req: KeyboardInteractiveRequest) => ask(req) : null,
       ).catch(connectError);
 
       return new WasmSession(session);

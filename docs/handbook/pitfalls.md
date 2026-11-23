@@ -223,4 +223,4 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 ### 本机测试服务器是 macOS
 
-Linux 专属的东西（监控读 `/proc`）、密码登录、二次验证在 test-sshd 上测不了，要所有者用自己的服务器试。
+Linux 专属的东西（监控读 `/proc`）、密码登录、二次验证在 test-sshd 上测不了，要所有者用自己的服务器试。密码、键盘交互（二次验证）、多重认证的协议流程用 russh 自带的服务端在 `crates/ssh-core/tests/shell.rs` 里测（`GateServer`）。

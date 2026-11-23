@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { findDuplicateCommands, mergeCommands, type CommandMergeOutcome, type GroupMode } from '../../core/importers/commands/merge';
+import { commandPreviewText } from '../../core/importers/commands/preview';
 import {
   COMMAND_SOURCES,
   commandSourceInfo,
@@ -349,6 +350,8 @@ function CommandPreview({
   onModeKind(kind: GroupMode['kind']): void;
 }) {
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
+  /** 展开看全文的多行命令 */
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const saved = useStore(groupsStore);
   const duplicates = useMemo(() => findDuplicateCommands(existing, result, modeOf(modeKind, source)), [existing, result, modeKind, source]);
   const existingGroups = useMemo(() => new Set(listGroups(saved, existing)), [saved, existing]);
@@ -371,6 +374,13 @@ function CommandPreview({
     else next.delete(id);
     onSelected(next);
   };
+  const toggleExpanded = (id: string) =>
+    setExpanded((e) => {
+      const next = new Set(e);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const allOn = result.commands.length > 0 && result.commands.every((c) => selected.has(c.id));
   const noEnter = result.commands.filter((c) => c.noEnter).length;
   const groupCount = result.groups.filter((g) => result.commands.some((c) => c.group === g)).length;
@@ -452,36 +462,66 @@ function CommandPreview({
               );
             }
             const c = row.command;
-            const lines = c.cmd.split('\n');
+            const text = commandPreviewText(c.cmd);
+            const multi = text.lines > 1;
+            const open = multi && expanded.has(c.id);
+            const fullId = `cmd-imp-full-${c.id}`;
+            const dim = selected.has(c.id) ? '' : ' muted';
             return (
-              <div
-                key={c.id}
-                className="grid-row imp__cols imp__cols--cmd imp__row"
-                onClick={() => toggle([c.id], !selected.has(c.id))}
-              >
-                <span className="mgr__name imp__cmdName">
-                  <input
-                    type="checkbox"
-                    checked={selected.has(c.id)}
-                    aria-label={`导入 ${c.name}`}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => toggle([c.id], !selected.has(c.id))}
-                  />
-                  <span className="ellipsis">{c.name}</span>
-                  {duplicates.has(c.id) && <span className="imp__tag imp__tag--warn">已存在</span>}
-                  {c.unsupported && (
-                    <span className="imp__tag imp__tag--warn" data-tip={c.unsupported}>
-                      含特殊语法
+              <Fragment key={c.id}>
+                <div className="grid-row imp__cols imp__cols--cmd imp__row" onClick={() => toggle([c.id], !selected.has(c.id))}>
+                  <span className="mgr__name imp__cmdName">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(c.id)}
+                      aria-label={`导入 ${c.name}`}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggle([c.id], !selected.has(c.id))}
+                    />
+                    <span className="ellipsis">{c.name}</span>
+                    {duplicates.has(c.id) && <span className="imp__tag imp__tag--warn">已存在</span>}
+                    {c.unsupported && (
+                      <span className="imp__tag imp__tag--warn" data-tip={c.unsupported}>
+                        含特殊语法
+                      </span>
+                    )}
+                  </span>
+                  {multi ? (
+                    // 多行的只显示第一行，单击这一格在下面展开全文：导入后单击命令就会执行，要能看全再导
+                    <span className="imp__cmdCell">
+                      <button
+                        type="button"
+                        className={`imp__cmdMore${dim}`}
+                        aria-expanded={open}
+                        aria-controls={open ? fullId : undefined}
+                        data-tip={open ? undefined : text.text}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleExpanded(c.id);
+                        }}
+                      >
+                        <span className="imp__cmdArrow">
+                          <DisclosureIcon open={open} />
+                        </span>
+                        <span className="mono ellipsis">{text.first}</span>
+                        <span className="muted imp__lines">共 {text.lines} 行</span>
+                      </button>
+                    </span>
+                  ) : (
+                    <span className={`mono ellipsis${dim}`} data-tip={text.text}>
+                      {text.first}
                     </span>
                   )}
-                </span>
-                {/* 整条命令放在悬停提示里：多行的只显示第一行 */}
-                <span className={`mono ellipsis${selected.has(c.id) ? '' : ' muted'}`} data-tip={c.cmd}>
-                  {lines[0]}
-                  {lines.length > 1 && <span className="muted imp__lines">共 {lines.length} 行</span>}
-                </span>
-                <span>{c.noEnter ? <span className="imp__tag imp__tag--accent">不自动</span> : <span className="muted">自动</span>}</span>
-              </div>
+                  <span>{c.noEnter ? <span className="imp__tag imp__tag--accent">不自动</span> : <span className="muted">自动</span>}</span>
+                </div>
+                {open && (
+                  <div className="imp__cols imp__cols--cmd imp__fullRow">
+                    <pre id={fullId} className="mono imp__full">
+                      {text.text}
+                    </pre>
+                  </div>
+                )}
+              </Fragment>
             );
           })
         )}
@@ -494,7 +534,7 @@ function CommandPreview({
           {unsupported} 条使用了 {source.label} 专有语法，EverShell 无法实现相同效果，默认未勾选。将指针悬停在「含特殊语法」上可查看原因。
         </div>
       )}
-      <div className="muted imp__note">单击命令即会发送到服务器执行，请在导入前确认内容。将指针悬停在命令上可查看完整内容。</div>
+      <div className="muted imp__note">导入后单击命令即会发送到服务器执行，请在导入前确认内容。单击多行命令可展开，将指针悬停在命令上可查看全文。</div>
       {result.warnings.map((w) => (
         <div key={w} className="imp__warn">
           {w}

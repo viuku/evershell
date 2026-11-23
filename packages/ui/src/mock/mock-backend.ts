@@ -3,10 +3,12 @@ import { readJson, writeJson } from '../core/storage';
 import {
   HostKeyError,
   type ConnectOptions,
+  type DownloadDirResult,
   type FileEntry,
   type HostKeyInfo,
   type KnownHostEntry,
   type LocalConfigFiles,
+  type LocalRename,
   type MonitorDetail,
   type MonitorSnapshot,
   type PermScope,
@@ -36,6 +38,9 @@ import { encodeUtf8 } from '../core/importers/text';
 // 私钥库：按文件头给类型（RSA 头是 RSA 2048，其他算 ED25519）；内容里有 ENCRYPTED 的要口令 secret。
 // 服务器指纹和真的一样要先确认：第一次连每台服务器都会弹确认框。
 // 密码留空时只有主机含 nopass 能连上（模拟不要密码的服务器），其他主机和真服务器一样报认证失败，界面再弹框要密码。
+// 主机含 otp → 认证通过后要二次验证，验证码 123456（含 otp2 时一次问两项：账号随便填、验证码）；
+// 主机含 keypass 且用私钥登录 → 私钥之后还要密码（密码填 wrong 报密码不对）。
+// 两个可以和 nopass 一起用，比如 nopass-otp.local。
 // 导入窗口的一键导入：假装找到了 FinalShell 和 ~/.ssh/config，SecureCRT、PuTTY 没找到。
 // 云同步：内存里的假同步服务器，任何 https 地址都能注册；地址含 invite 要邀请码 evershell、含 closed 关闭注册、
 // 含 offline 连不上；预置账号 demo（同步密码 demo1234）里有数据，用来看登录时的合并。刷新页面后假服务器清空（mock-sync.ts）。
@@ -307,17 +312,58 @@ function mockSystemInfo(supported: boolean, hostname: string): SystemInfo {
   };
 }
 
-/** 模拟分块传输进度，大约 6MB/s（slow：约 20KB/s，最多 8 秒），至少走 400ms */
-async function simulateTransfer(total: number, onProgress?: (p: TransferProgress) => void, slow = false): Promise<void> {
+/** 传输被取消时的报错，文字同桌面端（界面按 signal.aborted 认，不看文字） */
+function checkAborted(signal: AbortSignal | undefined, what: '上传' | '下载'): void {
+  if (signal?.aborted) throw new Error(`${what}已取消`);
+}
+
+/**
+ * 模拟分块传输进度，大约 6MB/s（slow：约 20KB/s，最多 8 秒），至少走 400ms。
+ * signal 中止时在下一块停下并报错，和真后端一样什么都不留下
+ */
+async function simulateTransfer(
+  total: number,
+  onProgress?: (p: TransferProgress) => void,
+  slow = false,
+  signal?: AbortSignal,
+  what: '上传' | '下载' = '下载',
+): Promise<void> {
   const size = Math.max(total, 1);
   const durationMs = slow
     ? Math.min(8000, Math.max(1500, (size / (20 * 1024)) * 1000))
     : Math.max(400, (size / (6 * 2 ** 20)) * 1000);
   const ticks = Math.max(4, Math.ceil(durationMs / 100));
   for (let i = 1; i <= ticks; i++) {
+    checkAborted(signal, what);
     await delay(durationMs / ticks);
+    checkAborted(signal, what);
     onProgress?.({ done: Math.round((size * i) / ticks), total: size });
   }
+}
+
+/**
+ * 照桌面端的 LocalTree（apps/desktop/src-tauri/src/transfer.rs）：Mac 的磁盘默认不区分大小写，
+ * 文件夹里名字只差大小写的，后来的加序号（readme (1)、a (1).txt）。返回改了名的项
+ */
+function mockRenames(fs: MockFs, root: string): LocalRename[] {
+  const out: LocalRename[] = [];
+  const walk = (dir: string, remoteRel: string, localRel: string) => {
+    const seen = new Set<string>();
+    for (const e of fs.list(dir)) {
+      if (e.kind === 'link') continue;
+      const dot = e.kind === 'file' ? e.name.lastIndexOf('.') : -1;
+      const [stem, ext] = dot > 0 ? [e.name.slice(0, dot), e.name.slice(dot)] : [e.name, ''];
+      let name = e.name;
+      for (let n = 1; seen.has(name.toLowerCase()); n++) name = `${stem} (${n})${ext}`;
+      seen.add(name.toLowerCase());
+      const remote = remoteRel ? `${remoteRel}/${e.name}` : e.name;
+      const local = localRel ? `${localRel}/${name}` : name;
+      if (name !== e.name) out.push({ remote, local });
+      if (e.kind === 'dir') walk(joinPath(dir, e.name), remote, local);
+    }
+  };
+  walk(root, '', '');
+  return out;
 }
 
 /** 假的「下载」文件夹里已经有的名字：和桌面端一样，重名时加序号（nginx (1).conf），不覆盖 */
@@ -471,9 +517,10 @@ class MockSession implements SshSession {
     return this.fs.readBytes(path);
   }
 
-  async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void> {
+  async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<void> {
     this.alive();
-    await simulateTransfer(data.size, onProgress, this.slow);
+    // 取消了的和真后端一样不留下文件，原来的同名文件不动
+    await simulateTransfer(data.size, onProgress, this.slow, signal, '上传');
     // 传到一半断开的也算失败
     this.alive();
     // 小文件按文本存下来，编辑器保存后再打开能看到改过的内容
@@ -493,29 +540,32 @@ class MockSession implements SshSession {
     for (const p of paths) this.fs.remove(p);
   }
 
-  async downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+  async downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<DownloadDirResult> {
     this.alive();
     onProgress?.({ done: 0, total: 0 });
     await this.roundTrip(300);
-    await simulateTransfer(this.fs.treeSize(remotePath), onProgress, this.slow);
-    return mockDownloadPath(basename(remotePath));
+    checkAborted(signal, '下载');
+    const renamed = mockRenames(this.fs, remotePath);
+    await simulateTransfer(this.fs.treeSize(remotePath), onProgress, this.slow, signal);
+    return { path: mockDownloadPath(basename(remotePath)), renamed };
   }
 
-  async packDownload(dir: string, names: string[], onProgress?: (p: TransferProgress) => void): Promise<string[]> {
+  async packDownload(dir: string, names: string[], onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string[]> {
     this.alive();
     onProgress?.({ done: 0, total: 0 });
     await this.roundTrip(600);
+    checkAborted(signal, '下载');
     // 压缩后大约是原来的三分之一
     const total = Math.max(1024, Math.round(names.reduce((n, name) => n + this.fs.treeSize(joinPath(dir, name)), 0) / 3));
-    await simulateTransfer(total, onProgress, this.slow);
+    await simulateTransfer(total, onProgress, this.slow, signal);
     return names.map((n) => mockDownloadPath(n));
   }
 
-  async download(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+  async download(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string> {
     this.alive();
     const node = this.fs.resolve(remotePath);
     if (!node) throw new Error(`没有这个文件：${remotePath}`);
-    await simulateTransfer(node.kind === 'dir' ? 4096 : node.size, onProgress, this.slow);
+    await simulateTransfer(node.kind === 'dir' ? 4096 : node.size, onProgress, this.slow, signal);
     return mockDownloadPath(basename(remotePath));
   }
 }
@@ -623,6 +673,11 @@ export function createMockBackend(): SshBackend {
     async saveFile(name: string, data: Uint8Array): Promise<string> {
       return browserDownload(name, data);
     },
+    // 预览里没有真的「下载」文件夹，单击「在访达中显示」什么也不做；路径不在下载目录里时照桌面端报错
+    async revealInFolder(localPath: string): Promise<void> {
+      await delay(80);
+      if (!localPath.startsWith('~/Downloads/')) throw new Error('只能显示「下载」文件夹中的文件');
+    },
     async findLocalConfigs(): Promise<LocalConfigFiles[]> {
       await delay(120);
       return mockLocalConfigs();
@@ -643,8 +698,33 @@ export function createMockBackend(): SshBackend {
       if (opts.auth.type === 'password' && opts.auth.password === 'wrong') {
         throw new Error('认证失败：用户名或密码不正确');
       }
+      // 私钥之后还要密码（AuthenticationMethods publickey,password）
+      if (opts.auth.type === 'key' && /keypass/i.test(opts.host)) {
+        if (!opts.auth.password) throw new Error('私钥已通过验证，服务器还要求输入密码');
+        if (opts.auth.password === 'wrong') throw new Error('认证失败：用户名或密码不正确');
+      }
+      if (/otp/i.test(opts.host)) await mockVerify(opts, /otp2/i.test(opts.host));
       if (!opts.user) throw new Error('用户名不能为空');
       return new MockSession(fs, opts, handlers, hostKey);
     },
   };
+}
+
+/** 二次验证（键盘交互认证）：验证码 123456；two 时一次问两项（回显的账号，随便填；验证码）。报错文字同内核 */
+async function mockVerify(opts: ConnectOptions, two: boolean): Promise<void> {
+  const ask = opts.onKeyboardInteractive;
+  if (!ask) throw new Error('服务器要求键盘交互认证（常用于二次验证），当前连接无法输入验证信息');
+  const code = { prompt: 'Verification code: ', echo: false };
+  const request = two
+    ? { name: '', instructions: 'Enter your account and the code from your authenticator app.', prompts: [{ prompt: 'Account: ', echo: true }, code] }
+    : { name: 'Two-factor authentication', instructions: 'Open the authenticator app on your phone.', prompts: [code] };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'timeout'>((r) => {
+    timer = setTimeout(() => r('timeout'), 120_000);
+  });
+  const answers = await Promise.race([ask(request), timeout]).finally(() => clearTimeout(timer));
+  if (answers === 'timeout') throw new Error('2 分钟内未输入验证信息，已取消连接');
+  if (answers === null) throw new Error('已取消验证');
+  await delay(300);
+  if (answers[answers.length - 1] !== '123456') throw new Error('认证失败：验证信息不正确');
 }

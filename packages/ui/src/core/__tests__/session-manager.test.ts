@@ -2,6 +2,7 @@ import type { Terminal } from '@xterm/xterm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { ConnectOptions, MonitorSnapshot, SecretStore, ShellHandlers, SshBackend, SshSession, SystemInfo } from '../../types';
 import { parseOsc7, parseTitle, resolveTitlePath, sameHost, SessionManager, type OpenSessionOptions } from '../session-manager';
+import { DEFAULT_ADVANCED, hostsStore, updateServer, type ServerRecord } from '../hosts-store';
 
 // openSession 要建一个放 xterm 的 div；node 里没有 DOM，给一个够用的假的（不调 attach，xterm 不 open）
 beforeAll(() => {
@@ -10,7 +11,8 @@ beforeAll(() => {
   };
 });
 
-const AUTH_FAILED = '认证失败：服务器不接受密码登录，仅允许：公钥';
+/** 内核在不带密码试过、服务器要密码时的报错（只有这一种会弹框要密码） */
+const AUTH_FAILED = '认证失败：服务器要求输入密码';
 
 function memorySecrets(): SecretStore {
   const data = new Map<string, string>();
@@ -333,5 +335,223 @@ describe('从 OSC 7、标题里取目录', () => {
     expect(sameHost('web-1', 'web-10')).toBe(false);
     expect(sameHost('10.0.0.5', '10.0.0.50')).toBe(false);
     expect(sameHost('10', '10.0.0.5')).toBe(false);
+  });
+});
+
+describe('SessionManager 复制会话', () => {
+  const options = (m: SessionManager, id: string) =>
+    (m as unknown as { entries: Map<string, { options: OpenSessionOptions }> }).entries.get(id)?.options;
+
+  it('新标签放在原会话的组右边，快速连接照原来的连接参数（含输过的密码）', async () => {
+    const t = setup((opts) => (opts.auth.type === 'password' && opts.auth.password === '' ? AUTH_FAILED : 'ok'));
+    t.manager.setPasswordPrompt(async () => 'typed');
+    const a = t.open();
+    const b = t.open({ name: 'db', host: 'db.example' });
+    await settle();
+    const info = t.manager.openInfo(a, 'procs')!;
+    t.manager.activate(b);
+
+    const dup = t.manager.duplicateSession(a)!;
+    expect(t.manager.getSnapshot().tabs.map((x) => x.id)).toEqual([a, info, dup, b]);
+    expect(t.manager.getSnapshot().activeId).toBe(dup);
+    expect(t.info(dup)).toMatchObject({ name: 'web', host: 'web.example', status: 'connecting' });
+    expect(options(t.manager, dup)?.auth).toEqual({ type: 'password', password: 'typed' });
+    // 是另开的一个会话，不进原会话的组
+    expect(t.manager.getSnapshot().groups[dup]).toBeUndefined();
+  });
+
+  it('给了连接管理器里的设置就照它连；原会话已经关掉时放在最后，没给设置就不开', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    const fresh: OpenSessionOptions = {
+      serverId: 'srv',
+      name: 'web2',
+      host: 'web2.example',
+      port: 2222,
+      user: 'ops',
+      auth: { type: 'password', password: '' },
+    };
+    const dup = t.manager.duplicateSession(a, fresh)!;
+    expect(t.manager.getSnapshot().tabs.map((x) => x.id)).toEqual([a, dup, b]);
+    expect(t.info(dup)).toMatchObject({ serverId: 'srv', name: 'web2', port: 2222, user: 'ops' });
+
+    t.manager.closeTab(a);
+    expect(t.manager.duplicateSession(a)).toBeNull();
+    const late = t.manager.duplicateSession(a, fresh)!;
+    expect(t.manager.getSnapshot().tabs.map((x) => x.id)).toEqual([dup, b, late]);
+  });
+});
+
+describe('SessionManager 二次验证、私钥 + 密码、高级设置', () => {
+  /** connect 交给 script：可以先经 opts.onKeyboardInteractive 问用户，再决定连上（'ok'）还是报错（返回错误文字） */
+  function setupAsync(script: (opts: ConnectOptions, n: number) => Promise<string>) {
+    const calls: ConnectOptions[] = [];
+    const backend = {
+      secrets: memorySecrets(),
+      async connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession> {
+        calls.push(opts);
+        const r = await script(opts, calls.length);
+        if (r !== 'ok') throw new Error(r);
+        return fakeSession(handlers);
+      },
+    } as unknown as SshBackend;
+    const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false });
+    const internals = manager as unknown as { connect(entry: unknown): Promise<void>; entries: Map<string, unknown> };
+    const open = (opts: Partial<OpenSessionOptions> = {}) => {
+      const id = manager.openSession({
+        serverId: null,
+        name: 'web',
+        host: 'web.example',
+        port: 22,
+        user: 'deploy',
+        auth: { type: 'password', password: 'pw' },
+        ...opts,
+      });
+      void internals.connect(internals.entries.get(id));
+      return id;
+    };
+    const info = (id: string) => manager.getSnapshot().tabs.find((t) => t.id === id)!.session!;
+    return { manager, calls, open, info };
+  }
+
+  const CODE_REQUEST = { name: '\x1b[31mLogin', instructions: '', prompts: [{ prompt: 'Verification code: ', echo: false }] };
+
+  /** 照内核：问一次验证码，123456 连上，取消报「已取消验证」，别的报验证信息不正确 */
+  const askCode = async (opts: ConnectOptions) => {
+    const answers = await opts.onKeyboardInteractive!(CODE_REQUEST);
+    if (answers === null) return '已取消验证';
+    return answers[0] === '123456' ? 'ok' : '认证失败：验证信息不正确';
+  };
+
+  it('问验证码时标签保持“正在连接”，弹框拿到的是清理过的提问；答对连上，弹框的 signal 随之中止', async () => {
+    const t = setupAsync(askCode);
+    let seen: { target: { host: string; user: string }; req: { name: string }; signal: AbortSignal } | null = null;
+    let answer: (v: string[] | null) => void = () => {};
+    t.manager.setKeyboardInteractivePrompt((target, req, signal) => {
+      seen = { target, req, signal };
+      return new Promise((r) => {
+        answer = r;
+      });
+    });
+    const id = t.open();
+    await settle();
+    expect(t.info(id).status).toBe('connecting');
+    expect(seen!.target).toMatchObject({ host: 'web.example', user: 'deploy' });
+    expect(seen!.req.name).toBe('[31mLogin');
+    expect(seen!.signal.aborted).toBe(false);
+    answer(['123456']);
+    await settle();
+    expect(t.info(id).status).toBe('connected');
+    expect(seen!.signal.aborted).toBe(true);
+  });
+
+  it('点了取消：记成“取消”；验证码答错：报错，不当成要密码', async () => {
+    const t = setupAsync(askCode);
+    let asked = 0;
+    t.manager.setPasswordPrompt(async () => {
+      asked++;
+      return 'pw';
+    });
+    t.manager.setKeyboardInteractivePrompt(async () => null);
+    const cancelled = t.open({ auth: { type: 'password', password: '' } });
+    await settle();
+    expect(t.info(cancelled)).toMatchObject({ status: 'closed', cancelled: true, error: '连接已取消' });
+
+    t.manager.setKeyboardInteractivePrompt(async () => ['000000']);
+    const wrong = t.open({ auth: { type: 'password', password: '' } });
+    await settle();
+    expect(t.info(wrong)).toMatchObject({ status: 'error', error: '认证失败：验证信息不正确' });
+    expect(asked).toBe(0);
+  });
+
+  it('连接先结束了（超时、标签关掉）：弹框的 signal 中止', async () => {
+    const signals: AbortSignal[] = [];
+    const t = setupAsync(async (opts, n) => {
+      void opts.onKeyboardInteractive!(CODE_REQUEST);
+      await Promise.resolve();
+      return n === 1 ? '2 分钟内未输入验证信息，已取消连接' : new Promise<string>(() => {});
+    });
+    t.manager.setKeyboardInteractivePrompt((_, __, signal) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    });
+    const timedOut = t.open();
+    await settle();
+    expect(signals[0]!.aborted).toBe(true);
+    expect(t.info(timedOut)).toMatchObject({ status: 'error', cancelled: false });
+
+    const closing = t.open();
+    await settle();
+    expect(signals[1]!.aborted).toBe(false);
+    t.manager.closeTab(closing);
+    expect(signals[1]!.aborted).toBe(true);
+  });
+
+  it('私钥过了、服务器还要密码：问一次密码，带着私钥和密码重连；密码不对报错停下，重连时再问', async () => {
+    const t = setupAsync(async (opts) => {
+      if (opts.auth.type !== 'key') return '应是私钥认证';
+      if (!opts.auth.password) return '私钥已通过验证，服务器还要求输入密码';
+      return opts.auth.password === 'second' ? 'ok' : '认证失败：用户名或密码不正确';
+    });
+    const typed = ['second', 'wrong', 'second'];
+    let asked = 0;
+    t.manager.setPasswordPrompt(async () => typed[asked++] ?? null);
+    const ok = t.open({ auth: { type: 'key', privateKey: 'PEM' } });
+    await settle();
+    expect(t.info(ok).status).toBe('connected');
+    expect(t.calls[1]!.auth).toEqual({ type: 'key', privateKey: 'PEM', password: 'second' });
+
+    const bad = t.open({ auth: { type: 'key', privateKey: 'PEM' } });
+    await settle();
+    expect(asked).toBe(2);
+    expect(t.info(bad)).toMatchObject({ status: 'error', error: '认证失败：用户名或密码不正确' });
+    // 输错的密码不留着：重连先只带私钥，服务器要密码时再问
+    t.manager.reconnect(bad);
+    await settle();
+    expect(t.calls[4]!.auth).toEqual({ type: 'key', privateKey: 'PEM' });
+    expect(asked).toBe(3);
+    expect(t.info(bad).status).toBe('connected');
+  });
+
+  it('“高级”页的设置按连接清单里的最新值带进连接参数；快速连接用默认值', async () => {
+    const record: ServerRecord = {
+      id: 'srvA',
+      parentId: null,
+      name: 'gbk-box',
+      host: 'web.example',
+      port: 22,
+      user: 'deploy',
+      note: '',
+      proto: 'ssh',
+      auth: 'password',
+      keyId: null,
+      keyLabel: null,
+      advanced: { ...DEFAULT_ADVANCED, keepAliveSecs: 0, termType: 'vt100', encoding: 'GBK' },
+      forwards: [],
+      createdAt: 0,
+      updatedAt: 0,
+      deletedAt: null,
+      lastConnectedAt: null,
+    };
+    hostsStore.set({ version: 1, folders: [], servers: [record] });
+    const t = setupAsync(async () => 'ok');
+    const id = t.open({ serverId: 'srvA' });
+    await settle();
+    expect(t.calls[0]).toMatchObject({ keepAliveSecs: 0, termType: 'vt100', encoding: 'GBK' });
+    expect(t.info(id)).toMatchObject({ termType: 'vt100', encoding: 'GBK' });
+
+    // 在连接管理器里改了设置，重连就按新的连
+    updateServer('srvA', { advanced: { ...DEFAULT_ADVANCED, termType: 'xterm' } });
+    t.manager.disconnect(id);
+    t.manager.reconnect(id);
+    await settle();
+    expect(t.calls[1]).toMatchObject({ keepAliveSecs: 15, termType: 'xterm', encoding: 'UTF-8' });
+    expect(t.info(id)).toMatchObject({ termType: 'xterm', encoding: 'UTF-8' });
+
+    const quick = t.open();
+    await settle();
+    expect(t.calls[2]).toMatchObject({ keepAliveSecs: 15, termType: 'xterm-256color', encoding: 'UTF-8' });
+    expect(t.info(quick).termType).toBe('xterm-256color');
   });
 });

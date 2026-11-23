@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use ssh_core::{
-    Auth, FileEntry, FileKind, HostKeyProblem, MonitorDetail, MonitorSnapshot, PermScope, ShellEvent, SystemInfo,
-    TransferProgress,
+    Auth, Charset, FileEntry, FileKind, HostKeyProblem, KbdAnswers, KbdRequest, MonitorDetail, MonitorSnapshot,
+    PermScope, ShellEvent, SystemInfo, TransferProgress,
 };
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, Request};
 use tauri::{AppHandle, Manager, State};
@@ -16,8 +16,10 @@ use zeroize::Zeroizing;
 use crate::local_file::{self, PickedFile};
 use crate::local_import::{self, Dirs, LocalConfig, Platform};
 use crate::secrets::Secrets;
-use crate::session::{self, ConnectParams, SessionManager};
-use crate::transfer::{LocalTree, Renamed, Uploads};
+use crate::session::{self, ConnectParams, SessionManager, SessionOptions};
+use crate::transfer::{
+    CANCEL_GRACE, CancelToken, CancelWriter, Cancels, DOWNLOAD_CANCELLED, LocalTree, Renamed, Uploads, until_cancelled,
+};
 use crate::unpack;
 
 /// 原始字节请求（write / 上传的一块）的元数据放在请求头里，正文留给字节本身
@@ -37,6 +39,13 @@ pub struct ConnectOpts {
     cols: u32,
     rows: u32,
     known_hosts: String,
+    /// 连接“高级”页的设置，不给就是默认值（docs/specs/advanced-options.md）
+    #[serde(default)]
+    keep_alive_secs: Option<u32>,
+    #[serde(default)]
+    term_type: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +57,7 @@ enum AuthOpts {
     Key {
         private_key: String,
         passphrase: Option<String>,
-        /// 服务器认可私钥后还要密码时用（多重认证）。界面现在不传，见 ssh_core::Auth
+        /// 服务器认可私钥后还要密码时用（多重认证），见 ssh_core::Auth
         #[serde(default)]
         password: Option<String>,
     },
@@ -77,7 +86,9 @@ impl From<session::Error> for ConnectError {
     }
 }
 
-/// 连接。`connect_id` 有值时可以用 ssh_connect_cancel 中途取消（关掉还在连接的标签）
+/// 连接。`connect_id` 有值时可以用 ssh_connect_cancel 中途取消（关掉还在连接的标签）。
+/// 键盘交互认证（二次验证）要问用户时，`on_event` 上来一条 `{ "kbd": { "id", "request" } }`，
+/// 界面用 ssh_auth_answer 回答（docs/specs/keyboard-interactive.md）
 #[tauri::command]
 pub async fn ssh_connect(
     state: State<'_, SessionManager>,
@@ -85,6 +96,19 @@ pub async fn ssh_connect(
     connect_id: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<ConnectReply, ConnectError> {
+    let charset = match opts.encoding.as_deref() {
+        None => Charset::Utf8,
+        Some(label) => Charset::from_label(label).ok_or_else(|| ConnectError::Message {
+            message: format!("不支持的字符编码：{}", ssh_core::untrusted(label, 40)),
+        })?,
+    };
+    let questions = on_event.clone();
+    let on_question = move |id: u64, request: KbdRequest| {
+        let body = serde_json::json!({ "kbd": { "id": id, "request": request } }).to_string();
+        if let Err(e) = questions.send(InvokeResponseBody::Json(body)) {
+            log::debug!("前端已不在，丢弃提问: {e}");
+        }
+    };
     // 密码、私钥从这里移进 Auth，不再复制；Auth 被丢弃时清零
     let params = ConnectParams {
         host: opts.host,
@@ -101,6 +125,12 @@ pub async fn ssh_connect(
         cols: opts.cols,
         rows: opts.rows,
         known_hosts: opts.known_hosts,
+        options: SessionOptions {
+            keepalive_secs: opts.keep_alive_secs,
+            term: opts.term_type,
+            charset,
+            on_question: Some(Box::new(on_question)),
+        },
     };
     let connected = state
         .connect_cancellable(connect_id.as_deref(), params, move |ev| {
@@ -126,6 +156,13 @@ pub async fn ssh_connect(
 #[tauri::command]
 pub fn ssh_connect_cancel(state: State<'_, SessionManager>, connect_id: String) {
     state.cancel_connect(&connect_id);
+}
+
+/// 回答 ssh_connect 推来的提问（键盘交互认证），`answers` 为 null 表示取消。回答马上包成 KbdAnswers
+/// （用完清零），不进日志
+#[tauri::command]
+pub fn ssh_auth_answer(state: State<'_, SessionManager>, id: u64, answers: Option<Vec<String>>) {
+    state.answer(id, answers.map(KbdAnswers::new));
 }
 
 #[tauri::command]
@@ -314,45 +351,60 @@ pub async fn sftp_upload_abort(uploads: State<'_, Uploads>, upload: u64) -> Resu
     Ok(())
 }
 
-/// 下载到用户的"下载"目录，重名时自动加序号，返回保存路径
+/// 取消下载 / 下载文件夹 / 打包传输里带同一个 `transfer_id` 的那次。还没开始的记下，开始时直接取消
+#[tauri::command]
+pub fn sftp_transfer_cancel(cancels: State<'_, Cancels>, transfer_id: String) {
+    cancels.cancel(&transfer_id);
+}
+
+/// 下载到用户的"下载"目录，重名时自动加序号，返回保存路径。
+/// `transfer_id` 有值时可以用 sftp_transfer_cancel 中途取消，本机写了一半的文件删掉
 #[tauri::command]
 pub async fn sftp_download(
     app: AppHandle,
     state: State<'_, SessionManager>,
+    cancels: State<'_, Cancels>,
     id: String,
     path: String,
+    transfer_id: Option<String>,
     on_progress: Channel<TransferProgress>,
 ) -> Result<String, String> {
+    let cancel = cancels.register(transfer_id.as_deref());
     let sftp = sftp(&state, &id).await?;
-    let dir = app
-        .path()
-        .download_dir()
-        .map_err(|_| "未找到本机的下载目录".to_string())?;
+    let dir = download_dir(&app)?;
     let name = path
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("download");
-    let (local, mut file) = create_unique(&dir, name).await?;
+    let (local, file) = create_unique(&dir, name).await?;
+    let mut file = CancelWriter::new(file, cancel.token.clone());
 
     let mut throttle = ProgressThrottle::default();
-    let result = sftp
-        .download(&path, &mut file, |p| {
+    let result = until_cancelled(
+        &cancel.token,
+        sftp.download(&path, &mut file, |p| {
             if throttle.due(p) {
                 let _ = on_progress.send(p);
             }
-        })
-        .await;
+        }),
+        CANCEL_GRACE,
+    )
+    .await;
     drop(file);
     match result {
-        Ok(n) => {
+        Some(Ok(n)) => {
             // 服务器没报大小（total 为 0）时，节流可能吞掉了最后一次进度
             let _ = on_progress.send(TransferProgress { done: n, total: n });
             Ok(local.to_string_lossy().into_owned())
         }
-        Err(e) => {
+        Some(Err(e)) => {
             let _ = tokio::fs::remove_file(&local).await;
             Err(e.to_string())
+        }
+        None => {
+            let _ = tokio::fs::remove_file(&local).await;
+            Err(DOWNLOAD_CANCELLED.into())
         }
     }
 }
@@ -367,26 +419,56 @@ pub struct DownloadDirReply {
 
 /// 下载整个文件夹到"下载"目录，重名时文件夹名加序号，返回本机路径。符号链接不下；
 /// 服务器给的名字不像正常文件名的跳过，不会写到下载目录外面（docs/specs/file-ops.md）。
-/// 文件夹里的名字在本机撞了的，后来的加编号，不覆盖
+/// 文件夹里的名字在本机撞了的，后来的加编号，不覆盖。
+/// `transfer_id` 有值时可以用 sftp_transfer_cancel 中途取消，这次新建的本机文件夹整个删掉
 #[tauri::command]
 pub async fn sftp_download_dir(
     app: AppHandle,
     state: State<'_, SessionManager>,
+    cancels: State<'_, Cancels>,
     id: String,
     path: String,
+    transfer_id: Option<String>,
     on_progress: Channel<TransferProgress>,
 ) -> Result<DownloadDirReply, String> {
-    use tokio::io::AsyncWriteExt;
-
+    let cancel = cancels.register(transfer_id.as_deref());
+    let token = &cancel.token;
     let sftp = sftp(&state, &id).await?;
     let downloads = download_dir(&app)?;
-    // 先列全、算出总大小，进度才有意义；列的时候回调里 total 为 0
+    // 先列全、算出总大小，进度才有意义；列的时候回调里 total 为 0。列的时候取消不用等它收尾
     let _ = on_progress.send(TransferProgress { done: 0, total: 0 });
-    let entries = sftp.walk(&path).await.map_err(|e| e.to_string())?;
+    let entries = until_cancelled(token, sftp.walk(&path), Duration::ZERO)
+        .await
+        .ok_or(DOWNLOAD_CANCELLED)?
+        .map_err(|e| e.to_string())?;
     let total: u64 = entries.iter().filter(|(_, e)| e.kind == FileKind::File).map(|(_, e)| e.size).sum();
     let base = path.trim_end_matches('/');
     let name = base.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("download");
     let mut tree = LocalTree::new(create_unique_dir(&downloads, name).await?);
+
+    let filled = until_cancelled(token, fill_tree(&sftp, base, entries, total, &mut tree, &on_progress, token), CANCEL_GRACE).await;
+    let Some(done) = filled else {
+        // 文件夹是这次新建的，里面只有这次下的东西
+        let _ = tokio::fs::remove_dir_all(tree.root()).await;
+        return Err(DOWNLOAD_CANCELLED.into());
+    };
+    let done = done?;
+    let _ = on_progress.send(TransferProgress { done, total: total.max(done) });
+    let path = tree.root().to_string_lossy().into_owned();
+    Ok(DownloadDirReply { path, renamed: tree.renamed() })
+}
+
+/// 下载文件夹的第二步：照 walk 列出的清单在本机建文件夹、一个个下文件，返回下了多少字节
+async fn fill_tree(
+    sftp: &ssh_core::Sftp,
+    base: &str,
+    entries: Vec<(String, FileEntry)>,
+    total: u64,
+    tree: &mut LocalTree,
+    on_progress: &Channel<TransferProgress>,
+    token: &CancelToken,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
 
     let mut done = 0u64;
     let mut throttle = ProgressThrottle::default();
@@ -394,7 +476,8 @@ pub async fn sftp_download_dir(
         let placed = match entry.kind {
             FileKind::Dir => tree.dir(&rel).await?.map(|_| ()),
             FileKind::File => match tree.file(&rel).await? {
-                Some((_, mut file)) => {
+                Some((_, file)) => {
+                    let mut file = CancelWriter::new(file, token.clone());
                     let before = done;
                     let n = sftp
                         .download(&format!("{base}/{rel}"), &mut file, |p| {
@@ -419,45 +502,76 @@ pub async fn sftp_download_dir(
             log::warn!("{base:?} 里有名字不正常的项目，已跳过：{rel:?}");
         }
     }
-    let _ = on_progress.send(TransferProgress { done, total: total.max(done) });
-    let path = tree.root().to_string_lossy().into_owned();
-    Ok(DownloadDirReply { path, renamed: tree.renamed() })
+    Ok(done)
 }
 
 /// 打包传输：服务器上把 dir 里的 names 打成 .tar.gz，下载到"下载"目录里的隐藏临时文件，
-/// 解压出来（`unpack`）后删掉两头的临时包。返回解压出来的每一项。打包时回调里 total 为 0
+/// 解压出来（`unpack`）后删掉两头的临时包。返回解压出来的每一项。打包时回调里 total 为 0。
+/// `transfer_id` 有值时可以用 sftp_transfer_cancel 中途取消：打包时取消的，服务器上的 tar 停不下来，
+/// 在后台等它打完把临时包删掉；下载时取消的，两头的临时包都删掉。解压这一步很快，不能取消
+// 参数是前端 invoke 传来的各项加上 Tauri 注入的状态，合成一个结构体反而要多写一层对应
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn sftp_pack_download(
     app: AppHandle,
     state: State<'_, SessionManager>,
+    cancels: State<'_, Cancels>,
     id: String,
     dir: String,
     names: Vec<String>,
+    transfer_id: Option<String>,
     on_progress: Channel<TransferProgress>,
 ) -> Result<Vec<String>, String> {
     use tokio::io::AsyncWriteExt;
 
+    let cancel = cancels.register(transfer_id.as_deref());
+    let token = &cancel.token;
     let conn = state.connection(&id).map_err(|e| e.to_string())?;
     let sftp = conn.sftp().await.map_err(|e| e.to_string())?;
     let downloads = download_dir(&app)?;
     let _ = on_progress.send(TransferProgress { done: 0, total: 0 });
-    let remote = conn.pack(&dir, &names).await.map_err(|e| e.to_string())?;
+    let mut packing = {
+        let conn = conn.clone();
+        tokio::spawn(async move { conn.pack(&dir, &names).await })
+    };
+    let packed = tokio::select! {
+        r = &mut packing => Some(r),
+        () = token.cancelled() => None,
+    };
+    let remote = match packed {
+        Some(r) => r.map_err(|e| format!("打包任务异常结束：{e}"))?.map_err(|e| e.to_string())?,
+        None => {
+            let sftp = sftp.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(remote)) = packing.await {
+                    let _ = sftp.remove(&remote, false).await;
+                }
+            });
+            return Err(DOWNLOAD_CANCELLED.into());
+        }
+    };
 
-    let (local, mut file) = create_unique(&downloads, &format!(".evershell-pack-{}.tar.gz", std::process::id())).await?;
+    let (local, file) = create_unique(&downloads, &format!(".evershell-pack-{}.tar.gz", std::process::id())).await?;
+    let mut file = CancelWriter::new(file, token.clone());
     let mut throttle = ProgressThrottle::default();
-    let got = sftp
-        .download(&remote, &mut file, |p| {
+    let got = until_cancelled(
+        token,
+        sftp.download(&remote, &mut file, |p| {
             if throttle.due(p) {
                 let _ = on_progress.send(p);
             }
-        })
-        .await
-        .map(drop)
-        .map_err(|e| e.to_string());
+        }),
+        CANCEL_GRACE,
+    )
+    .await;
     let flushed = file.flush().await.map_err(|e| format!("无法写入下载目录：{}", ssh_core::describe_local_io(&e)));
     drop(file);
-    // 服务器上的临时包成不成功都删
+    // 服务器上的临时包成不成功、取没取消都删
     let _ = sftp.remove(&remote, false).await;
+    let got = match got {
+        Some(r) => r.map(drop).map_err(|e| e.to_string()),
+        None => Err(DOWNLOAD_CANCELLED.to_string()),
+    };
     if let Err(e) = got.and(flushed) {
         let _ = tokio::fs::remove_file(&local).await;
         return Err(e);
@@ -469,6 +583,36 @@ pub async fn sftp_pack_download(
         .map_err(|e| format!("解压失败：{e}"));
     let _ = tokio::fs::remove_file(&local).await;
     Ok(unpacked??.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
+}
+
+/// 在访达里选中下载下来的文件或文件夹（`open -R`，只显示、不打开它）。只接受「下载」文件夹里的路径：
+/// 规范化（解开 `..` 和符号链接）以后必须还在下载目录里面，不能被拿去定位别处的文件。
+/// 其他系统暂不支持
+#[tauri::command]
+pub async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
+    let downloads = download_dir(&app)?;
+    tokio::task::spawn_blocking(move || {
+        let target = crate::transfer::inside_downloads(&downloads, Path::new(&path))?;
+        reveal(&target)
+    })
+    .await
+    .map_err(|e| format!("在访达中显示时出错：{e}"))?
+}
+
+#[cfg(target_os = "macos")]
+fn reveal(target: &Path) -> Result<(), String> {
+    // 参数直接交给 open，不经过 shell；路径是绝对路径，不会被当成选项
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(target)
+        .status()
+        .map_err(|e| format!("无法打开访达：{}", ssh_core::describe_local_io(&e)))?;
+    if status.success() { Ok(()) } else { Err("无法打开访达".into()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reveal(_target: &Path) -> Result<(), String> {
+    Err("当前系统暂不支持".into())
 }
 
 /// 改权限：mode 是低 12 位，scope 见 `PermScope`

@@ -1,5 +1,5 @@
 import type { SecretStore } from '../types';
-import { newId } from './storage';
+import { newId, readText, writeText } from './storage';
 import { VersionedStore } from './versioned-store';
 
 // 连接管理器的数据：文件夹 + 服务器，存在 localStorage。
@@ -27,7 +27,10 @@ export interface ForwardRule {
   targetPort: number;
 }
 
-/** “高级”页的字段，现在只存不生效 */
+/**
+ * “高级”页的字段。心跳、编码、终端类型连接时生效（core/connect.ts 的 connectSettings，docs/specs/advanced-options.md）；
+ * 跳板机、代理现在只存不生效
+ */
 export interface AdvancedOptions {
   jumpServerId: string | null;
   proxy: 'none' | 'http' | 'socks5';
@@ -71,10 +74,40 @@ export const DEFAULT_ADVANCED: AdvancedOptions = {
   proxy: 'none',
   proxyHost: '',
   proxyPort: 1080,
-  keepAliveSecs: 30,
+  // 2026-11-24 所有者定 15 秒（断网约 1 分钟发现，和 OpenSSH 的 ServerAliveInterval 15 一样）；以前是 30，见 migrateKeepAliveDefault
+  keepAliveSecs: 15,
   encoding: 'UTF-8',
   termType: 'xterm-256color',
 };
+
+/** 以前的心跳默认值。那时这项设置不生效，存着 30 的都是没人动过的默认值 */
+const OLD_DEFAULT_KEEPALIVE = 30;
+const KEEPALIVE_MIGRATED_KEY = 'evershell.migrated.keepalive-15';
+
+/**
+ * 心跳默认值从 30 秒改成 15 秒（所有者 2026-11-24 定）：已保存、还是旧默认 30 秒的服务器一并改成 15 秒。
+ * 只在主窗口启动时跑，每台设备只跑一次（记在本机，不同步）；连接清单只读时不跑。返回改了几台
+ */
+export function migrateKeepAliveDefault(
+  flag: { done(): boolean; mark(): void } = {
+    done: () => readText(KEEPALIVE_MIGRATED_KEY) === '1',
+    mark: () => writeText(KEEPALIVE_MIGRATED_KEY, '1'),
+  },
+): number {
+  if (flag.done() || hostsStore.readOnly) return 0;
+  const stale = (s: ServerRecord) => s.advanced.keepAliveSecs === OLD_DEFAULT_KEEPALIVE;
+  const count = hostsStore.get().servers.filter(stale).length;
+  if (count > 0) {
+    hostsStore.set((d) => ({
+      ...d,
+      servers: d.servers.map((s) =>
+        stale(s) ? { ...s, advanced: { ...s.advanced, keepAliveSecs: DEFAULT_ADVANCED.keepAliveSecs } } : s,
+      ),
+    }));
+  }
+  flag.mark();
+  return count;
+}
 
 /** 本版本认识的格式版本；读到更新的只读（core/versioned-store.ts） */
 export const HOSTS_VERSION = 1;

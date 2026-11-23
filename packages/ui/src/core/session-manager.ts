@@ -6,13 +6,26 @@ import {
   type AuthConfig,
   type ConnectOptions,
   type HostKeyProblem,
+  type KeyboardInteractiveRequest,
   type MonitorDetail,
   type MonitorSnapshot,
   type SshBackend,
   type SshSession,
   type SystemInfo,
 } from '../types';
-import { authForReconnect, isAuthFailure, isBlankPassword, type ConnectTarget } from './connect';
+import {
+  authForReconnect,
+  connectSettings,
+  isAuthFailure,
+  isBlankPassword,
+  needsKeyPassword,
+  needsPassword,
+  withoutPassword,
+  type ConnectSettings,
+  type ConnectTarget,
+} from './connect';
+import { getServer, hostsStore } from './hosts-store';
+import { cleanRequest } from './keyboard-interactive';
 import { FileBrowser } from './file-browser';
 import { pushHistory } from './history-store';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce, type AskableHostKeyProblem, type HostKeyDecision } from './known-hosts';
@@ -42,6 +55,9 @@ export interface SessionInfo {
   cwd: string | null;
   /** 最近一次连接是用户取消的（主机密钥、密码框点了取消）：状态是“未连接”，不是“连接已断开” */
   cancelled: boolean;
+  /** 这次（最近一次）连接用的终端类型和字符编码，状态栏显示 */
+  termType: string;
+  encoding: string;
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -187,6 +203,16 @@ interface Entry {
 /** 不带密码没连上时向用户要密码；返回 null 表示取消 */
 export type PasswordPrompt = (target: ConnectTarget) => Promise<string | null>;
 
+/**
+ * 键盘交互认证（二次验证）时向用户要服务器问的信息，返回每个提示的回答，null 表示取消。
+ * signal 中止表示这次连接已经结束（超时、出错、标签关掉），弹框要关掉
+ */
+export type KeyboardInteractivePrompt = (
+  target: ConnectTarget,
+  request: KeyboardInteractiveRequest,
+  signal: AbortSignal,
+) => Promise<string[] | null>;
+
 /** 断线后在终端里按回车键要求重连。由界面提供，走和命令栏闪电一样的重连流程（按连接管理器里的最新设置） */
 export type ReconnectRequest = (session: SessionInfo) => void | Promise<void>;
 
@@ -233,6 +259,7 @@ export class SessionManager {
   readonly knownHosts: KnownHostsStore;
   private hostKeyPrompt: HostKeyPrompt = async () => 'cancel';
   private passwordPrompt: PasswordPrompt = async () => null;
+  private keyboardInteractivePrompt: KeyboardInteractivePrompt = async () => null;
   private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
   constructor(
@@ -251,6 +278,11 @@ export class SessionManager {
   /** 界面挂上密码框；没挂时服务器要密码就当作取消 */
   setPasswordPrompt(prompt: PasswordPrompt): void {
     this.passwordPrompt = prompt;
+  }
+
+  /** 界面挂上二次验证的输入框；没挂时服务器问验证码就当作取消 */
+  setKeyboardInteractivePrompt(prompt: KeyboardInteractivePrompt): void {
+    this.keyboardInteractivePrompt = prompt;
   }
 
   /** 界面挂上重连流程；没挂时照上次的设置重连 */
@@ -297,6 +329,7 @@ export class SessionManager {
     const container = document.createElement('div');
     container.className = 'term-host';
 
+    const settings = this.settingsFor(options.serverId);
     const info: SessionInfo = {
       id,
       serverId: options.serverId,
@@ -312,6 +345,8 @@ export class SessionManager {
       rows: term.rows,
       cwd: null,
       cancelled: false,
+      termType: settings.termType,
+      encoding: settings.encoding,
     };
     const entry: Entry = {
       info,
@@ -724,6 +759,15 @@ export class SessionManager {
     entry.connecting?.abort();
     const connecting = new AbortController();
     entry.connecting = connecting;
+    // “高级”页的设置每次连接时现取：在连接管理器里改了，重连就按新的连
+    const settings = this.settingsFor(entry.options.serverId);
+    if (settings.termType !== info.termType || settings.encoding !== info.encoding) {
+      this.update(info.id, { termType: settings.termType, encoding: settings.encoding });
+    }
+    // 二次验证的弹框：这次连接结束（连上、失败、超时、标签关掉）时跟着关掉
+    const asking = new AbortController();
+    connecting.signal.addEventListener('abort', () => asking.abort(), { once: true });
+    let verifyCancelled = false;
     const opts: ConnectOptions = {
       host: entry.options.host,
       port: entry.options.port,
@@ -733,6 +777,13 @@ export class SessionManager {
       rows: term.rows,
       knownHosts: withTrustOnce(knownHosts, trustOnce),
       signal: connecting.signal,
+      ...settings,
+      onKeyboardInteractive: async (req) => {
+        if (!current() || asking.signal.aborted) return null;
+        const answers = await this.keyboardInteractivePrompt(info, cleanRequest(req), asking.signal).catch(() => null);
+        if (answers === null && !asking.signal.aborted) verifyCancelled = true;
+        return current() ? answers : null;
+      },
     };
     const acks = new AckBatcher();
     // 重连可能换了服务器（齿轮里改过），登录 shell 的主机名、目录来源重新认
@@ -785,18 +836,32 @@ export class SessionManager {
         void this.resolveHostKey(entry, err.problem);
         return;
       }
-      const message = errorMessage(err);
-      if (isAuthFailure(message)) {
-        if (isBlankPassword(entry.options.auth) && !entry.passwordAsked) {
-          void this.askPassword(entry, trustOnce);
-          return;
-        }
-        // 输过的密码不对：不留着重连时再用，下次重连（没存密码时）重新问
-        if (entry.options.auth.type === 'password') entry.options = { ...entry.options, auth: { type: 'password', password: '' } };
+      // 二次验证的弹框里点了取消：和密码框取消一样，是“未连接”
+      if (verifyCancelled) {
+        this.update(info.id, { status: 'closed', error: '连接已取消', cancelled: true });
+        term.write(`\r\n\x1b[90m[连接已取消]\x1b[0m\r\n${RECONNECT_HINT}`);
+        return;
       }
+      const message = errorMessage(err);
+      const { auth } = entry.options;
+      // 不带密码试过、服务器要密码（验证码答错不算）；私钥过了、服务器还要密码：问一次再重连
+      const askable = (needsPassword(message) && isBlankPassword(auth)) || (needsKeyPassword(message) && auth.type === 'key');
+      if (askable && !entry.passwordAsked) {
+        void this.askPassword(entry, trustOnce);
+        return;
+      }
+      // 输过的密码不对：不留着重连时再用，下次重连（没存密码时）重新问
+      if (isAuthFailure(message)) entry.options = { ...entry.options, auth: withoutPassword(auth) };
       this.update(info.id, { status: 'error', error: message });
       term.write(`\r\n\x1b[31m连接失败：${message}\x1b[0m\r\n${RECONNECT_HINT}`);
+    } finally {
+      asking.abort();
     }
+  }
+
+  /** 连接“高级”页里生效的设置。按会话的 serverId 去连接清单里取最新的；快速连接用默认值 */
+  private settingsFor(serverId: string | null): ConnectSettings {
+    return connectSettings(getServer(hostsStore.get(), serverId)?.advanced);
   }
 
   /** 主机密钥没通过：问用户，按决定记下密钥后重连，或者停在这里。问的时候标签保持“连接中” */
@@ -827,6 +892,7 @@ export class SessionManager {
   }
 
   /** 不带密码没连上，说明服务器要密码：问用户要，拿到后重连。问的时候标签保持“连接中”。
+   *  私钥认证时是私钥过了、服务器还要密码：密码放进私钥认证里，带着私钥和密码重连。
    *  `trustOnce` 原样带回重连，免得“只接受本次”的主机密钥再问一遍 */
   private async askPassword(entry: Entry, trustOnce = ''): Promise<void> {
     const { term, info } = entry;
@@ -838,7 +904,8 @@ export class SessionManager {
       term.write(`\r\n\x1b[90m[连接已取消]\x1b[0m\r\n${RECONNECT_HINT}`);
       return;
     }
-    entry.options = { ...entry.options, auth: { type: 'password', password } };
+    const { auth } = entry.options;
+    entry.options = { ...entry.options, auth: auth.type === 'key' ? { ...auth, password } : { type: 'password', password } };
     void this.connect(entry, trustOnce);
   }
 
@@ -899,6 +966,28 @@ export class SessionManager {
 
   private emit(): void {
     for (const listener of this.listeners) listener();
+  }
+
+  /**
+   * 复制会话：新开一个会话标签再连一次。fresh 是连接管理器里的设置（界面重新凑好的认证信息），
+   * 不给就照原会话这次的连接参数（快速连接没处可查）。新标签放在原会话的组（会话标签和它的信息页）右边；
+   * 原会话已经关掉时 fresh 照样能开，放在最后
+   */
+  duplicateSession(sessionId: string, fresh?: OpenSessionOptions): string | null {
+    const options = fresh ?? this.entries.get(sessionId)?.options;
+    if (!options) return null;
+    const id = this.openSession(options);
+    const tabs = this.snapshot.tabs.filter((t) => t.id !== id);
+    const tab = this.snapshot.tabs.find((t) => t.id === id);
+    let last = -1;
+    tabs.forEach((t, i) => {
+      if (t.session?.id === sessionId) last = i;
+    });
+    if (tab && last >= 0 && last < tabs.length - 1) {
+      this.snapshot = { ...this.snapshot, tabs: [...tabs.slice(0, last + 1), tab, ...tabs.slice(last + 1)] };
+      this.emit();
+    }
+    return id;
   }
 }
 

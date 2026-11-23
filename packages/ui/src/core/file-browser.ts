@@ -1,8 +1,15 @@
-import type { FileEntry, PermScope, SshSession } from '../types';
+import type { DownloadDirResult, FileEntry, PermScope, SshSession } from '../types';
 import { ancestors, basename, joinPath, normalizePath, parentPath } from './paths';
 import { emptySelection, pruneSelection, type Selection } from './selection';
 import { Store } from './store';
-import { localLocation, recordUntransferred, trackTransfer } from './transfers-store';
+import {
+  isTransferCancelled,
+  localLocation,
+  queueTransfers,
+  recordUntransferred,
+  type QueueEntry,
+  type QueuedTransfer,
+} from './transfers-store';
 import { foldersToCreate, type UploadItem } from './upload-items';
 
 /** 左侧目录树的节点。children 为 null 表示还没加载过 */
@@ -308,6 +315,7 @@ export class FileBrowser {
 
   /**
    * 上传到 dest：先按层建好文件夹（已经有的直接用），再一个个传文件。
+   * 文件先全部登记成排队中，传之前、传的途中都能取消；取消的不算失败。
    * 同名的覆不覆盖由调用方先问好（core/upload-items.ts 的 findClashes）
    */
   async upload(dest: string, items: readonly UploadItem[]): Promise<void> {
@@ -324,25 +332,43 @@ export class FileBrowser {
       }
     }
     const files = items.flatMap(({ path, file }) => (file ? [{ rel: path, file }] : []));
+    const jobs = queueTransfers(
+      'up',
+      files.map(({ rel, file }) => ({ name: file.name, route: `本机 → ${parentPath(at(rel)) ?? dest}`, total: file.size })),
+    );
     for (const [i, { rel, file }] of files.entries()) {
-      const dir = parentPath(at(rel)) ?? dest;
       try {
-        await trackTransfer('up', file.name, `本机 → ${dir}`, file.size, (onProgress) =>
-          this.session.upload(at(rel), file, onProgress),
-        );
+        await jobs[i]!.run((onProgress, signal) => this.session.upload(at(rel), file, onProgress, signal));
       } catch (err) {
+        if (isTransferCancelled(err)) continue;
         this.patch({ opError: `上传「${rel}」失败：${errorText(err)}` });
-        const rest = files.slice(i + 1);
-        if (rest.length > 0 && (await this.sessionGone())) {
-          recordUntransferred('up', rest.length, `本机 → ${dest}`, rest.reduce((n, x) => n + x.file.size, 0));
-          return;
-        }
+        const rest = files.slice(i + 1).map((x, k) => ({ job: jobs[i + 1 + k]!, size: x.file.size }));
+        if (await this.giveUpIfGone('up', `本机 → ${dest}`, rest)) return;
       }
     }
     this.refreshIfUnder(dest);
     // 传进了别的目录（拖到左边树上）：树上那一层已经展开过的话，把新文件夹补上
     const node = findNode(this.store.get().root, dest);
     if (dest !== this.store.get().cwd && node?.children && foldersToCreate(items).length > 0) void this.loadChildren(dest);
+  }
+
+  /**
+   * 一项失败后看会话还在不在：断开了的话，剩下还在排队的不再逐个去试（每个都会失败一次，
+   * 传几千个文件的文件夹时会刷出几千条），从列表里拿掉，合成一条「其余 N 项」的记录。
+   * 返回是否断开了；剩下的都已取消、或者没有剩下的时不去查，返回 false
+   */
+  private async giveUpIfGone(
+    dir: 'up' | 'down',
+    route: string,
+    rest: readonly { job: QueuedTransfer; size: number }[],
+  ): Promise<boolean> {
+    if (!rest.some(({ job }) => !job.cancelled)) return false;
+    if (!(await this.sessionGone())) return false;
+    // 查的这一会儿里用户又取消了的，照常显示「已取消」
+    const left = rest.filter(({ job }) => !job.cancelled);
+    for (const { job } of left) job.drop();
+    if (left.length > 0) recordUntransferred(dir, left.length, route, left.reduce((n, r) => n + r.size, 0));
+    return true;
   }
 
   /** 建文件夹；已经有同名的文件夹时直接用 */
@@ -382,39 +408,48 @@ export class FileBrowser {
     return !!this.session.packDownload;
   }
 
-  /** 一个个下载；会话断开后剩下的不再逐个去试，合成一条记录 */
+  /** 下载一项登记到传输列表时的样子：下载文件夹先要统计，不知道总大小 */
+  private downloadEntry(dir: string, entry: FileEntry): QueueEntry {
+    const folder = entry.kind === 'dir' && !!this.session.downloadDir;
+    return { name: entry.name, route: `${dir} → 本机`, total: folder ? 0 : entry.size, waiting: folder ? '正在统计文件…' : null };
+  }
+
+  /** 一个个下载，先全部登记成排队中；会话断开后剩下的不再逐个去试，合成一条记录 */
   async downloadMany(dir: string, list: readonly FileEntry[]): Promise<void> {
+    const jobs = queueTransfers(
+      'down',
+      list.map((e) => this.downloadEntry(dir, e)),
+    );
     for (const [i, entry] of list.entries()) {
-      if (await this.download(dir, entry)) continue;
-      const rest = list.slice(i + 1);
-      if (rest.length > 0 && (await this.sessionGone())) {
-        const size = rest.reduce((n, e) => n + (e.kind === 'dir' ? 0 : e.size), 0);
-        recordUntransferred('down', rest.length, `${dir} → 本机`, size);
-        return;
-      }
+      if ((await this.runDownload(dir, entry, jobs[i]!)) !== 'failed') continue;
+      const rest = list.slice(i + 1).map((e, k) => ({ job: jobs[i + 1 + k]!, size: e.kind === 'dir' ? 0 : e.size }));
+      if (await this.giveUpIfGone('down', `${dir} → 本机`, rest)) return;
     }
   }
 
-  /** 下载到本机，传输记录里写上实际存到哪（重名时后端会加序号）。返回是否成功 */
+  /** 下载到本机，传输记录里写上实际存到哪（重名时后端会加序号）。返回是否下载成功，取消了的算没成功 */
   async download(dir: string, entry: FileEntry): Promise<boolean> {
+    const [job] = queueTransfers('down', [this.downloadEntry(dir, entry)]);
+    return (await this.runDownload(dir, entry, job!)) === 'done';
+  }
+
+  private async runDownload(dir: string, entry: FileEntry, job: QueuedTransfer): Promise<'done' | 'cancelled' | 'failed'> {
     const path = joinPath(dir, entry.name);
-    const dirDownload = entry.kind === 'dir' ? this.session.downloadDir?.bind(this.session) : undefined;
-    const route = `${dir} → 本机`;
+    const downloadDir = entry.kind === 'dir' ? this.session.downloadDir?.bind(this.session) : undefined;
     try {
-      if (dirDownload) {
-        await trackTransfer('down', entry.name, route, 0, (onProgress) => dirDownload(path, onProgress), {
-          waiting: '正在统计文件…',
-          savedTo: localLocation,
+      if (downloadDir) {
+        await job.run((onProgress, signal) => downloadDir(path, onProgress, signal), {
+          savedTo: (r: DownloadDirResult) => localLocation(r.path),
+          renamed: (r) => r.renamed,
         });
       } else {
-        await trackTransfer('down', entry.name, route, entry.size, (onProgress) => this.session.download(path, onProgress), {
-          savedTo: localLocation,
-        });
+        await job.run((onProgress, signal) => this.session.download(path, onProgress, signal), { savedTo: localLocation });
       }
-      return true;
+      return 'done';
     } catch (err) {
+      if (isTransferCancelled(err)) return 'cancelled';
       this.patch({ opError: `下载「${entry.name}」失败：${errorText(err)}` });
-      return false;
+      return 'failed';
     }
   }
 
@@ -425,13 +460,14 @@ export class FileBrowser {
     if (!pack || !first) return;
     const label = list.length === 1 ? `${first.name}（打包）` : `${first.name} 等 ${list.length} 项（打包）`;
     const names = list.map((e) => e.name);
+    const [job] = queueTransfers('down', [{ name: label, route: `${dir} → 本机`, total: 0, waiting: '正在服务器上打包…' }]);
     try {
-      await trackTransfer('down', label, `${dir} → 本机`, 0, (onProgress) => pack(dir, names, onProgress), {
-        waiting: '正在服务器上打包…',
+      await job!.run((onProgress, signal) => pack(dir, names, onProgress, signal), {
         savedTo: packedLocation,
+        revealPath: (paths) => (paths[0] === undefined ? null : localLocation(paths[0])),
       });
     } catch (err) {
-      this.patch({ opError: `打包传输失败：${errorText(err)}` });
+      if (!isTransferCancelled(err)) this.patch({ opError: `打包传输失败：${errorText(err)}` });
     }
   }
 

@@ -3,8 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use evershell_desktop_lib::session::{ConnectParams, Error, SessionManager};
-use ssh_core::{Auth, HostKeyProblem, MonitorDetail, OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, ShellEvent, known_hosts};
+use evershell_desktop_lib::session::{ConnectParams, Error, SessionManager, SessionOptions};
+use ssh_core::{
+    Auth, Charset, HostKeyProblem, MonitorDetail, OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, ShellEvent, known_hosts,
+};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 /// 一直读，直到累计输出里出现 `needle`
@@ -46,6 +48,7 @@ async fn real_openssh_through_session_manager() {
         cols: 80,
         rows: 24,
         known_hosts,
+        options: Default::default(),
     };
 
     // 没记过这台服务器：连接在认证之前停下，带回服务器的指纹
@@ -159,6 +162,45 @@ async fn real_openssh_through_session_manager() {
     assert!(matches!(manager.system_info(&id).await, Err(Error::NotFound)));
 }
 
+/// 连接“高级”页的设置经会话管理层到了服务器：TERM 按设置发出；GBK 时服务器的输出转成 UTF-8，
+/// 键盘输入转成 GBK 再发
+#[tokio::test(flavor = "multi_thread")]
+async fn advanced_settings_reach_the_server() {
+    let Some(mut params) = e2e_params().await else { return };
+    params.options = SessionOptions {
+        keepalive_secs: Some(0),
+        term: Some("vt100".into()),
+        charset: Charset::Gbk,
+        on_question: None,
+    };
+    let manager = SessionManager::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let id = manager
+        .connect(params, move |ev| {
+            let _ = tx.send(ev);
+        })
+        .await
+        .unwrap()
+        .id;
+
+    // 「你好」的 GBK 是 C4 E3 BA C3（八进制 304 343 272 303）
+    manager.write(&id, b"printf 'T=%s G=\\304\\343\\272\\303\\n' \"$TERM\"\r".to_vec()).unwrap();
+    read_until(&mut rx, "T=vt100 G=你好").await;
+
+    // od 从终端读字节：界面写的是 UTF-8，服务器收到的应是 GBK
+    manager.write(&id, b"od -An -tx1 | tr -s ' '\r".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    manager.write(&id, "你好\r\x04".as_bytes().to_vec()).unwrap();
+    read_until(&mut rx, "c4 e3 ba c3").await;
+    manager.close(&id).unwrap();
+
+    // 不认识的终端类型在连接之前就拦下
+    let Some(mut params) = e2e_params().await else { return };
+    params.options.term = Some("xterm\r\nevil".into());
+    let err = manager.connect(params, |_| {}).await.err().unwrap();
+    assert!(err.to_string().starts_with("不支持的终端类型"), "{err}");
+}
+
 /// 连不上的地址要把 ssh-core 的中文错误原样带出来
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_refused_reports_chinese_error() {
@@ -174,6 +216,7 @@ async fn connect_refused_reports_chinese_error() {
         cols: 80,
         rows: 24,
         known_hosts: String::new(),
+        options: Default::default(),
     };
     let err = manager.connect(params, |_| {}).await.err().unwrap();
     assert!(matches!(err, Error::Ssh(ssh_core::Error::Io(_))), "{err}");
@@ -199,6 +242,7 @@ async fn e2e_params() -> Option<ConnectParams> {
         cols: 80,
         rows: 24,
         known_hosts: String::new(),
+        options: Default::default(),
     };
     let probe = ConnectParams { auth: Auth::Password(String::new()), ..clone_params(&params) };
     match SessionManager::new().connect(probe, |_| {}).await {
@@ -220,6 +264,7 @@ fn clone_params(p: &ConnectParams) -> ConnectParams {
         cols: p.cols,
         rows: p.rows,
         known_hosts: p.known_hosts.clone(),
+        options: Default::default(),
     }
 }
 
@@ -335,6 +380,7 @@ async fn connect_can_be_cancelled() {
         cols: 80,
         rows: 24,
         known_hosts: String::new(),
+        options: Default::default(),
     };
 
     let manager = std::sync::Arc::new(SessionManager::new());
@@ -403,6 +449,43 @@ async fn chunked_upload_streams_and_abort_keeps_original() {
         Ok(()) => uploads.finish(up).await.err().unwrap(),
     };
     assert!(err.contains("目录"), "{err}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 取消下载：写入端报错，下载马上停下、服务器上的文件句柄照常关掉，同一个 SFTP 会话接着能用
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_download_stops_and_session_keeps_working() {
+    use evershell_desktop_lib::transfer::{CANCEL_GRACE, CancelToken, CancelWriter, until_cancelled};
+
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let id = manager.connect(params, |_| {}).await.unwrap().id;
+    let sftp = manager.connection(&id).unwrap().sftp().await.unwrap();
+    let dir = std::env::temp_dir().join(format!("evershell-cancel-dl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.bin");
+    let data: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&file, &data).unwrap();
+    let remote = file.to_str().unwrap().to_string();
+
+    // 一开始报进度时就取消：第一块都写不进去
+    let token = CancelToken::default();
+    let mut out = CancelWriter::new(Vec::new(), token.clone());
+    let started = Instant::now();
+    let t = token.clone();
+    let got = until_cancelled(&token, sftp.download(&remote, &mut out, move |_| t.cancel()), CANCEL_GRACE).await;
+    assert!(got.is_none(), "取消了应返回 None");
+    assert!(started.elapsed() < Duration::from_secs(2), "写入端报错后应马上停下");
+    assert!(out.into_inner().is_empty());
+
+    // 同一个会话接着下载，内容完整
+    let mut buf = Vec::new();
+    let n = sftp.download(&remote, &mut buf, |_| {}).await.unwrap();
+    assert_eq!(n, data.len() as u64);
+    assert_eq!(buf, data);
 
     std::fs::remove_dir_all(&dir).unwrap();
     manager.close(&id).unwrap();

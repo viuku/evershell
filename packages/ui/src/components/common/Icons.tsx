@@ -293,3 +293,12 @@ export const GlobeIcon = (p: P) => (
     <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9s1.3-6.4 3.8-9" />
   </Svg>
 );
+
+/** 横排三个点：「更多操作」 */
+export const MoreIcon = (p: P) => (
+  <Svg stroke="none" fill="currentColor" {...p}>
+    <circle cx="5.5" cy="12" r="1.9" />
+    <circle cx="12" cy="12" r="1.9" />
+    <circle cx="18.5" cy="12" r="1.9" />
+  </Svg>
+);

@@ -3,17 +3,20 @@
 #![cfg(target_arch = "wasm32")]
 
 use std::cell::{Cell, RefCell};
+use std::io;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use js_sys::{Function, Uint8Array};
 use serde::Serialize;
 use ssh_core::{
-    Auth, ConnectConfig, Connection, HostKeyCheck, MonitorDetail, MonitorHandle, OutputAck, PermScope, Sftp,
-    ShellEvent, TransferProgress,
+    Auth, Charset, ConnectConfig, Connection, HostKeyCheck, KbdAnswers, KbdRequest, MonitorDetail, MonitorHandle,
+    OutputAck, PermScope, Prompter, Sftp, ShellEvent, TransferProgress,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -44,7 +47,13 @@ impl WebSession {
     /// 中转握手限时 [`RELAY_TIMEOUT`]，SSH 握手、认证的时限见 `ssh_core::ConnectConfig`。
     /// `on_data(bytes)` 收到的输出显示完要调 [`WebSession::ack`] 回执；`on_exit(code, reason)` 见 ShellEvent::Exit。
     /// `host`、`port` 是 SSH 服务器（查 known_hosts 用），`known_hosts` 是 OpenSSH 格式的指纹记录。
-    /// 指纹没通过时抛出 `{ kind: 'hostKey', problem }`（problem 见 types.ts 的 HostKeyProblem），其它错误抛 Error
+    /// 指纹没通过时抛出 `{ kind: 'hostKey', problem }`（problem 见 types.ts 的 HostKeyProblem），其它错误抛 Error。
+    ///
+    /// 后面几个可以不给（docs/specs/advanced-options.md）：`term` 是 TERM（只接受 ssh_core::TERM_TYPES 里的），
+    /// `encoding` 是服务器的字符编码（UTF-8、GBK、Big5），`keepalive_secs` 是心跳间隔（0 不发）。
+    /// `on_keyboard_interactive(request)` 在键盘交互认证（二次验证）要问用户时调，request 见 types.ts 的
+    /// KeyboardInteractiveRequest，返回 Promise：字符串数组是回答，null、别的值或者出错都算取消
+    /// （docs/specs/keyboard-interactive.md）
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         relay_url: String,
@@ -59,15 +68,39 @@ impl WebSession {
         rows: u32,
         on_data: Function,
         on_exit: Function,
+        term: Option<String>,
+        encoding: Option<String>,
+        keepalive_secs: Option<u32>,
+        on_keyboard_interactive: Option<Function>,
     ) -> Result<WebSession, JsValue> {
         console_error_panic_hook::set_once();
 
+        let term = ssh_core::term_type(term.as_deref().unwrap_or(ssh_core::TERM_TYPES[0])).map_err(js_err)?;
+        let charset = match encoding.as_deref() {
+            None => Charset::Utf8,
+            Some(label) => Charset::from_label(label)
+                .ok_or_else(|| JsError::new(&format!("不支持的字符编码：{}", ssh_core::untrusted(label, 40))))?,
+        };
         let stream = open_relay(&relay_url).await?;
         let auth = match private_key {
             Some(pem) => Auth::PrivateKey { pem, passphrase, password },
             None => Auth::Password(password.unwrap_or_default()),
         };
-        let cfg = ConnectConfig::new(HostKeyCheck::KnownHosts { host, port, known_hosts });
+        let mut cfg = ConnectConfig::new(HostKeyCheck::KnownHosts { host, port, known_hosts });
+        if let Some(secs) = keepalive_secs {
+            cfg.set_keepalive_secs(secs);
+        }
+        if let Some(ask) = on_keyboard_interactive {
+            // JS 函数不能跨线程，放在本地任务里调；连接结束（cfg 丢掉）后通道关闭，任务跟着结束
+            let (prompter, mut questions) = Prompter::new();
+            cfg.prompter = Some(prompter);
+            spawn_local(async move {
+                while let Some(q) = questions.recv().await {
+                    let answers = ask_js(&ask, &q.request).await;
+                    let _ = q.reply.send(answers);
+                }
+            });
+        }
         let conn = match Connection::connect(stream, &user, auth, &cfg).await {
             Ok(c) => Arc::new(c),
             Err(ssh_core::Error::HostKey(problem)) => {
@@ -80,9 +113,10 @@ impl WebSession {
             }
             Err(e) => return Err(js_err(e).into()),
         };
+        drop(cfg);
         let fingerprint = conn.host_key_fingerprint().map(str::to_owned);
         let (shell, mut events) = conn
-            .open_shell("xterm-256color", cols, rows)
+            .open_shell_with(term, charset, cols, rows)
             .await
             .map_err(js_err)?;
         let output = shell.output_ack();
@@ -260,32 +294,77 @@ impl WebSession {
             .map_err(js_err)
     }
 
-    /// `on_progress` 每次收到 `{ done, total }`
+    /// `on_progress` 每次收到 `{ done, total }`。`cancelled()` 返回 true 时停下：
+    /// 服务器上写了一半的临时文件删掉，原来的同名文件不动（ssh-core 的 upload）
     pub async fn upload(
         &self,
         path: String,
         data: Vec<u8>,
         on_progress: Option<Function>,
+        cancelled: Option<Function>,
     ) -> Result<(), JsError> {
         let sftp = self.sftp().await?;
         let total = data.len() as u64;
-        sftp.upload(&path, &data[..], total, |p| report(&on_progress, p))
+        let src = Stoppable { inner: &data[..], cancelled: &cancelled, what: "上传已取消" };
+        sftp.upload(&path, src, total, |p| report(&on_progress, p))
             .await
             .map_err(js_err)
     }
 
-    /// 返回文件内容（Uint8Array）
+    /// 返回文件内容（Uint8Array）。`cancelled()` 返回 true 时停下，服务器上的文件句柄照常关掉
     pub async fn download(
         &self,
         path: String,
         on_progress: Option<Function>,
+        cancelled: Option<Function>,
     ) -> Result<Vec<u8>, JsError> {
         let sftp = self.sftp().await?;
         let mut buf = Vec::new();
-        sftp.download(&path, &mut buf, |p| report(&on_progress, p))
+        let dest = Stoppable { inner: &mut buf, cancelled: &cancelled, what: "下载已取消" };
+        sftp.download(&path, dest, |p| report(&on_progress, p))
             .await
             .map_err(js_err)?;
         Ok(buf)
+    }
+}
+
+/// 每读写一块之前问一下 JS 要不要停（`cancelled()` 返回真值）。停了就报错，ssh-core 随之收尾
+struct Stoppable<'a, T> {
+    inner: T,
+    cancelled: &'a Option<Function>,
+    what: &'static str,
+}
+
+impl<T> Stoppable<'_, T> {
+    fn check(&self) -> io::Result<()> {
+        let stop = self
+            .cancelled
+            .as_ref()
+            .and_then(|f| f.call0(&JsValue::NULL).ok())
+            .is_some_and(|v| v.is_truthy());
+        if stop { Err(io::Error::other(self.what)) } else { Ok(()) }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Stoppable<'_, T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.check()?;
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Stoppable<'_, T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.check()?;
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -293,6 +372,17 @@ impl WebSession {
     async fn sftp(&self) -> Result<Sftp, JsError> {
         self.conn.sftp().await.map_err(js_err)
     }
+}
+
+/// 调界面给的函数问用户，等它返回的 Promise。不是字符串数组（null、取消）、出错都算取消
+async fn ask_js(ask: &Function, request: &KbdRequest) -> Option<KbdAnswers> {
+    let request = to_js(request).ok()?;
+    let returned = ask.call1(&JsValue::NULL, &request).ok()?;
+    let value = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&returned)).await.ok()?;
+    let list = value.dyn_into::<js_sys::Array>().ok()?;
+    // 先整个包成 KbdAnswers：中途发现不是字符串而放弃时，已经取出来的也会清零
+    let answers = KbdAnswers::new(list.iter().map(|v| v.as_string().unwrap_or_default()).collect());
+    list.iter().all(|v| v.is_string()).then_some(answers)
 }
 
 fn report(on_progress: &Option<Function>, p: TransferProgress) {

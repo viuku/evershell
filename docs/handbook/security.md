@@ -45,7 +45,7 @@ EverShell 保管的是能登录别人服务器的东西，安全排在所有原�
 3. **服务器给的一切都是不可信输入**：
    - SFTP 文件名拼本机路径时，在 Rust 端规范化，并确认结果还在目标目录里（防路径穿越）；
    - 远程路径、文件名不拼进 shell 命令；非拼不可时走 `crates/ssh-core/src/remote_cmd.rs`：exec 只发 `sh -s`，脚本从标准输入交给 sh，参数按 sh 的规则加引号。不能把加了引号的参数直接拼进 exec 的命令，那是登录 shell 解析的，fish、csh 的引号规则不一样（[file-ops.md](../specs/file-ops.md#安全)）；
-   - 服务器给的文字显示给用户、写进日志前先清掉控制字符（`ssh_core::untrusted`，日志里用 `{:?}`）；
+   - 服务器给的文字显示给用户、写进日志前先清掉控制字符（`ssh_core::untrusted`，日志里用 `{:?}`）；二次验证的提示要原样给人读，用 `text::untrusted_multiline` 删掉控制字符、保留换行，界面再清一遍、只当纯文本显示；用户输入的验证码不保存、不进日志，Rust 里用完清零（[keyboard-interactive.md](../specs/keyboard-interactive.md#安全)）；
    - 终端里的链接只自动处理 http / https，其他协议要用户确认；
    - 剪贴板转义序列（OSC 52）只允许写、不允许读，或者每次问用户。
 4. **导入只认白名单字段**，导入的快捷命令、启动命令这类“会执行的东西”要用户确认。

@@ -6,6 +6,8 @@
 //! 一条 [`Connection`] 完成握手和认证后，可以在上面打开交互 shell、执行命令、
 //! 开 SFTP 会话和监控采样，它们各自走独立的 SSH channel，互不干扰。
 
+mod auth;
+mod charset;
 mod flow;
 pub mod keys;
 pub mod known_hosts;
@@ -20,14 +22,16 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, DisconnectReason, Handle, Msg};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, MethodKind, MethodSet, Preferred};
+use russh::client::{self, DisconnectReason, Handle, Msg};
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, Preferred};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
+pub use auth::{KbdAnswers, KbdPrompt, KbdQuestion, KbdRequest, Prompter};
+pub use charset::{Charset, OutputDecoder};
 pub use flow::{OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, OutputAck};
 pub use known_hosts::{HostKey, KnownEntry};
 pub use monitor::{
@@ -51,10 +55,17 @@ pub enum Error {
     /// （packages/ui/src/core/connect.ts 的 isAuthFailure，没存密码时据此弹框要密码），改开头要一起改
     #[error("认证失败：{0}")]
     AuthFailed(AuthFailure),
-    /// 服务器不接受这种认证方式，或者通过一种以后还要求别的方式（多重认证）。
+    /// 服务器不接受这种认证方式，或者通过一种以后还要求我们给不了的方式（多重认证）。
     /// 文字不以「认证失败」开头：再问一遍密码也没用
     #[error("{0}")]
     AuthUnsupported(String),
+    /// 私钥通过了，服务器还要密码，连接没带密码。界面按这句文字认出来（packages/ui/src/core/connect.ts 的
+    /// needsKeyPassword），问一次密码再带着私钥和密码重连，改文字要一起改
+    #[error("私钥已通过验证，服务器还要求输入密码")]
+    KeyNeedsPassword,
+    /// 键盘交互认证（二次验证）时用户点了取消，连接中止
+    #[error("已取消验证")]
+    AuthCancelled,
     /// 服务器指纹没通过校验，连接在发送密码之前就停下了。界面据此弹确认框或警告
     #[error("{0}")]
     HostKey(Box<HostKeyProblem>),
@@ -77,9 +88,13 @@ pub enum AuthFailure {
     Password,
     #[error("服务器不接受该私钥，或用户名不正确")]
     Key,
-    /// 没给密码（不带密码试过了），服务器要密码
+    /// 没给密码（不带密码试过了），服务器要密码。界面只在这一种时弹框要密码
+    /// （packages/ui/src/core/connect.ts 的 needsPassword），改文字要一起改
     #[error("服务器要求输入密码")]
     PasswordRequired,
+    /// 键盘交互认证里用户输入的验证信息（验证码之类）服务器没接受
+    #[error("验证信息不正确")]
+    Verification,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -176,8 +191,27 @@ pub struct ConnectConfig {
     /// 从收发版本信息到密钥交换完成最多等多久。端口通、对方却不回 SSH 版本信息时（不是 SSH 服务、被中间设备拦了）
     /// 不设就会一直停在「正在连接」
     pub handshake_timeout: Duration,
-    /// 认证（含不带密码先问一次）最多等多久
+    /// 认证（含不带密码先问一次）最多等服务器多久；等用户输入验证码的时间不算在内
     pub auth_timeout: Duration,
+    /// 键盘交互认证（二次验证）要问用户时经它交给界面；None 时遇到要人回答的提问就报错
+    pub prompter: Option<Prompter>,
+    /// 每次问用户最多等多久，到时中止连接
+    pub prompt_timeout: Duration,
+}
+
+/// 心跳间隔的上限。浏览器的定时器超过约 24.8 天会立刻触发，一小时已经足够
+pub const MAX_KEEPALIVE_SECS: u32 = 3600;
+
+/// 连接“高级”页能选的终端类型。TERM 原样发给服务器，只接受这几种
+pub const TERM_TYPES: [&str; 3] = ["xterm-256color", "xterm", "vt100"];
+
+/// 不在 [`TERM_TYPES`] 里的报错
+pub fn term_type(name: &str) -> Result<&'static str> {
+    TERM_TYPES
+        .iter()
+        .copied()
+        .find(|t| *t == name)
+        .ok_or_else(|| Error::Connect(format!("不支持的终端类型：{}", text::untrusted(name, 40))))
 }
 
 impl ConnectConfig {
@@ -191,7 +225,14 @@ impl ConnectConfig {
             keepalive_max: 3,
             handshake_timeout: Duration::from_secs(20),
             auth_timeout: Duration::from_secs(30),
+            prompter: None,
+            prompt_timeout: Duration::from_secs(120),
         }
+    }
+
+    /// 连接“高级”页的心跳间隔：0 表示不发心跳，超过 [`MAX_KEEPALIVE_SECS`] 的按上限。判断断线的次数不变
+    pub fn set_keepalive_secs(&mut self, secs: u32) {
+        self.keepalive_interval = (secs > 0).then(|| Duration::from_secs(secs.min(MAX_KEEPALIVE_SECS).into()));
     }
 
     /// 从服务器最后一次有动静到判定断线大约多久
@@ -322,7 +363,8 @@ impl Connection {
     /// 在给定的字节流上完成 SSH 握手、指纹校验和认证。
     /// 指纹没通过时在发送密码之前就返回 [`Error::HostKey`]。
     ///
-    /// 握手限时 [`ConnectConfig::handshake_timeout`]、认证限时 [`ConnectConfig::auth_timeout`]。
+    /// 握手限时 [`ConnectConfig::handshake_timeout`]、认证限时 [`ConnectConfig::auth_timeout`]
+    /// （等用户输入验证码的时间另算，见 [`ConnectConfig::prompt_timeout`]）。
     /// 超时、出错或者这个 future 被中途丢掉（取消连接）时，russh 在后台的会话任务一起结束，不残留
     pub async fn connect<S>(stream: S, user: &str, auth: Auth, cfg: &ConnectConfig) -> Result<Self>
     where
@@ -360,12 +402,7 @@ impl Connection {
                 )));
             }
         };
-        match timeout(cfg.auth_timeout, authenticate(&mut handle, user, &auth)).await {
-            Some(result) => result?,
-            None => {
-                return Err(Error::Connect(format!("服务器在 {} 秒内未完成登录认证", cfg.auth_timeout.as_secs())));
-            }
-        }
+        auth::authenticate(&mut handle, user, &auth, cfg).await?;
         drop(auth);
         guard.disarm();
 
@@ -393,6 +430,18 @@ impl Connection {
         cols: u32,
         rows: u32,
     ) -> Result<(Shell, mpsc::UnboundedReceiver<ShellEvent>)> {
+        self.open_shell_with(term, Charset::Utf8, cols, rows).await
+    }
+
+    /// 同 [`Self::open_shell`]，服务器用 `charset` 编码（连接“高级”页的字符编码）：输出转成 UTF-8 再送出，
+    /// [`Shell::write`] 写进来的 UTF-8 转成 `charset` 再发。回执按送出的（转换后的）字节数算
+    pub async fn open_shell_with(
+        &self,
+        term: &str,
+        charset: Charset,
+        cols: u32,
+        rows: u32,
+    ) -> Result<(Shell, mpsc::UnboundedReceiver<ShellEvent>)> {
         let channel = self.handle.channel_open_session().await?;
         channel
             .request_pty(false, term, cols, rows, 0, 0, &[])
@@ -407,6 +456,14 @@ impl Connection {
         let close_reason = self.close_reason.clone();
         spawn(async move {
             let mut exit_status = None;
+            // 按字节流解码：一个字被拆在两块数据里时，前半截留到下一块
+            let mut decoder = charset.decoder();
+            let send = |bytes: Vec<u8>| {
+                if !bytes.is_empty() {
+                    flow.sent(bytes.len());
+                    let _ = tx.send(ShellEvent::Data(bytes));
+                }
+            };
             loop {
                 tokio::select! {
                     _ = flow.wait_room() => {}
@@ -416,19 +473,19 @@ impl Connection {
                 let Some(msg) = reader.wait().await else { break };
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        flow.sent(data.len());
-                        let _ = tx.send(ShellEvent::Data(data.to_vec()));
+                        send(decoder.decode(&data).into_owned());
                     }
                     ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
                     _ => {}
                 }
             }
+            send(decoder.finish());
             // 连接断掉时 russh 先记下原因再关 channel，走到这里原因已经在了
             let reason = close_reason.lock().unwrap().clone();
             let _ = tx.send(ShellEvent::Exit { code: exit_status, reason });
         });
 
-        Ok((Shell { writer, ack }, rx))
+        Ok((Shell { writer, ack, charset }, rx))
     }
 
     /// 执行一条命令（不分配 PTY），等它结束后返回全部输出和退出码。命令交给登录 shell 解析，
@@ -562,6 +619,7 @@ impl Connection {
 pub struct Shell {
     writer: ChannelWriteHalf<Msg>,
     ack: OutputAck,
+    charset: Charset,
 }
 
 impl Shell {
@@ -570,8 +628,9 @@ impl Shell {
         self.ack.clone()
     }
 
+    /// 写一段输入。服务器不是 UTF-8 时，`data` 要是一段完整的 UTF-8 文字（见 [`Charset::encode_input`]）
     pub async fn write(&self, data: &[u8]) -> Result<()> {
-        self.writer.data(data).await?;
+        self.writer.data(&*self.charset.encode_input(data)).await?;
         Ok(())
     }
 
@@ -585,106 +644,6 @@ impl Shell {
         self.writer.close().await?;
         Ok(())
     }
-}
-
-/// 服务器在 none 那一步给的可用方式里有没有 `m`。没给（空列表）时当作不知道，照样试
-fn accepts(allowed: &MethodSet, m: MethodKind) -> bool {
-    allowed.is_empty() || allowed.contains(&m)
-}
-
-/// 先用 none 方式（RFC 4252 5.2 节）问服务器要不要认证，OpenSSH 和 FinalShell 用的 JSch 都这么做。
-/// 不需要认证的服务器、没设密码的账号（OpenSSH 的 PermitEmptyPasswords、dropbear 的 -B）
-/// 在这一步就放行，密码和私钥都不用发出去。没放行时服务器会列出它接受哪些方式，
-/// 不接受我们这种的就直接说明，不白发一次密码
-async fn authenticate(handle: &mut Handle<Client>, user: &str, auth: &Auth) -> Result<()> {
-    let allowed = match handle.authenticate_none(user).await? {
-        AuthResult::Success => return Ok(()),
-        AuthResult::Failure { remaining_methods, .. } => remaining_methods,
-    };
-    match auth {
-        Auth::Password(password) => {
-            if !accepts(&allowed, MethodKind::Password) {
-                return Err(not_accepted(MethodKind::Password, &allowed));
-            }
-            // 空密码只靠上面的 none。真把空密码发给要密码的服务器，它的日志里会多一条密码错误，
-            // fail2ban 这类工具会算进封禁次数
-            if password.is_empty() {
-                return Err(Error::AuthFailed(AuthFailure::PasswordRequired));
-            }
-            let result = handle.authenticate_password(user, password.as_str()).await?;
-            finish(handle, result, MethodKind::Password)
-        }
-        Auth::PrivateKey { pem, passphrase, password } => {
-            if !accepts(&allowed, MethodKind::PublicKey) {
-                return Err(not_accepted(MethodKind::PublicKey, &allowed));
-            }
-            let key = keys::decode_for_login(pem, passphrase.as_deref()).map_err(Error::Key)?;
-            let hash = handle.best_supported_rsa_hash().await?.flatten();
-            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-            match handle.authenticate_publickey(user, key).await? {
-                // 私钥过了，服务器还要密码（AuthenticationMethods publickey,password）
-                AuthResult::Failure { partial_success: true, remaining_methods }
-                    if remaining_methods.contains(&MethodKind::Password) =>
-                {
-                    let Some(password) = password.as_deref().filter(|p| !p.is_empty()) else {
-                        return Err(Error::AuthUnsupported(
-                            "私钥已通过验证，服务器还要求密码认证，当前连接未提供密码".into(),
-                        ));
-                    };
-                    let result = handle.authenticate_password(user, password).await?;
-                    finish(handle, result, MethodKind::Password)
-                }
-                result => finish(handle, result, MethodKind::PublicKey),
-            }
-        }
-    }
-}
-
-/// 一次认证的结果变成 Result。`used` 是这次用的方式
-fn finish(handle: &Handle<Client>, result: AuthResult, used: MethodKind) -> Result<()> {
-    match result {
-        AuthResult::Success => Ok(()),
-        AuthResult::Failure { partial_success: true, remaining_methods } => Err(more_required(used, &remaining_methods)),
-        // 服务器在回答之前就断开时 russh 也报“失败”（可用方式为空），不能说成密码不对。
-        // 正常的失败回答总会列出还能用的方式，回完再断开（超过尝试次数）的照样算密码不对
-        AuthResult::Failure { remaining_methods, .. } if remaining_methods.is_empty() && handle.is_closed() => {
-            Err(Error::Connect("认证过程中连接已被服务器关闭".into()))
-        }
-        AuthResult::Failure { .. } if used == MethodKind::Password => Err(Error::AuthFailed(AuthFailure::Password)),
-        AuthResult::Failure { .. } => Err(Error::AuthFailed(AuthFailure::Key)),
-    }
-}
-
-/// 服务器列出的方式，去掉 none
-fn offered(set: &MethodSet) -> Vec<MethodKind> {
-    set.iter().copied().filter(|m| *m != MethodKind::None).collect()
-}
-
-fn names(methods: &[MethodKind], sep: &str) -> String {
-    methods.iter().map(|m| text::method_name(*m)).collect::<Vec<_>>().join(sep)
-}
-
-const KBD_ONLY: &str = "键盘交互认证（常用于二次验证），EverShell 暂不支持该认证方式";
-
-/// 服务器不接受 `tried` 这种方式
-fn not_accepted(tried: MethodKind, allowed: &MethodSet) -> Error {
-    let offered = offered(allowed);
-    if offered == [MethodKind::KeyboardInteractive] {
-        return Error::AuthUnsupported(format!("该服务器仅允许{KBD_ONLY}"));
-    }
-    let what = if tried == MethodKind::Password { "密码" } else { "私钥" };
-    let note = if offered.contains(&MethodKind::KeyboardInteractive) { "（EverShell 暂不支持键盘交互认证）" } else { "" };
-    Error::AuthUnsupported(format!("服务器不接受{what}登录，仅允许：{}{note}", names(&offered, "、")))
-}
-
-/// `used` 通过了，服务器还要别的（多重认证）
-fn more_required(used: MethodKind, remaining: &MethodSet) -> Error {
-    let done = if used == MethodKind::Password { "密码" } else { "私钥" };
-    let rest = offered(remaining);
-    if rest == [MethodKind::KeyboardInteractive] {
-        return Error::AuthUnsupported(format!("{done}已通过验证，服务器还要求{KBD_ONLY}"));
-    }
-    Error::AuthUnsupported(format!("{done}已通过验证，服务器还要求{}认证，EverShell 暂不支持这种多重认证", names(&rest, "或")))
 }
 
 /// `fut` 在 `d` 之内没完成就放弃它，返回 None。计时按平台走 tokio 或浏览器的定时器，网页端（ssh-wasm）也用它

@@ -37,6 +37,14 @@ export const selectedGroup = new Store<string | null>(null);
 export const lastSentSnippet = new Store<string | null>(null);
 
 /**
+ * 单击分类按钮做什么：没选中的切过去；已选中的（名字后面带「▾」）弹出「重命名分类…」「删除分类…」菜单。
+ * current 是现在显示的分类（currentGroup 的结果）。规格见 docs/specs/command-groups.md
+ */
+export function groupClickAction(group: string, current: string | null): 'select' | 'menu' {
+  return group === current ? 'menu' : 'select';
+}
+
+/**
  * 交给终端的文字：换行统一成回车（终端里回车才是“执行”），去掉首尾的空行。
  * 末尾的回车由 SessionManager.sendCommand / sendToAll 补，所以这里不带；不自动回车的命令就不补。
  */

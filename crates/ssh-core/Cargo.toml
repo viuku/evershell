@@ -19,6 +19,8 @@ thiserror = { workspace = true }
 log = { workspace = true }
 # 密码、私钥用完清零；russh 本来就依赖它，不多拉新包
 zeroize = "1"
+# 终端的 GBK、Big5 编解码（“高级”页的字符编码，docs/specs/advanced-options.md）。Firefox 用的那套，能编成 WASM
+encoding_rs = "0.8"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "net", "time"] }

@@ -4,6 +4,7 @@ import {
   DEFAULT_ADVANCED,
   hostsStore,
   isTrashExpired,
+  migrateKeepAliveDefault,
   purgeExpiredTrash,
   serverSecretIds,
   setFolderDeleted,
@@ -230,5 +231,33 @@ describe('purgeExpiredTrash', () => {
     hostsStore.set({ version: 1, folders: [], servers: [server('old', null, T)] });
     const secrets = { ...memorySecrets(allSecrets('old')), available: false };
     expect(await purgeExpiredTrash(secrets, T + TRASH_RETENTION_MS)).toBe(0);
+  });
+});
+
+describe('migrateKeepAliveDefault', () => {
+  beforeEach(() => hostsStore.set({ version: 1, folders: [], servers: [] }));
+
+  const withKeepAlive = (id: string, secs: number): ServerRecord => {
+    const s = server(id);
+    return { ...s, advanced: { ...s.advanced, keepAliveSecs: secs } };
+  };
+  const flag = () => {
+    let done = false;
+    return { done: () => done, mark: () => void (done = true) };
+  };
+
+  it('新建连接的默认心跳是 15 秒', () => {
+    expect(DEFAULT_ADVANCED.keepAliveSecs).toBe(15);
+  });
+
+  it('只把还是旧默认 30 秒的改成 15 秒，别的值不动；每台设备只跑一次', () => {
+    hostsStore.set({ version: 1, folders: [], servers: [withKeepAlive('a', 30), withKeepAlive('b', 60), withKeepAlive('c', 0)] });
+    const f = flag();
+    expect(migrateKeepAliveDefault(f)).toBe(1);
+    expect(hostsStore.get().servers.map((s) => s.advanced.keepAliveSecs)).toEqual([15, 60, 0]);
+    // 之后用户自己设成 30 的，不再被改
+    hostsStore.set((d) => ({ ...d, servers: [withKeepAlive('d', 30)] }));
+    expect(migrateKeepAliveDefault(f)).toBe(0);
+    expect(hostsStore.get().servers[0]!.advanced.keepAliveSecs).toBe(30);
   });
 });

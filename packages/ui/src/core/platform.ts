@@ -103,3 +103,39 @@ export const fileKeyLabels: Record<FileKeyAction, string> = isMac
  * 只对元素本身生效，里面的按钮照常点击。网页端没有这回事，属性留着也无影响。
  */
 export const dragRegion = { 'data-tauri-drag-region': '' } as const;
+
+// 切标签、复制会话的快捷键（列表见 docs/design/README.md）。Mac 照 Chrome 和「终端」：⌘1～⌘9、⇧⌘[ / ⇧⌘]；
+// 其他系统照 Chrome：Ctrl+1～9、Ctrl+Tab / Ctrl+Shift+Tab。Ctrl+2～8 在终端里本来是几个少用的控制字符
+// （Ctrl+3 是 Esc 之类），所有者批准的设计稿里定为切标签。复制会话和别的应用级快捷键一样，其他系统用 Ctrl+Shift
+
+export type TabKeyAction = { kind: 'nth'; n: number } | { kind: 'prev' } | { kind: 'next' } | { kind: 'duplicate' };
+
+/** 按下的是哪个切标签 / 复制会话的快捷键，不是返回 null。n 是 1～9，9 表示最后一个。mac 参数给测试用 */
+export function tabKeyAction(e: Mods & { key: string; code?: string }, mac: boolean = isMac): TabKeyAction | null {
+  if (e.altKey || !(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return null;
+  if (!mac && e.key === 'Tab') return { kind: e.shiftKey ? 'prev' : 'next' };
+  // 数字按物理键位认：法文键盘上不按 Shift 时 key 是 & é 之类
+  const digit = /^Digit([1-9])$/.exec(e.code ?? '')?.[1] ?? (/^[1-9]$/.test(e.key) ? e.key : undefined);
+  if (!e.shiftKey) return digit ? { kind: 'nth', n: Number(digit) } : null;
+  if (e.key.toLowerCase() === 'd') return { kind: 'duplicate' };
+  if (!mac) return null;
+  // 按着 Shift 时 key 可能是 { }
+  if (e.key === '[' || e.key === '{' || e.code === 'BracketLeft') return { kind: 'prev' };
+  if (e.key === ']' || e.key === '}' || e.code === 'BracketRight') return { kind: 'next' };
+  return null;
+}
+
+/** 复制会话的快捷键写法：⇧⌘D / Ctrl+Shift+D */
+export function duplicateSessionLabel(mac: boolean = isMac): string {
+  return mac ? '⇧⌘D' : 'Ctrl+Shift+D';
+}
+
+// 下载完成后在系统的文件管理器里选中这个文件（传输列表里的放大镜按钮）。各系统的文件管理器名字不同
+
+const isWindows = typeof navigator !== 'undefined' && /Win/.test(navigator.platform || navigator.userAgent);
+
+/** 「在访达中显示」按钮的文字：Mac 访达、Windows 资源管理器，其他系统统称文件管理器。mac、win 参数给测试用 */
+export function revealLabel(mac: boolean = isMac, win: boolean = isWindows): string {
+  if (mac) return '在访达中显示';
+  return win ? '在资源管理器中显示' : '在文件管理器中显示';
+}

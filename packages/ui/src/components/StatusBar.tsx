@@ -42,9 +42,9 @@ export function StatusBar({ session, monitor }: { session: SessionInfo | null; m
         {label} · {where}
         {detail && <span className="muted ellipsis footer__detail" title={detail}>{` · ${detail}`}</span>}
       </span>
-      <span>UTF-8</span>
+      <span>{session.encoding}</span>
       <span>
-        xterm-256color · {session.cols}×{session.rows}
+        {session.termType} · {session.cols}×{session.rows}
       </span>
       <span className="footer__right" title={session.fingerprint ? `服务器指纹 ${session.fingerprint}` : undefined}>
         {latency != null ? `延迟 ${Math.round(latency)} ms` : ''}
