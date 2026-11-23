@@ -41,6 +41,12 @@ export function sqliteStore(target: string | DatabaseSync): { store: Store; clos
         throw e;
       }
     },
+    async dbBytes() {
+      const [pages] = run({ sql: 'PRAGMA page_count', params: [] });
+      const [size] = run({ sql: 'PRAGMA page_size', params: [] });
+      const n = Number(pages?.page_count) * Number(size?.page_size);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    },
   };
   return { store: sqlStore(driver), close: () => db.close() };
 }

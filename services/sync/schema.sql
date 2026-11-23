@@ -1,4 +1,4 @@
--- 同步服务的表结构，说明见 docs/specs/sync.md「存储」。
+-- 同步服务的表结构，说明见 docs/specs/sync.md「存储」（settings 表见 docs/specs/sync-admin.md「存储」）。
 -- Node 版每次启动都执行一遍（所以全是 IF NOT EXISTS）；D1 走 migrations/ 里的迁移文件，
 -- 两边要保持一致：改表结构时这里改，同时在 migrations/ 加一个新的迁移文件。
 
@@ -41,4 +41,9 @@ CREATE INDEX IF NOT EXISTS records_seq ON records (account_id, seq);
 CREATE TABLE IF NOT EXISTS login_failures (
   account TEXT NOT NULL,
   at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );

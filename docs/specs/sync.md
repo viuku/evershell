@@ -100,7 +100,7 @@
 
 代码在 `services/sync/`：`src/app.ts`（路由，不管存储）、`src/store.ts`（存储接口）、`src/store-d1.ts`、`src/store-sqlite.ts`、`src/worker.ts`、`src/node.ts`、`schema.sql`、`wrangler.jsonc`、`Dockerfile`、测试。部署和运维写在 [同步服务分册](../handbook/sync-service.md)。
 
-配置（Workers 用 `wrangler secret put`，Docker 用环境变量）：`PEPPER`（必填，32 字节以上随机串）、`INVITE_CODE`（有就要邀请码，空串表示开放注册，不设表示关闭注册）、`QUOTA_MB`（每个账号的空间，默认 50）。
+配置（Workers 用 `wrangler secret put`，Docker 用环境变量）：`PEPPER`（必填，32 字节以上随机串）、`INVITE_CODE`（有就要邀请码，空串表示开放注册，不设表示关闭注册）、`QUOTA_MB`（每个账号的空间，默认 50）。2026-11-23 起 `INVITE_CODE`、`QUOTA_MB` 只是初始值，在管理后台改；另加了可选的 `ADMIN_PASSWORD`（[sync-admin.md](sync-admin.md#配置)）。
 
 ### 接口（v1）
 
@@ -117,6 +117,7 @@
 | `PATCH /device` | `{ name }` | 204，改本机名称 |
 | `DELETE /devices/:id` | | 204，吊销那台设备的所有令牌；不能删自己（用 `/logout`） |
 | `POST /password` | `{ authKey, salt, kdf, wrappedKey }` | 204；换掉登录凭据和包裹好的钥匙，吊销除当前令牌以外的所有令牌 |
+| `POST /account/clear` | `{ authKey }` | 204；核对登录凭据后清空这个账号的全部记录和全部令牌（包括当前的），序号、用量归零。错误：`bad_credentials` 403（不用 401，免得客户端当成令牌失效）、`too_many_attempts` 429（和登录共用限流）。见 [sync-admin.md](sync-admin.md#v1-新接口清空云端数据) |
 | `POST /records` | `{ records: [{ collection, id, hlc, deleted, data }] }` | `{ seq, results: [{ status: "ok" \| "stale", hlc? }] }`；`stale` 表示服务器上已有更新的，带上服务器的时间戳。错误：`quota_exceeded` 413、`clock_skew` 400（时间戳比服务器时间快 10 分钟以上） |
 | `GET /records?since=<seq>&limit=<n>` | | `{ records: [{ collection, id, hlc, deleted, data, seq }], seq, more }`；`limit` 默认 500、最多 1000 |
 

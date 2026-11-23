@@ -21,7 +21,7 @@ import {
 } from './collections';
 import { digest, knownHostId } from './digest';
 import { HybridClock, parseHlc } from './hlc';
-import { detectChanges, isNewer, ledgerGet, ledgerSet, pendingKey, splitPendingKey } from './ledger';
+import { detectChanges, isNewer, ledgerDelete, ledgerGet, ledgerSet, pendingKey, splitPendingKey } from './ledger';
 import { SyncError, emptyCounts, type SyncCounts, type SyncState, type SyncStatus } from './model';
 import { SESSION_SECRET, type StateHolder, type SyncStateV1 } from './state';
 
@@ -79,6 +79,23 @@ export function syncableSecret(id: string): boolean {
 export function aadFor(account: string, collection: string, id: string, hlc: string, deleted: boolean): RecordAad {
   return { account, collection, id, hlc, deleted };
 }
+
+/** 云端和本机逐条对照的一项（docs/specs/sync-admin.md「读取和比较」） */
+export interface CompareEntry {
+  collection: string;
+  id: string;
+  /** 云端这条；value 是解密后的内容（机密、墓碑、不解密时没有），undecryptable 表示解不开 */
+  cloud: { hlc: string; deleted: boolean; value?: unknown; undecryptable?: boolean } | null;
+  /** 本机现有的（回收站里的也算）；机密没有 value */
+  local: { value?: unknown } | null;
+  /** 本机账本：[时间戳, 摘要]，删掉的摘要为 null */
+  ledger: [string, string | null] | null;
+  /** 在待上传里 */
+  pending: boolean;
+}
+
+/** 覆盖本机、覆盖云端时参与的集合：历史命令、最近连接只增不改，各设备合并即可，不参与 */
+export const OVERWRITE_COLLECTIONS: ReadonlySet<string> = new Set(['folder', 'key', 'server', 'secret', 'snippet', 'known-host', 'meta']);
 
 export function detectPlatform(): string {
   if (typeof navigator === 'undefined') return 'unknown';
@@ -170,6 +187,10 @@ export class SyncEngine {
   private prevLen = { history: 0, recents: 0 };
   private knownHostCount = 0;
   private lastRoundAt = -Infinity;
+  /** 正在查看云端数据、覆盖、清空：期间不开始新的一轮同步 */
+  private exclusive = false;
+  /** 排队中的最后一件云端操作做完时兑现，后来的排在它后面 */
+  private exclusiveTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: EngineDeps) {
     this.platform = deps.platform;
@@ -586,7 +607,7 @@ export class SyncEngine {
 
   private async runRound(manual: boolean): Promise<void> {
     const st = this.st;
-    if (!st || this.future || this.reloginNeeded || !this.token) return;
+    if (!st || this.future || this.reloginNeeded || !this.token || this.exclusive) return;
     this.clearTimer();
     if (!this.online()) {
       this.setState('offline', '网络未连接');
@@ -873,6 +894,286 @@ export class SyncEngine {
     }
   }
 
+  // ---------- 云端数据：查看、覆盖（docs/specs/sync-admin.md「三个操作」） ----------
+
+  /**
+   * 独占执行：等正在进行的那一轮结束，期间不开始新的一轮；做完照常同步。
+   * 出错照常抛，令牌失效时顺便把状态改成「需重新登录」
+   */
+  async exclusively<T>(fn: (st: SyncStateV1) => Promise<T>): Promise<T> {
+    // 已有一件在做（例如读取还没完又点了刷新、关了又马上打开）：排在它后面，不报错
+    const prev = this.exclusiveTail;
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => (release = resolve));
+    this.exclusiveTail = prev.then(() => mine);
+    await prev;
+    try {
+      return await this.runExclusive(fn);
+    } finally {
+      release();
+    }
+  }
+
+  private async runExclusive<T>(fn: (st: SyncStateV1) => Promise<T>): Promise<T> {
+    const st = this.st;
+    if (!st || this.future) throw new SyncError('state', '尚未开启云同步');
+    if (this.reloginNeeded || !this.token) throw new SyncError('unauthorized', reasonFor('unauthorized'));
+    this.exclusive = true;
+    this.clearTimer();
+    try {
+      if (this.running) await this.running.catch(() => {});
+      if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
+      return await fn(st);
+    } catch (e) {
+      if (this.alive(st)) {
+        this.persist();
+        const kind = classify(e);
+        if (kind === 'relogin') {
+          this.exclusive = false;
+          this.markRelogin(e instanceof SyncError && e.code === 'vault_reset' ? VAULT_RESET_MESSAGE : '');
+        } else if (this.status.get().state === 'syncing') {
+          this.setState(kind, statusReason(e));
+        }
+      }
+      throw e;
+    } finally {
+      this.exclusive = false;
+      if (this.alive(st) && !this.reloginNeeded) this.schedule(this.pending.size ? DEBOUNCE_MS : INTERVAL_MS);
+    }
+  }
+
+  /** 从头拉一遍云端的全部记录（只在内存里，不写本机、不动游标）；同一条只留序号最大的 */
+  private async fetchAllRemote(onProgress?: (read: number) => void): Promise<{ records: PulledRecord[]; seq: number }> {
+    const client = this.client();
+    const byKey = new Map<string, PulledRecord>();
+    let since = 0;
+    let seq = 0;
+    for (let guard = 0; guard < 100_000; guard++) {
+      const res = await client.pull(since, PULL_LIMIT);
+      for (const r of res.records) {
+        if (!r.collection || !isCollection(r.collection)) continue;
+        if (r.collection === 'secret' && !syncableSecret(r.id)) continue;
+        byKey.set(pendingKey(r.collection, r.id), r);
+      }
+      onProgress?.(byKey.size);
+      seq = res.seq;
+      const last = res.records[res.records.length - 1];
+      if (last) since = Math.max(since, last.seq);
+      if (!res.more || !res.records.length) break;
+    }
+    return { records: [...byKey.values()], seq };
+  }
+
+  /**
+   * 云端和本机逐条对照的原始材料：先 scanAll 让账本跟上本机，再拉云端全部记录。
+   * decode 为 false 时不解密（覆盖云端只要 id、时间戳和是否墓碑）
+   */
+  private async compareEntries(
+    st: SyncStateV1,
+    opts: { decode: boolean; onProgress?: (read: number) => void },
+  ): Promise<{ entries: CompareEntry[]; remote: PulledRecord[]; seq: number }> {
+    await this.scanAll();
+    if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
+    const { records, seq } = await this.fetchAllRemote(opts.onProgress);
+    if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
+    const plain = records.filter((r) => r.collection !== 'secret' && !r.deleted);
+    const values = opts.decode ? await decodeRecords(this.platform, st.account, plain, this.byName) : [];
+    const decoded = new Map<PulledRecord, unknown | null | 'skip'>();
+    plain.forEach((r, i) => decoded.set(r, opts.decode ? values[i] : undefined));
+
+    const entries = new Map<string, CompareEntry>();
+    const entryFor = (collection: string, id: string): CompareEntry => {
+      const k = pendingKey(collection, id);
+      let e = entries.get(k);
+      if (!e) {
+        const book = ledgerGet(st.ledger, collection, id);
+        e = { collection, id, cloud: null, local: null, ledger: book ? [book[0], book[1]] : null, pending: this.pending.has(k) };
+        entries.set(k, e);
+      }
+      return e;
+    };
+    for (const r of records) {
+      const v = decoded.get(r);
+      if (v === 'skip') continue;
+      entryFor(r.collection, r.id).cloud = { hlc: r.hlc, deleted: r.deleted, value: v ?? undefined, undecryptable: v === null };
+    }
+    for (const c of this.collections) {
+      for (const [id, value] of c.snapshot()) entryFor(c.name, id).local = { value };
+    }
+    for (const [id, value] of await knownHostSnapshot(this.knownHosts)) entryFor('known-host', id).local = { value };
+    for (const id of Object.keys(await this.platform.secretDigests())) {
+      if (syncableSecret(id)) entryFor('secret', id).local = {};
+    }
+    return { entries: [...entries.values()], remote: records, seq };
+  }
+
+  /** 查看云端数据：对照材料，外加读取时用的设备名单由调用方另取 */
+  cloudSnapshot(onProgress?: (read: number) => void): Promise<CompareEntry[]> {
+    return this.exclusively(async (st) => (await this.compareEntries(st, { decode: true, onProgress })).entries);
+  }
+
+  /**
+   * 以云端为准覆盖本机：每个参与的集合改成和云端完全一样，账本记成云端的时间戳，待上传清空，游标设成服务器当前序号。
+   * 历史命令、最近连接不参与。返回覆盖前的对照材料（调用方据此算更新、新增、删除了几项）
+   */
+  overwriteLocal(): Promise<CompareEntry[]> {
+    return this.exclusively(async (st) => {
+      const { entries, remote, seq } = await this.compareEntries(st, { decode: true });
+      const byKey = new Map(entries.map((e) => [pendingKey(e.collection, e.id), e]));
+      const remoteOf = (collection: string) => remote.filter((r) => r.collection === collection);
+      const takeLedger = (collection: string, id: string, entry: [string, string | null] | null) => {
+        if (entry) ledgerSet(st.ledger, collection, id, entry);
+        else ledgerDelete(st.ledger, collection, id);
+        this.pending.delete(pendingKey(collection, id));
+      };
+
+      // 前端数据：先改账本再写，写入触发的改动发现看到的摘要就是一致的
+      this.applying = true;
+      try {
+        for (const col of this.collections) {
+          if (!OVERWRITE_COLLECTIONS.has(col.name)) continue;
+          const changes = new Map<string, unknown | null>();
+          const seen = new Set<string>();
+          for (const r of remoteOf(col.name)) {
+            const e = byKey.get(pendingKey(r.collection, r.id));
+            if (!e?.cloud) continue;
+            // 解不开的留着本机的不动，下一轮照常报「部分数据无法解密」
+            if (!r.deleted && e.cloud.value === undefined) {
+              if (e.cloud.undecryptable) this.undecryptable = true;
+              seen.add(r.id);
+              continue;
+            }
+            seen.add(r.id);
+            this.observe(st, r.hlc);
+            if (r.deleted) {
+              takeLedger(col.name, r.id, [r.hlc, null]);
+              if (e.local) changes.set(r.id, null);
+            } else {
+              takeLedger(col.name, r.id, [r.hlc, digest(e.cloud.value)]);
+              changes.set(r.id, e.cloud.value);
+            }
+          }
+          // 云端没有的：从本机删掉，账本里也删掉（不发墓碑）。分类清单、水位线只取云端的，不删本机的
+          if (col.name !== 'meta') {
+            for (const id of col.snapshot().keys()) {
+              if (seen.has(id)) continue;
+              takeLedger(col.name, id, null);
+              changes.set(id, null);
+            }
+            for (const id of Object.keys(st.ledger[col.name] ?? {})) if (!seen.has(id)) takeLedger(col.name, id, null);
+          }
+          if (changes.size) col.write(changes);
+        }
+      } finally {
+        this.applying = false;
+      }
+      this.persist();
+
+      // known_hosts
+      const khCurrent = await knownHostSnapshot(this.knownHosts);
+      const khChanges = new Map<string, { line: string } | null>();
+      const khSeen = new Set<string>();
+      const khLedger: [string, [string, string | null] | null][] = [];
+      for (const r of remoteOf('known-host')) {
+        const e = byKey.get(pendingKey(r.collection, r.id));
+        if (!e?.cloud) continue;
+        khSeen.add(r.id);
+        if (!r.deleted && e.cloud.value === undefined) {
+          if (e.cloud.undecryptable) this.undecryptable = true;
+          continue;
+        }
+        if (r.deleted) {
+          if (khCurrent.has(r.id)) khChanges.set(r.id, null);
+          khLedger.push([r.id, [r.hlc, null]]);
+        } else {
+          khChanges.set(r.id, e.cloud.value as { line: string });
+          khLedger.push([r.id, [r.hlc, digest(e.cloud.value)]]);
+        }
+        this.observe(st, r.hlc);
+      }
+      for (const id of khCurrent.keys()) {
+        if (khSeen.has(id)) continue;
+        khChanges.set(id, null);
+        khLedger.push([id, null]);
+      }
+      for (const id of Object.keys(st.ledger['known-host'] ?? {})) if (!khSeen.has(id)) khLedger.push([id, null]);
+      await writeKnownHosts(this.knownHosts, khChanges, khCurrent);
+      if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
+      for (const [id, entry] of khLedger) takeLedger('known-host', id, entry);
+      this.persist();
+      void this.refreshKnownHostCount();
+
+      // 机密：云端有的解密写进保险箱（墓碑就删掉），本机有、云端没有的删掉
+      const localSecrets = Object.keys(await this.platform.secretDigests()).filter(syncableSecret);
+      const applied: PulledRecord[] = [];
+      const secretSeen = new Set<string>();
+      for (const r of remoteOf('secret')) {
+        secretSeen.add(r.id);
+        if (r.deleted && !localSecrets.includes(r.id)) {
+          applied.push(r);
+          continue;
+        }
+        const ok = await this.platform.openSecret(r.id, aadFor(st.account, 'secret', r.id, r.hlc, r.deleted), r.data);
+        if (ok) applied.push(r);
+        else this.undecryptable = true;
+      }
+      const dropped: string[] = [];
+      for (const id of localSecrets) {
+        if (secretSeen.has(id)) continue;
+        await this.secrets.remove(id);
+        dropped.push(id);
+      }
+      const digests = await this.platform.secretDigests();
+      if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
+      for (const r of applied) {
+        this.observe(st, r.hlc);
+        takeLedger('secret', r.id, [r.hlc, r.deleted ? null : (digests[r.id] ?? null)]);
+      }
+      for (const id of dropped) takeLedger('secret', id, null);
+      for (const id of Object.keys(st.ledger.secret ?? {})) if (!secretSeen.has(id)) takeLedger('secret', id, null);
+
+      st.cursor = Math.max(st.cursor, seq);
+      st.lastSyncAt = this.now();
+      this.persist();
+      this.refreshCounts();
+      this.setState(this.undecryptable ? 'error' : 'ok', this.undecryptable ? reasonFor('decrypt') : '');
+      return entries;
+    });
+  }
+
+  /**
+   * 以本机为准覆盖云端：本机现有的每一条都取新时间戳、标为待上传；云端现有而本机没有的记成墓碑、标为待上传；然后推送。
+   * 历史命令、最近连接不参与。返回覆盖前的对照材料
+   */
+  overwriteCloud(): Promise<CompareEntry[]> {
+    return this.exclusively(async (st) => {
+      const { entries } = await this.compareEntries(st, { decode: false });
+      const clock = this.clock;
+      if (!clock) throw new SyncError('state', '尚未开启云同步');
+      for (const e of entries) {
+        if (!OVERWRITE_COLLECTIONS.has(e.collection)) continue;
+        const book = ledgerGet(st.ledger, e.collection, e.id);
+        if (e.local && book && book[1] !== null) {
+          ledgerSet(st.ledger, e.collection, e.id, [clock.tick(), book[1]]);
+          this.pending.add(pendingKey(e.collection, e.id));
+        } else if (!e.local && e.cloud && !e.cloud.deleted) {
+          ledgerSet(st.ledger, e.collection, e.id, [clock.tick(), null]);
+          this.pending.add(pendingKey(e.collection, e.id));
+        }
+      }
+      this.persist();
+      this.setState('syncing', '');
+      await this.push(st);
+      if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
+      // 推完拉一遍，把游标带到最新（拉回来的是自己刚推的，账本里已有，不会再写）
+      await this.pullAll(st);
+      st.lastSyncAt = this.now();
+      this.persist();
+      this.setState(this.undecryptable ? 'error' : this.tooLarge ? 'error' : 'ok', this.undecryptable ? reasonFor('decrypt') : this.tooLarge ? reasonFor('too_large') : '');
+      return entries;
+    });
+  }
+
   // ---------- 调度 ----------
 
   private clearTimer(): void {
@@ -883,7 +1184,7 @@ export class SyncEngine {
 
   private schedule(ms: number): void {
     this.clearTimer();
-    if (!this.started || !this.st || this.future || this.reloginNeeded) return;
+    if (!this.started || !this.st || this.future || this.reloginNeeded || this.exclusive) return;
     this.timerAt = this.now() + ms;
     this.timer = this.timers.set(() => {
       this.timer = null;
@@ -900,7 +1201,7 @@ export class SyncEngine {
 
   /** 窗口回到前台、网络恢复：立刻一轮 */
   wake(reason: 'focus' | 'online'): void {
-    if (!this.started || !this.st || this.reloginNeeded || this.future || this.running) return;
+    if (!this.started || !this.st || this.reloginNeeded || this.future || this.running || this.exclusive) return;
     if (reason === 'focus' && this.now() - this.lastRoundAt < FOCUS_THROTTLE_MS) return;
     this.schedule(0);
   }

@@ -26,6 +26,9 @@ export interface DeviceInfo {
 export interface AccountInfo {
   account: string;
   devices: { id: string; name: string; platform: string; lastSeenAt: number; current: boolean }[];
+  /** 服务器没给（或格式不对）时为 0 */
+  usedBytes: number;
+  quotaBytes: number;
 }
 
 export type Registration = 'invite' | 'open' | 'closed';
@@ -171,7 +174,16 @@ export class SyncClient {
         current: x.current === true,
       });
     }
-    return { account: isStr(r.account) ? r.account : '', devices };
+    const bytesOf = (v: unknown) => {
+      const b = v && typeof v === 'object' ? (v as Record<string, unknown>).bytes : undefined;
+      return typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b : 0;
+    };
+    return { account: isStr(r.account) ? r.account : '', devices, usedBytes: bytesOf(r.usage), quotaBytes: bytesOf(r.quota) };
+  }
+
+  /** 核对登录凭据后清空这个账号在云端的全部数据，所有设备（包括本机）的令牌一起失效 */
+  async clearAccount(authKey: string): Promise<void> {
+    await this.call('POST', '/account/clear', { authKey });
   }
 
   async renameDevice(name: string): Promise<void> {

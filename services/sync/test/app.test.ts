@@ -130,16 +130,16 @@ describe('配置', () => {
     expect(spy).toHaveBeenCalled();
   });
 
-  it('schema.sql 和 D1 的第一个迁移建的表一致', () => {
+  it('schema.sql 和 D1 的迁移依次执行建的表一致', () => {
     const strip = (s: string) =>
       s
         .split('\n')
         .filter((l) => !l.startsWith('--'))
         .join('\n')
         .trim();
-    const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
-    const migration = readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8');
-    expect(strip(migration)).toBe(strip(schema));
+    const read = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+    const migrations = ['migrations/0001_init.sql', 'migrations/0002_settings.sql'].map((m) => strip(read(m)));
+    expect(migrations.join('\n\n')).toBe(strip(read('schema.sql')));
   });
 });
 
@@ -366,6 +366,64 @@ describe('令牌', () => {
 
     const bad = await t.call('POST', '/v1/password', { token: a, body: { authKey: authKey(8), salt: 'x', kdf, wrappedKey: b64(72, 8) } });
     expect(bad.status).toBe(400);
+  });
+});
+
+describe('清空云端数据', () => {
+  it('同步密码不对回 403 bad_credentials，什么都不删', async () => {
+    const t = setup();
+    const a = await t.register('ops', 1);
+    await t.push(a, [rec('x', START)]);
+    const res = await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(2) } });
+    expect(res.status).toBe(403);
+    expect(res.json).toEqual({ error: 'bad_credentials', message: '同步密码不正确' });
+    expect((await t.pull(a)).json.records).toHaveLength(1);
+    // 格式不对是 400，没有令牌是 401
+    expect((await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: 'short' } })).status).toBe(400);
+    expect((await t.call('POST', '/v1/account/clear', { body: { authKey: authKey(1) } })).status).toBe(401);
+  });
+
+  it('和登录共用限流：15 分钟失败 10 次后密码对了也回 429', async () => {
+    const t = setup();
+    const a = await t.register('ops', 1);
+    for (let i = 0; i < 10; i++) {
+      expect((await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(2) } })).status).toBe(403);
+    }
+    const blocked = await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(1) } });
+    expect(blocked.status).toBe(429);
+    expect(blocked.json.error).toBe('too_many_attempts');
+    // 登录也被挡住：失败记在同一个账号上
+    expect((await t.login('ops', 2)).status).toBe(429);
+    t.advance(15 * MIN);
+    expect((await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(1) } })).status).toBe(204);
+  });
+
+  it('成功：记录和全部会话都没了，序号和用量归零，别的账号不受影响', async () => {
+    const t = setup();
+    const a = await t.register('ops', 1);
+    const b = (await t.login('ops', 2)).json.token as string;
+    const other = await t.register('dev', 3);
+    await t.push(a, [rec('x', START, { data: data(12) }), rec('y', START, { deleted: true })]);
+    await t.push(other, [rec('z', START)]);
+
+    expect((await t.call('POST', '/v1/account/clear', { token: a, body: { authKey: authKey(1) } })).status).toBe(204);
+    // 包括当前这台在内的令牌全部失效
+    expect((await t.call('GET', '/v1/account', { token: a })).status).toBe(401);
+    expect((await t.call('GET', '/v1/account', { token: b })).status).toBe(401);
+    const left = t.raw.prepare("SELECT COUNT(*) AS n FROM records WHERE account_id = (SELECT id FROM accounts WHERE name = 'ops')").get();
+    expect(left).toEqual({ n: 0 });
+    expect(t.raw.prepare("SELECT seq, used_bytes FROM accounts WHERE name = 'ops'").get()).toEqual({ seq: 0, used_bytes: 0 });
+
+    // 账号还在，重新登录后从序号 0 开始
+    const again = (await t.login('ops', 1)).json.token as string;
+    const me = await t.call('GET', '/v1/account', { token: again });
+    expect(me.json.usage).toEqual({ bytes: 0, records: 0 });
+    expect(me.json.devices.map((d: { id: string }) => d.id)).toEqual([device(1).id]);
+    expect((await t.pull(again)).json).toEqual({ records: [], seq: 0, more: false });
+    expect((await t.push(again, [rec('x', START + 1)])).json.seq).toBe(1);
+
+    expect((await t.pull(other)).json.records.map((r: { id: string }) => r.id)).toEqual(['z']);
+    expect((await t.call('GET', '/v1/account', { token: other })).status).toBe(200);
   });
 });
 

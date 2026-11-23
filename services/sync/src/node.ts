@@ -1,13 +1,15 @@
 // 自建版入口：Node 22.18 以上直接运行这个 .ts 文件（Node 自带去类型），数据存 node:sqlite。
 // 用 node:http 自己把请求转给 Hono，省掉 @hono/node-server 这个依赖。
 //
-// 环境变量：PORT（默认 8790）、DB_PATH（默认 /data/sync.db）、PEPPER（必填）、INVITE_CODE、QUOTA_MB，
+// 环境变量：PORT（默认 8790）、DB_PATH（默认 /data/sync.db）、PEPPER（必填）、INVITE_CODE、QUOTA_MB、ADMIN_PASSWORD，
 // 含义见 docs/handbook/sync-service.md。
 
 import { mkdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname } from 'node:path';
-import { createApp, readConfig } from './app.ts';
+import { adminState } from './admin.ts';
+import { createApp, readConfig, type Deps } from './app.ts';
+import { loadSettings } from './settings.ts';
 import { sqliteStore } from './store-sqlite.ts';
 
 const env = process.env;
@@ -28,7 +30,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 const dbPath = env.DB_PATH || '/data/sync.db';
 if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
 const db = sqliteStore(dbPath);
-const deps = { store: db.store, config: cfg.config };
+const deps: Deps = { store: db.store, config: cfg.config, runtime: 'node' };
 const app = createApp(() => ({ ok: true, deps }));
 
 async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -76,9 +78,12 @@ const server = createServer((req, res) => {
 });
 
 server.listen(port, () => {
-  const { inviteCode } = cfg.config;
-  const registration = inviteCode === undefined ? '关闭' : inviteCode === '' ? '开放' : '需要邀请码';
-  console.log(`EverShell 同步服务已启动：端口 ${port}，数据库 ${dbPath}，注册${registration}`);
+  void loadSettings(db.store, cfg.config).then((settings) => {
+    const registration = { closed: '关闭', open: '开放', invite: '需要邀请码' }[settings.registration];
+    const admin = adminState(cfg.config);
+    const adminText = admin.ok ? '已启用（/admin）' : admin.reason === 'short' ? '未启用（ADMIN_PASSWORD 不足 12 个字符）' : '未启用';
+    console.log(`EverShell 同步服务已启动：端口 ${port}，数据库 ${dbPath}，注册${registration}，管理后台${adminText}`);
+  });
 });
 
 // docker stop 发的是 SIGTERM；先停止接新请求，再关库，免得 WAL 留着没合并

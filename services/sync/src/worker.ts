@@ -12,7 +12,7 @@ interface Env extends ConfigVars {
 const app = createApp<Env>((env) => {
   const cfg = readConfig(env);
   if (!cfg.ok) return cfg;
-  return { ok: true, deps: { store: d1Store(env.DB), config: cfg.config } };
+  return { ok: true, deps: { store: d1Store(env.DB), config: cfg.config, runtime: 'cloudflare' } };
 });
 
 export default {

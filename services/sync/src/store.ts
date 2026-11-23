@@ -61,6 +61,31 @@ export interface PullResult {
   more: boolean;
 }
 
+export interface AdminDevice extends DeviceInfo {
+  /** 这台设备最近一次登录的时间（同一台设备再登录会顶掉旧令牌） */
+  loginAt: number;
+  lastSeenAt: number;
+}
+
+export interface AdminAccount {
+  id: number;
+  name: string;
+  createdAt: number;
+  usedBytes: number;
+  /** 含删除记录 */
+  records: number;
+  devices: AdminDevice[];
+}
+
+/** 备份用的原样行：列名就是表里的列名 */
+export type DumpRow = Record<string, string | number | null>;
+
+export interface RecordKey {
+  accountId: number;
+  collection: string;
+  id: string;
+}
+
 export interface Store {
   findAccount(name: string): Promise<AccountRow | null>;
   /** 账号已存在时返回 null，不抛错 */
@@ -89,4 +114,29 @@ export interface Store {
   /** records 里不会有重复的（集合, id），调用方已经查过 */
   pushRecords(accountId: number, records: PushRecord[], quotaBytes: number): Promise<PushResult>;
   pullRecords(accountId: number, since: number, limit: number, maxBytes: number): Promise<PullResult>;
+
+  /** 一个事务里删掉这个账号的全部记录和全部会话，seq、used_bytes 归零（POST /v1/account/clear） */
+  clearAccount(accountId: number): Promise<void>;
+
+  // ---- 设置（docs/specs/sync-admin.md「存储」） ----
+
+  /** settings 表的全部键值；还没跑 0002 迁移、没有这张表时返回空的，不报错 */
+  getSettings(): Promise<Record<string, string>>;
+  /** 一个事务里写入（有就覆盖）；没有 settings 表时返回 false */
+  saveSettings(values: Record<string, string>): Promise<boolean>;
+
+  // ---- 管理后台 ----
+
+  /** 数据库文件的字节数；拿不到给 null */
+  dbBytes(): Promise<number | null>;
+  /** 全部账号和它们的设备，账号按注册先后、设备按最后在线倒序 */
+  adminAccounts(): Promise<AdminAccount[]>;
+  /** 一个事务里删掉账号的记录、会话、登录失败记录和账号本身；账号不存在也不报错 */
+  deleteAccount(accountId: number): Promise<void>;
+  clearLoginFailures(account: string): Promise<void>;
+
+  /** 备份用：accounts、sessions 两张表的全部行（一个事务里读）和 settings 的全部行 */
+  exportTables(): Promise<{ accounts: DumpRow[]; sessions: DumpRow[]; settings: DumpRow[] }>;
+  /** 备份用：按主键顺序读 records 的一页，after 是上一页最后一行的主键 */
+  exportRecords(after: RecordKey | null, limit: number): Promise<DumpRow[]>;
 }

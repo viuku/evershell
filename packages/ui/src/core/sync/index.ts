@@ -11,6 +11,7 @@ import * as account from './account';
 import { normalizeServer } from './client';
 import { SyncEngine } from './engine';
 import { SyncError, emptyCounts, type EnableResult, type SyncCounts, type SyncDevice, type SyncStatus } from './model';
+import type { CloudData, OverwriteCounts } from './cloud';
 import { STATE_KEY, normalizeState, type LoadedState, type StateHolder } from './state';
 
 // 云同步给界面用的接口（docs/specs/sync.md「界面用的接口」）。界面只从这里拿东西，
@@ -18,6 +19,8 @@ import { STATE_KEY, normalizeState, type LoadedState, type StateHolder } from '.
 
 export type { SyncCounts, SyncDevice, SyncState, SyncStatus, EnableResult } from './model';
 export { SyncError } from './model';
+export type { CloudCategory, CloudCategoryKey, CloudCompare, CloudData, CloudItem, OverwriteCounts } from './cloud';
+export { describeOverwrite, hasDifference } from './cloud';
 
 export const syncStatus = new Store<SyncStatus>({
   state: 'off',
@@ -229,4 +232,24 @@ export async function removeDevice(id: string): Promise<void> {
 /** 改本机名称：本机存储和服务器都改 */
 export async function renameDevice(name: string): Promise<void> {
   return account.renameDevice(requireEngine(), name);
+}
+
+/** 读云端全部记录、解密、和本机比（docs/specs/sync-admin.md）；onProgress 报已读取的条数 */
+export async function loadCloudData(onProgress?: (read: number) => void): Promise<CloudData> {
+  return account.loadCloud(requireEngine(), onProgress);
+}
+
+/** 以云端为准覆盖本机；历史命令、最近连接不参与 */
+export async function overwriteLocal(): Promise<OverwriteCounts> {
+  return account.overwriteLocal(requireEngine());
+}
+
+/** 以本机为准覆盖云端；历史命令、最近连接不参与 */
+export async function overwriteCloud(): Promise<OverwriteCounts> {
+  return account.overwriteCloud(requireEngine());
+}
+
+/** 核对同步密码后清空云端，本机随之退出同步（和「退出登录」一样） */
+export async function clearCloud(password: string): Promise<void> {
+  return account.clearCloud(requireEngine(), password);
 }
