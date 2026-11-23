@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
-import type { FileBrowser, TreeNode } from '../../core/file-browser';
+import { chmodTargets, removeFastCommand, renameTarget, type FileBrowser, type TreeNode } from '../../core/file-browser';
 import { formatBytesLong, formatMtime } from '../../core/format';
 import { isValidName, joinPath } from '../../core/paths';
 import { fileKeyAction, fileKeyLabels, isMac, isSelectAllKey, isToggleSelect, type FileKeyAction } from '../../core/platform';
@@ -114,8 +114,12 @@ export function FilesPanel({ files, session, follow }: Props) {
       return next;
     });
   const [drop, setDrop] = useState<DropTarget | null>(null);
-  /** 文件权限对话框开着时，改的是哪几项 */
-  const [permFor, setPermFor] = useState<readonly FileEntry[] | null>(null);
+  /** 文件权限对话框开着时，改的是哪个目录里的哪几项 */
+  const [permFor, setPermFor] = useState<{ dir: string; list: readonly FileEntry[] } | null>(null);
+  /** 点「上传」时的目录：文件选择框开着时目录可能换了（跟随终端目录），仍传到点的时候那个目录 */
+  const uploadDir = useRef<string | null>(null);
+  /** 上一次列出来的行。换目录后新列表回来前先照旧显示（不能操作），超过 LOADING_DELAY_MS 才换成“正在载入” */
+  const settled = useRef<{ of: FileBrowser; rows: readonly FileEntry[] } | null>(null);
   /** 拖着文件进出文件区里各个元素的层数，减到 0 就是拖出去了 */
   const dropDepth = useRef(0);
   const dropIdle = useRef<number | undefined>(undefined);
@@ -149,57 +153,65 @@ export function FilesPanel({ files, session, follow }: Props) {
   if (session.status !== 'connected' || !files || !state) {
     return (
       <div className="empty bottom__offline">
-        {session.status === 'connecting' ? '连接中…' : '会话已断开，重新连接后将显示远程文件'}
+        {session.status === 'connecting' ? '正在连接…' : '会话已断开，重新连接后将显示远程文件'}
       </div>
     );
   }
 
   const cwd = state.cwd ?? '/';
+  if (!state.loading) settled.current = { of: files, rows: state.entries };
+  // 别的会话标签的文件区留下的不算
+  const staleRows = settled.current?.of === files ? settled.current.rows : [];
   const names = state.entries.map((e) => e.name);
   const picked = state.entries.filter((e) => state.selection.ids.has(e.name));
   const focusIndex = focusName === null ? -1 : names.indexOf(focusName);
-  /** 处理事件时用最新的选中，不用画这一帧时的 */
+  // 处理事件时用最新的目录和选中，不用画这一帧时的。换目录时旧行马上清空（core/file-browser.ts 的 open），
+  // 所以这两样总是对得上；操作从发起时起就用这一份，确认框和执行的是同一个目录
   const current = () => files.selectedEntries();
+  const here = () => files.store.get().cwd ?? '/';
 
   const nameError = (v: string, keep?: string) => {
+    if (keep !== undefined && renameTarget(keep, v) === null) return null;
     const name = v.trim();
     if (!isValidName(name)) return '名称不能为空，且不能包含 /';
-    if (name !== keep && files.store.get().entries.some((e) => e.name === name)) return '已存在同名项目';
+    if (files.store.get().entries.some((e) => e.name === name)) return '已存在同名项目';
     return null;
   };
 
-  const newFolder = async () => {
+  const newFolder = async (dir: string) => {
     const name = await dialogs.prompt({
       title: '新建文件夹',
-      label: `在 ${cwd} 下新建`,
+      label: `在 ${dir} 下新建`,
       initial: '未命名文件夹',
       validate: (v) => nameError(v),
     });
-    if (name) await files.mkdir(name.trim());
+    if (name) await files.mkdir(dir, name.trim());
   };
 
-  const newFile = async () => {
+  const newFile = async (dir: string) => {
     const name = await dialogs.prompt({
       title: '新建文件',
-      label: `在 ${cwd} 下新建`,
+      label: `在 ${dir} 下新建`,
       initial: '未命名文件',
       validate: (v) => nameError(v),
     });
-    if (name) await files.createFile(name.trim());
+    if (name) await files.createFile(dir, name.trim());
   };
 
-  const rename = async (entry: FileEntry) => {
-    const name = await dialogs.prompt({
+  const rename = async (dir: string, entry: FileEntry) => {
+    const input = await dialogs.prompt({
       title: '重命名',
       label: entry.name,
       initial: entry.name,
       okText: '重命名',
       validate: (v) => nameError(v, entry.name),
     });
-    if (name && name.trim() !== entry.name) await files.rename(entry, name.trim());
+    const name = input === null ? null : renameTarget(entry.name, input);
+    if (name) await files.rename(dir, entry, name);
   };
 
-  const remove = async (list: readonly FileEntry[]) => {
+  /** 确认框里的目录和条目就是要删的，执行时不再读当前目录 */
+  const remove = async (dir: string, list: readonly FileEntry[]) => {
     const one = list.length === 1 ? list[0] : undefined;
     if (list.length === 0) return;
     const ok = await dialogs.confirm({
@@ -212,22 +224,21 @@ export function FilesPanel({ files, session, follow }: Props) {
       okText: '删除',
       danger: true,
     });
-    if (ok) await files.removeMany(list);
+    if (ok) await files.removeMany(dir, list);
   };
 
-  /** 快速删除：确认框里写出将在服务器上执行的命令 */
-  const removeFast = async (list: readonly FileEntry[]) => {
+  /** 快速删除：确认框里写出将在服务器上执行的命令，和执行的是同一个目录 */
+  const removeFast = async (dir: string, list: readonly FileEntry[]) => {
     if (list.length === 0) return;
     const one = list.length === 1 ? list[0] : undefined;
-    const quoted = list.map((e) => `'${joinPath(cwd, e.name).replace(/'/g, `'\\''`)}'`);
     const ok = await dialogs.confirm({
       title: '快速删除',
       message: `确定要使用 rm 命令删除${one ? `「${one.name}」` : `选中的 ${list.length} 项`}吗？${list.some((e) => e.kind === 'dir') ? '文件夹将连同全部内容一起删除，' : ''}删除后无法恢复。`,
-      detail: `rm -rf -- ${quoted.join(' ')}`,
+      detail: removeFastCommand(dir, list),
       okText: '删除',
       danger: true,
     });
-    if (ok) await files.removeFast(list);
+    if (ok) await files.removeFast(dir, list);
   };
 
   /** 下载：选中的含文件夹时，平台得能下载文件夹（网页端不能） */
@@ -235,13 +246,13 @@ export function FilesPanel({ files, session, follow }: Props) {
     list.length > 0 && (files.canDownloadDirs || list.every((e) => e.kind !== 'dir'));
 
   /** 双击、右键「打开」：读进编辑器，改完保存直接传回服务器；打不开的问要不要下载 */
-  const edit = async (entry: FileEntry) => {
+  const edit = async (dir: string, entry: FileEntry) => {
     if (!remoteEdit) return;
     const offer = async (title: string, message: string) => {
       const ok = await dialogs.confirm({ title, message, okText: '下载到本机' });
-      if (ok) await files.download(entry);
+      if (ok) await files.download(dir, entry);
     };
-    const path = joinPath(cwd, entry.name);
+    const path = joinPath(dir, entry.name);
     if (opening.has(path)) return;
     markOpening(path, null);
     try {
@@ -249,9 +260,9 @@ export function FilesPanel({ files, session, follow }: Props) {
         .open(session.id, path, (p) => markOpening(path, p.total > 0 ? p.done / p.total : 1))
         .finally(() => markOpening(path, undefined));
       if (r.kind === 'too-large') {
-        await offer('该文件无法在编辑器中打开', `${entry.name} 大小为 ${formatBytesLong(r.size)}，编辑器最多只能打开 ${EDIT_MAX_BYTES / 2 ** 20} MB 的文件。`);
+        await offer('该文件无法在编辑器中打开', `「${entry.name}」大小为 ${formatBytesLong(r.size)}，编辑器最多只能打开 ${EDIT_MAX_BYTES / 2 ** 20} MB 的文件。`);
       } else if (r.kind === 'not-text') {
-        await offer('该文件无法在编辑器中打开', `${entry.name} 似乎不是文本文件，可能是图片、压缩包或程序。`);
+        await offer('该文件无法在编辑器中打开', `「${entry.name}」似乎不是文本文件，可能是图片、压缩包或程序。`);
       }
     } catch (err) {
       await dialogs.alert('无法打开该文件', errorText(err));
@@ -259,22 +270,22 @@ export function FilesPanel({ files, session, follow }: Props) {
   };
 
   /** 双击：目录进去，文件编辑；链接先当文件编辑，指向目录的话进目录 */
-  const activate = (entry: FileEntry) => {
-    if (entry.kind === 'dir') void files.open(joinPath(cwd, entry.name));
-    else if (entry.kind === 'link') void openLink(entry);
-    else void edit(entry);
+  const activate = (dir: string, entry: FileEntry) => {
+    if (entry.kind === 'dir') void files.open(joinPath(dir, entry.name));
+    else if (entry.kind === 'link') void openLink(dir, entry);
+    else void edit(dir, entry);
   };
 
-  const openLink = async (entry: FileEntry) => {
-    const path = joinPath(cwd, entry.name);
+  const openLink = async (dir: string, entry: FileEntry) => {
+    const path = joinPath(dir, entry.name);
     const target = await files.statTarget(path);
     if (target?.kind === 'dir') void files.open(path);
-    else void edit(entry);
+    else void edit(dir, entry);
   };
 
   /** 选中的每一项一行；什么都没选时复制当前目录 */
-  const copyPaths = async (list: readonly FileEntry[]) => {
-    const text = list.length > 0 ? list.map((e) => joinPath(cwd, e.name)).join('\n') : cwd;
+  const copyPaths = async (dir: string, list: readonly FileEntry[]) => {
+    const text = list.length > 0 ? list.map((e) => joinPath(dir, e.name)).join('\n') : dir;
     try {
       await navigator.clipboard.writeText(text);
     } catch (err) {
@@ -310,29 +321,35 @@ export function FilesPanel({ files, session, follow }: Props) {
     await files.upload(dest, items);
   };
 
+  /** 打开文件选择框，选好后传到 dir */
+  const pickUpload = (dir: string) => {
+    uploadDir.current = dir;
+    uploadRef.current?.click();
+  };
+
   const onUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const got = itemsFromFiles(e.target.files ? [...e.target.files] : []);
     e.target.value = '';
-    void uploadTo(cwd, got);
+    void uploadTo(uploadDir.current ?? here(), got);
   };
 
   const L = fileKeyLabels;
-  /** 右键菜单，照 FinalShell 的顺序；list 是右键时选中的项，点在空白处时为空 */
-  const contextItems = (list: readonly FileEntry[]): MenuItem[] => {
+  /** 右键菜单，照 FinalShell 的顺序；dir、list 是右键时的目录和选中的项（点在空白处时为空） */
+  const contextItems = (dir: string, list: readonly FileEntry[]): MenuItem[] => {
     const one = list.length === 1 ? list[0] : undefined;
     return [
       { label: '刷新', hint: L.refresh, onSelect: () => files.refresh() },
       { type: 'separator' },
-      { label: '打开', hint: L.open, disabled: !one, onSelect: () => one && activate(one) },
+      { label: '打开', hint: L.open, disabled: !one, onSelect: () => one && activate(dir, one) },
       { type: 'separator' },
-      { label: '复制路径', hint: L.copyPath, onSelect: () => void copyPaths(list) },
+      { label: '复制路径', hint: L.copyPath, onSelect: () => void copyPaths(dir, list) },
       { type: 'separator' },
-      { label: '下载', disabled: !canDownload(list), onSelect: () => void files.downloadMany(list) },
-      { label: '上传…', onSelect: () => uploadRef.current?.click() },
+      { label: '下载', disabled: !canDownload(list), onSelect: () => void files.downloadMany(dir, list) },
+      { label: '上传…', onSelect: () => pickUpload(dir) },
       { type: 'separator' },
       ...(files.canPack
         ? ([
-            { label: '打包传输', disabled: list.length === 0, onSelect: () => void files.packDownload(list) },
+            { label: '打包传输', disabled: list.length === 0, onSelect: () => void files.packDownload(dir, list) },
             { type: 'separator' },
           ] satisfies MenuItem[])
         : []),
@@ -340,16 +357,17 @@ export function FilesPanel({ files, session, follow }: Props) {
         type: 'submenu',
         label: '新建',
         items: [
-          { label: '文件夹…', hint: L.newFolder, onSelect: () => void newFolder() },
-          { label: '文件…', onSelect: () => void newFile() },
+          { label: '文件夹…', hint: L.newFolder, onSelect: () => void newFolder(dir) },
+          { label: '文件…', onSelect: () => void newFile(dir) },
         ],
       },
       { type: 'separator' },
-      { label: '重命名…', hint: L.rename, disabled: !one, onSelect: () => one && void rename(one) },
-      { label: '删除…', hint: L.delete, danger: true, disabled: list.length === 0, onSelect: () => void remove(list) },
-      { label: '快速删除（rm 命令）…', danger: true, disabled: list.length === 0, onSelect: () => void removeFast(list) },
+      { label: '重命名…', hint: L.rename, disabled: !one, onSelect: () => one && void rename(dir, one) },
+      { label: '删除…', hint: L.delete, danger: true, disabled: list.length === 0, onSelect: () => void remove(dir, list) },
+      { label: '快速删除（rm 命令）…', danger: true, disabled: list.length === 0, onSelect: () => void removeFast(dir, list) },
       { type: 'separator' },
-      { label: '文件权限…', disabled: list.length === 0, onSelect: () => setPermFor(list) },
+      // 符号链接不改权限（改到的是它指向的文件），全是链接时这一项不能点
+      { label: '文件权限…', disabled: chmodTargets(list).length === 0, onSelect: () => setPermFor({ dir, list }) },
     ];
   };
 
@@ -359,29 +377,30 @@ export function FilesPanel({ files, session, follow }: Props) {
   };
 
   const runKey = (action: FileKeyAction) => {
+    const dir = here();
     const list = current();
     const one = list.length === 1 ? list[0] : undefined;
     switch (action) {
       case 'open':
-        if (one) activate(one);
+        if (one) activate(dir, one);
         break;
       case 'up':
         files.up();
         break;
       case 'rename':
-        if (one) void rename(one);
+        if (one) void rename(dir, one);
         break;
       case 'delete':
-        void remove(list);
+        void remove(dir, list);
         break;
       case 'newFolder':
-        void newFolder();
+        void newFolder(dir);
         break;
       case 'refresh':
         files.refresh();
         break;
       case 'copyPath':
-        void copyPaths(list);
+        void copyPaths(dir, list);
         break;
       case 'focusPath':
         pathRef.current?.focus();
@@ -505,7 +524,7 @@ export function FilesPanel({ files, session, follow }: Props) {
               } else if (e.key === 'Escape') setPathDraft(null);
             }}
           />
-          <button type="button" className="btn" onClick={() => uploadRef.current?.click()}>
+          <button type="button" className="btn" onClick={() => pickUpload(here())}>
             上传
           </button>
           <input ref={uploadRef} type="file" multiple className="sr-only" tabIndex={-1} onChange={onUpload} />
@@ -513,11 +532,11 @@ export function FilesPanel({ files, session, follow }: Props) {
             type="button"
             className="btn"
             disabled={!canDownload(picked)}
-            onClick={() => void files.downloadMany(current())}
+            onClick={() => void files.downloadMany(here(), current())}
           >
             下载
           </button>
-          <button type="button" className="tb tb--sm" aria-label="新建文件夹" onClick={() => void newFolder()}>
+          <button type="button" className="tb tb--sm" aria-label="新建文件夹" onClick={() => void newFolder(here())}>
             <NewFolderIcon size={14} />
           </button>
           <button type="button" className="tb tb--sm" aria-label="刷新" onClick={() => files.refresh()}>
@@ -553,7 +572,7 @@ export function FilesPanel({ files, session, follow }: Props) {
             }}
             onContextMenu={(e) => {
               setSel(emptySelection);
-              openMenu(e, contextItems([]));
+              openMenu(e, contextItems(here(), []));
             }}
             onDragOver={dragOver({ path: cwd, where: 'table' })}
             onDrop={dropOn(cwd)}
@@ -569,12 +588,22 @@ export function FilesPanel({ files, session, follow }: Props) {
               {state.error ? (
                 <div className="empty">{state.error}</div>
               ) : state.loading && (state.entries.length === 0 || slowLoading) ? (
-                <div className="files__loading" role="status">
-                  <span className="files__loading-box">
-                    <span className="files__spinner" aria-hidden="true" />
-                    正在载入…
-                  </span>
-                </div>
+                slowLoading ? (
+                  <div className="files__loading" role="status">
+                    <span className="files__loading-box">
+                      <span className="files__spinner" aria-hidden="true" />
+                      正在载入…
+                    </span>
+                  </div>
+                ) : (
+                  // 刚换目录、新列表还没回来：先照旧显示上一个目录的行，不闪一下“正在载入”；
+                  // 这些行点不了、拖不上去，免得拼出「新目录/旧文件名」
+                  staleRows.map((f) => (
+                    <div key={f.name} className="grid-row files__cols files__row files__row--stale" aria-hidden="true">
+                      <RowCells entry={f} />
+                    </div>
+                  ))
+                )
               ) : state.entries.length === 0 ? (
                 <div className="empty">此目录为空</div>
               ) : (
@@ -605,37 +634,17 @@ export function FilesPanel({ files, session, follow }: Props) {
                         if (tableRef.current) startDrag(e, tableRef.current, f.name);
                       }}
                       onDoubleClick={(e) => {
-                        if (!isToggleSelect(e) && !e.shiftKey) activate(f);
+                        if (!isToggleSelect(e) && !e.shiftKey) activate(cwd, f);
                       }}
                       onContextMenu={(e) => {
                         e.stopPropagation();
-                        const next = contextSelect(files.store.get().selection, f.name);
-                        setSel(next);
-                        openMenu(e, contextItems(state.entries.filter((x) => next.ids.has(x.name))));
+                        setSel(contextSelect(files.store.get().selection, f.name));
+                        openMenu(e, contextItems(here(), current()));
                       }}
                       onDragOver={f.kind === 'dir' ? dragOver({ path, where: 'row' }) : undefined}
                       onDrop={f.kind === 'dir' ? dropOn(path) : undefined}
                     >
-                      <span className="files__name">
-                        {f.kind === 'dir' ? (
-                          <FolderFillIcon size={15} />
-                        ) : (
-                          <FileIcon size={15} style={{ opacity: 0.7, flex: '0 0 auto' }} />
-                        )}
-                        <span className="ellipsis">{f.name}</span>
-                      </span>
-                      <span className="files__right muted">
-                        {loading
-                          ? `正在打开${progress === null ? '…' : ` ${Math.floor(progress * 100)}%`}`
-                          : f.kind === 'dir'
-                            ? '--'
-                            : f.kind === 'link'
-                              ? '链接'
-                              : formatBytesLong(f.size)}
-                      </span>
-                      <span className="muted">{formatMtime(f.mtime)}</span>
-                      <span className="muted mono files__perm">{f.perm}</span>
-                      <span className="muted ellipsis">{f.owner}</span>
+                      <RowCells entry={f} opening={loading ? progress : undefined} />
                       {loading && (
                         <span
                           className={`files__open-bar${progress === null ? ' files__open-bar--wait' : ''}`}
@@ -669,13 +678,13 @@ export function FilesPanel({ files, session, follow }: Props) {
       </div>
       {permFor && (
         <PermissionsDialog
-          cwd={cwd}
-          entries={permFor}
+          cwd={permFor.dir}
+          entries={permFor.list}
           onCancel={() => setPermFor(null)}
           onApply={(mode, scope) => {
-            const list = permFor;
+            const { dir, list } = permFor;
             setPermFor(null);
-            void files.chmodMany(list, mode, scope);
+            void files.chmodMany(dir, list, mode, scope);
           }}
         />
       )}
@@ -690,6 +699,30 @@ export function FilesPanel({ files, session, follow }: Props) {
         />
       )}
     </div>
+  );
+}
+
+/** 文件表一行里的各列；opening 是正在读进编辑器的进度（还没开始读为 null，没在读为 undefined） */
+function RowCells({ entry: f, opening }: { entry: FileEntry; opening?: number | null }) {
+  return (
+    <>
+      <span className="files__name">
+        {f.kind === 'dir' ? <FolderFillIcon size={15} /> : <FileIcon size={15} style={{ opacity: 0.7, flex: '0 0 auto' }} />}
+        <span className="ellipsis">{f.name}</span>
+      </span>
+      <span className="files__right muted">
+        {opening !== undefined
+          ? `正在打开${opening === null ? '…' : ` ${Math.floor(opening * 100)}%`}`
+          : f.kind === 'dir'
+            ? '--'
+            : f.kind === 'link'
+              ? '链接'
+              : formatBytesLong(f.size)}
+      </span>
+      <span className="muted">{formatMtime(f.mtime)}</span>
+      <span className="muted mono files__perm">{f.perm}</span>
+      <span className="muted ellipsis">{f.owner}</span>
+    </>
   );
 }
 

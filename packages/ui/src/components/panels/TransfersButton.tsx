@@ -1,7 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatBytesLong, formatEta, formatRate } from '../../core/format';
 import { useStore } from '../../core/store';
 import { clearFinishedTransfers, transfersStore, type TransferItem } from '../../core/transfers-store';
+
+/** 列表弹层和按钮之间、和窗口边缘之间留的空 */
+const POP_GAP = 6;
+const POP_EDGE = 8;
+/** 弹层最高时的高度（标题一行 + 列表最多 260px），下面放得下就朝下开 */
+const POP_FULL = 32 + 260 + 2;
+
+/**
+ * 弹层朝哪边开、最高多高：按钮下面放得下整个弹层就朝下，放不下且上面更宽敞就朝上（按钮在窗口底部的面板里时）。
+ * 高度不超过那一边剩下的空间，列表在里面滚动
+ */
+function placePop(anchor: DOMRect, viewportHeight: number): { up: boolean; max: number } {
+  const below = viewportHeight - anchor.bottom - POP_GAP - POP_EDGE;
+  const above = anchor.top - POP_GAP - POP_EDGE;
+  const up = below < POP_FULL && above > below;
+  return { up, max: Math.max(80, up ? above : below) };
+}
 
 function statusText(t: TransferItem): string {
   if (t.status === 'done') return `已完成 · ${formatBytesLong(t.total)}`;
@@ -32,7 +49,20 @@ function summary(list: TransferItem[]): { label: string; pct: number | null; fai
 export function TransfersButton() {
   const list = useStore(transfersStore);
   const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<{ up: boolean; max: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+
+  // 画出来之前量好朝哪边开，窗口大小变了再量
+  useLayoutEffect(() => {
+    if (!open) return;
+    const measure = () => {
+      const r = ref.current?.getBoundingClientRect();
+      if (r) setPlace(placePop(r, window.innerHeight));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -72,7 +102,12 @@ export function TransfersButton() {
         )}
       </button>
       {open && (
-        <div role="dialog" aria-label="传输" className="xfer-pop">
+        <div
+          role="dialog"
+          aria-label="传输"
+          className={`xfer-pop${place?.up ? ' xfer-pop--up' : ''}`}
+          style={place ? { maxHeight: place.max } : undefined}
+        >
           <div className="xfer-pop__head">
             <strong>传输</strong>
             <button type="button" className="btn" disabled={!finished} onClick={clearFinishedTransfers}>
@@ -82,15 +117,26 @@ export function TransfersButton() {
           <div className="scroll xfer-pop__list">
             {list.map((t) => {
               const pct = t.status === 'done' ? 100 : t.total > 0 ? (t.done / t.total) * 100 : 0;
+              const saved = t.status === 'done' ? t.savedTo : null;
               return (
                 <div key={t.id} className="grid-row xfer__cols xfer__row">
                   <span className={t.dir === 'up' ? 'xfer__up' : 'xfer__down'}>{t.dir === 'up' ? '↑' : '↓'}</span>
                   <span className="ellipsis" title={t.name}>
                     {t.name}
                   </span>
-                  <span className="mono muted ellipsis xfer__route" title={t.route}>
-                    {t.route}
-                  </span>
+                  {saved ? (
+                    // 下载完写实际存到哪（重名时文件名带序号）；路径太长时省略前面，留住文件名
+                    <span className="muted xfer__route xfer__saved" title={`已保存至 ${saved}`}>
+                      <span className="xfer__saved-label">已保存至</span>
+                      <span className="mono xfer__saved-path">
+                        <bdi>{saved}</bdi>
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="mono muted ellipsis xfer__route" title={t.route}>
+                      {t.route}
+                    </span>
+                  )}
                   <span className="xfer__progress">
                     <span className="xfer__track">
                       <span className={`xfer__fill${t.status === 'error' ? ' xfer__fill--error' : ''}`} style={{ width: `${pct}%` }} />

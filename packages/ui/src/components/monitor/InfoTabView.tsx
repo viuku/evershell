@@ -1,4 +1,5 @@
 import type { InfoKind, MonitorStore, SessionInfo, SessionManager } from '../../core/session-manager';
+import { spaceLatin } from '../../core/monitor-tables';
 import { useMaybeStore } from '../../core/store';
 import { NetworkTab } from './NetworkTab';
 import { ProcessTab } from './ProcessTab';
@@ -16,11 +17,12 @@ interface Props {
 const TITLE: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '进程', net: '网络' };
 
 /**
- * 信息页（系统信息 / 进程 / 网络）的外壳：会话没连着时顶上一条提示，数据停在断开时的样子；
+ * 信息页（系统信息 / 进程 / 网络）的外壳：会话没连着时顶上一条提示，数据停在断开时的样子（重连成功才清）；
  * 服务器不支持采集、还没采到数据时显示提示，否则交给各页
  */
 export function InfoTabView({ kind, manager, session, monitor, onReconnect }: Props) {
   const state = useMaybeStore(monitor);
+  const sys = useMaybeStore(manager.getSystemInfo(session.id));
   const snap = state?.snapshot ?? null;
   const connected = session.status === 'connected';
 
@@ -32,14 +34,24 @@ export function InfoTabView({ kind, manager, session, monitor, onReconnect }: Pr
   } else if (!snap.supported) {
     body = <div className="empty">暂不支持该系统的监控</div>;
   } else {
-    body = kind === 'procs' ? <ProcessTab procs={snap.allProcs} /> : <NetworkTab sockets={snap.sockets} />;
+    body =
+      kind === 'procs' ? <ProcessTab procs={snap.allProcs} connected={connected} /> : <NetworkTab sockets={snap.sockets} connected={connected} />;
   }
+
+  // 下面真有断开前的数据时才这么说，不然提示和「暂无数据」对不上
+  const hasData =
+    kind === 'sysinfo'
+      ? sys?.status === 'ok' || snap !== null
+      : snap !== null && (!snap.supported || (kind === 'procs' ? snap.allProcs !== null : snap.sockets !== null));
+  const notConnected = session.status === 'error' ? '连接失败' : session.cancelled ? '未连接' : '连接已断开';
 
   return (
     <section aria-label={`${TITLE[kind]} · ${session.name}`} className={`info-tab${connected ? '' : ' info-tab--stale'}`}>
       {!connected && (
         <div role="status" className="info-tab__banner">
-          <span>{session.status === 'connecting' ? '正在连接…' : '连接已断开，以下为断开前的数据'}</span>
+          <span>
+            {session.status === 'connecting' ? '正在连接…' : hasData ? `${notConnected}，以下为断开前的数据` : notConnected}
+          </span>
           {session.status !== 'connecting' && (
             <button type="button" className="btn btn--xs" onClick={onReconnect}>
               重新连接
@@ -73,7 +85,7 @@ export function SortHead<K extends string>({
       type="button"
       className={`info-sort${on ? ' info-sort--on' : ''}${end ? ' info-sort--end' : ''}`}
       aria-pressed={on}
-      title={`按${label}排序，再次单击可反向排序`}
+      title={`按${spaceLatin(label)}排序，再次单击可反向排序`}
       onClick={() => onSort(by)}
     >
       {label}

@@ -211,6 +211,11 @@
   scroll-margin-top: 22px;
 }
 
+/* 刚换目录、新列表还没回来时照旧显示的上一个目录的行：样子不变（不闪），但点不了、拖不上去 */
+.files__row--stale {
+  pointer-events: none;
+}
+
 /* 双击打开文件时，那一行底下一条进度（读进编辑器要时间，网络慢时不至于像没点上） */
 .files__open-bar {
   position: absolute;
@@ -340,11 +345,15 @@
   color: var(--danger);
 }
 
+/* 默认朝下开；按钮在窗口底部的面板里、下面放不下时朝上开（TransfersButton 的 placePop），
+   最高不超过那一边剩下的空间（max-height 写在元素上），列表在里面滚动 */
 .xfer-pop {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
   z-index: 20;
+  display: flex;
+  flex-direction: column;
   width: 560px;
   max-width: calc(100vw - 40px);
   border: 1px solid var(--line);
@@ -354,7 +363,13 @@
   overflow: hidden;
 }
 
+.xfer-pop--up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
 .xfer-pop__head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -368,6 +383,8 @@
 }
 
 .xfer-pop__list {
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 260px;
   overflow: auto;
 }
@@ -391,6 +408,27 @@
 
 .xfer__route {
   font-size: 11px;
+}
+
+/* 下载完的保存位置：「已保存至」固定，路径太长时省略前面（rtl 让省略号落在左边，bdi 让路径本身照常从左往右排） */
+.xfer__saved {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+
+.xfer__saved-label {
+  flex: 0 0 auto;
+}
+
+.xfer__saved-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
 }
 
 .xfer__progress {
@@ -477,6 +515,10 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 16px;
+}
+
+.perm__note {
+  margin: 0;
 }
 
 .perm__owners {

@@ -61,6 +61,17 @@
   flex: 1 1 240px;
 }
 
+/* 输入框右边的一句提示（如「当前会话未连接」），文字颜色用命令页的 .cmds__flash；
+   commands.css 在后面加载，这里多带一层 .cmdbar 才盖得过它的 flex，不然没提示时也会抢输入框的宽度 */
+.cmdbar .cmdbar__flash {
+  flex: 0 1 auto;
+  white-space: nowrap;
+}
+
+.cmdbar .cmdbar__flash:empty {
+  margin-left: -6px;
+}
+
 /* 命令栏右边的图标按钮：连接状态、搜索、连接设置、底栏开关 */
 .cmdbar__tools {
   display: flex;
@@ -146,7 +157,7 @@
   white-space: nowrap;
 }
 
-/* 外观浮层 */
+/* 外观浮层。窗口矮时整个浮层不高过终端区，标题一行固定，下面的内容滚动 */
 .look {
   position: absolute;
   left: 8px;
@@ -154,6 +165,7 @@
   z-index: 5;
   width: 560px;
   max-width: calc(100% - 16px);
+  max-height: calc(100% - 48px);
   padding: 12px 14px 14px;
   background: var(--bar);
   border: 1px solid var(--line);
@@ -167,9 +179,22 @@
 
 .look__head {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
   font-size: 13px;
+}
+
+/* 左右、下边伸到浮层边上，滚动条贴边；上面多留 2px，选中预设的描边不被裁掉 */
+.look__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+  margin: -2px -14px -14px;
+  padding: 2px 14px 14px;
 }
 
 .look__close {

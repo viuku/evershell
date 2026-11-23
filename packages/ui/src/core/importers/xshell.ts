@@ -53,6 +53,6 @@ export function parseXshell(files: ImportFile[]): ImportResult {
       password: null,
     });
   }
-  if (savedPasswords > 0) b.warn(`${savedPasswords} 个会话保存了密码，但 Xshell 的密码加密与 Windows 账户绑定，无法导入，请在连接时输入`);
+  if (savedPasswords > 0) b.warn(`${savedPasswords} 个会话已保存密码，但 Xshell 的密码加密与 Windows 账户绑定，无法导入，请在连接时输入`);
   return b.result;
 }

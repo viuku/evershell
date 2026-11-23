@@ -104,3 +104,8 @@ export function sortSocketTable(rows: readonly SocketRow[], sort: TableSort<Sock
 export function socketRowKey(r: SocketRow): string {
   return `${r.pid ?? '-'}|${r.listenIp ?? '-'}|${r.port ?? '-'}|${r.name}`;
 }
+
+/** 嵌进中文句子的列名：英文、数字开头或结尾的，那一边留一个空格（「按 CPU 排序」）；中文的照原样 */
+export function spaceLatin(label: string): string {
+  return `${/^[A-Za-z0-9]/.test(label) ? ' ' : ''}${label}${/[A-Za-z0-9]$/.test(label) ? ' ' : ''}`;
+}

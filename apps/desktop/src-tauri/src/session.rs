@@ -14,7 +14,9 @@ use ssh_core::{
     Auth, ConnectConfig, Connection, HostKeyCheck, MonitorDetail, MonitorHandle, MonitorSnapshot, OutputAck, ShellEvent,
     SystemInfo,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::transfer::RecentKeys;
 
 pub type SessionId = String;
 
@@ -24,6 +26,9 @@ pub enum Error {
     Ssh(#[from] ssh_core::Error),
     #[error("会话不存在或已关闭")]
     NotFound,
+    /// 连接中途被取消（[`SessionManager::cancel_connect`]）
+    #[error("连接已取消")]
+    Cancelled,
 }
 
 pub struct ConnectParams {
@@ -63,6 +68,10 @@ struct Entry {
 pub struct SessionManager {
     sessions: Arc<Mutex<HashMap<SessionId, Entry>>>,
     next_id: AtomicU64,
+    /// 正在连接、可以取消的（键由前端给）
+    pending: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// 取消比连接请求先到的（两次 invoke 的到达顺序没有保证）
+    cancelled_early: RecentKeys,
 }
 
 impl SessionManager {
@@ -73,7 +82,47 @@ impl SessionManager {
     /// 建立连接、登录并打开 shell。远端输出和退出事件通过 `on_event` 送出，`Exit` 之后不再有事件。
     /// 输出显示完要调 [`Self::ack`] 回执，否则积压到上限后就不再送新的输出。
     /// 内部会 spawn 任务，必须在 tokio 运行时里调用。
+    /// TCP、SSH 握手、认证各有时限（ssh_core::connect_tcp、ssh_core::ConnectConfig），超时报中文错误
     pub async fn connect<F>(&self, params: ConnectParams, on_event: F) -> Result<Connected, Error>
+    where
+        F: Fn(ShellEvent) + Send + 'static,
+    {
+        self.connect_cancellable(None, params, on_event).await
+    }
+
+    /// 同 [`Self::connect`]；`key` 有值时可以用 [`Self::cancel_connect`] 中途取消（关掉还在连接的标签）。
+    /// 取消时连接任务连同 russh 的后台任务一起结束，返回 [`Error::Cancelled`]
+    pub async fn connect_cancellable<F>(&self, key: Option<&str>, params: ConnectParams, on_event: F) -> Result<Connected, Error>
+    where
+        F: Fn(ShellEvent) + Send + 'static,
+    {
+        let Some(key) = key else {
+            return self.open(params, on_event).await;
+        };
+        if self.cancelled_early.take(key) {
+            return Err(Error::Cancelled);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(key.to_string(), tx);
+        let result = tokio::select! {
+            r = self.open(params, on_event) => r,
+            Ok(()) = rx => Err(Error::Cancelled),
+        };
+        self.pending.lock().unwrap().remove(key);
+        result
+    }
+
+    /// 取消 `key` 那次连接。已经连上的不管（界面拿到会话后自己关）；还没开始的记下，开始时直接取消
+    pub fn cancel_connect(&self, key: &str) {
+        match self.pending.lock().unwrap().remove(key) {
+            Some(tx) => {
+                let _ = tx.send(());
+            }
+            None => self.cancelled_early.push(key),
+        }
+    }
+
+    async fn open<F>(&self, params: ConnectParams, on_event: F) -> Result<Connected, Error>
     where
         F: Fn(ShellEvent) + Send + 'static,
     {
@@ -111,13 +160,13 @@ impl SessionManager {
                     Op::Resize(cols, rows) => shell.resize(cols, rows).await,
                     Op::Close => {
                         if let Err(e) = conn.disconnect().await {
-                            log::debug!("[{op_id}] 断开时出错: {e}");
+                            log::debug!("[{op_id}] 断开时出错：{:?}", e.to_string());
                         }
                         break;
                     }
                 };
                 if let Err(e) = result {
-                    log::warn!("[{op_id}] 操作失败，关闭会话: {e}");
+                    log::warn!("[{op_id}] 操作失败，关闭会话：{:?}", e.to_string());
                     let _ = conn.disconnect().await;
                     break;
                 }
@@ -139,7 +188,7 @@ impl SessionManager {
             log::info!("[{ev_id}] 会话结束");
         });
 
-        log::info!("[{id}] 已连接 {}:{}", params.host, params.port);
+        log::info!("[{id}] 已连接 {:?}:{}", params.host, params.port);
         Ok(Connected { id, fingerprint })
     }
 

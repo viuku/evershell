@@ -112,7 +112,7 @@ describe('Xshell', () => {
     expect(r.servers).toHaveLength(2);
     expect(r.issues).toHaveLength(1);
     expect(r.issues[0]!.message).toContain('TELNET');
-    expect(r.warnings.some((w) => w.includes('1 个会话保存了密码'))).toBe(true);
+    expect(r.warnings.some((w) => w.includes('1 个会话已保存密码'))).toBe(true);
   });
 
   it('accepts a UTF-16 file and rejects non-session files', () => {
@@ -159,6 +159,23 @@ describe('PuTTY', () => {
     expect(decodeSessionName('prod%20web')).toBe('prod web');
     expect(decodeSessionName('%E8%B7%B3%E6%9D%BF')).toBe('跳板');
     expect(decodeSessionName('plain')).toBe('plain');
+  });
+
+  it('falls back to GBK for session names saved by PuTTY on Chinese Windows', () => {
+    expect(decodeSessionName('%CC%F8%B0%E5')).toBe('跳板');
+    expect(decodeSessionName('%C9%FA%B2%FA%20%B7%FE%CE%F1%C6%F7')).toBe('生产 服务器');
+    // UTF-8 解得通的照旧按 UTF-8
+    expect(decodeSessionName('%E6%B5%8B%E8%AF%95')).toBe('测试');
+    const reg = [
+      'Windows Registry Editor Version 5.00',
+      '',
+      '[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\%B2%E2%CA%D4%20web]',
+      '"HostName"="192.0.2.30"',
+      '"Protocol"="ssh"',
+      '"UserName"="ops"',
+      '',
+    ].join('\r\n');
+    expect(parsePuTTY([textFile('putty-gbk.reg', reg)]).servers.map((s) => s.name)).toEqual(['测试 web']);
   });
 
   it('reads the UTF-16 .reg export and skips Default Settings / non-ssh', () => {
@@ -252,6 +269,22 @@ describe('EverShell export file', () => {
     expect(byName(r, 'db-01')).toMatchObject({ auth: 'key', keyLabel: 'db_ed25519', advanced: { encoding: 'GBK' } });
     expect(byName(r, 'bastion').advanced).toMatchObject({ proxy: 'socks5', proxyHost: 'proxy.example.com', keepAliveSecs: 60 });
     expect(r.issues).toHaveLength(0);
+  });
+
+  it('leaves out a jump server that is not in the file, so overwriting keeps the existing one', () => {
+    const doc = {
+      format: 'evershell-connections',
+      version: 1,
+      folders: [],
+      servers: [
+        { id: 'a', name: 'a', host: '192.0.2.1', advanced: { jumpServerId: 'missing', encoding: 'GBK' } },
+        { id: 'b', name: 'b', host: '192.0.2.2', advanced: { jumpServerId: null } },
+      ],
+    };
+    const p = parseEverShell([textFile('x.json', JSON.stringify(doc))]);
+    expect(byName(p, 'a').advanced).toMatchObject({ encoding: 'GBK' });
+    expect(byName(p, 'a').advanced).not.toHaveProperty('jumpServerId');
+    expect(byName(p, 'b').advanced?.jumpServerId).toBeNull();
   });
 
   it('rejects foreign json and flags newer versions', () => {

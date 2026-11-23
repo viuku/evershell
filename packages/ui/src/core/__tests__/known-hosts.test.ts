@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HostKeyInfo, SecretStore } from '../../types';
-import { applyHostKeyDecision, KnownHostsStore, lineFor, withTrustOnce } from '../known-hosts';
+import { applyHostKeyDecision, hostKeyTypes, KnownHostsStore, lineFor, uniqueFingerprints, withTrustOnce } from '../known-hosts';
 
 function memorySecrets(): SecretStore & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -71,6 +71,99 @@ describe('KnownHostsStore', () => {
       remove: async () => {},
     });
     expect(await store.load()).toBe('');
+  });
+});
+
+describe('KnownHostsStore 读不出来时不覆盖', () => {
+  /** 保险箱里有记录，调了 fail() 之后读失败（钥匙串一时拒绝访问之类）；记下每次写入 */
+  function flakySecrets(initial: string) {
+    const writes: string[] = [];
+    let failing = false;
+    const secrets: SecretStore = {
+      available: true,
+      get: async () => {
+        if (failing) throw new Error('钥匙串拒绝访问');
+        return initial;
+      },
+      set: async (_id, v) => void writes.push(v),
+      remove: async () => {},
+    };
+    return { secrets, writes, fail: () => (failing = true) };
+  }
+
+  it('信任新服务器时读不出旧记录：不写入、报错，旧记录原样留着', async () => {
+    const s = flakySecrets('old.example ssh-ed25519 AAAAkeyB\n');
+    const store = new KnownHostsStore(s.secrets);
+    s.fail();
+    await expect(store.trust('a.example', 22, keyA)).rejects.toThrow('为避免将其覆盖');
+    expect(s.writes).toEqual([]);
+  });
+
+  it('更新密钥、同步改写时读不出来也一样中止', async () => {
+    const s = flakySecrets('h ssh-ed25519 AAAAkeyA\n');
+    const store = new KnownHostsStore(s.secrets);
+    s.fail();
+    await expect(
+      store.replace({ kind: 'changed', host: 'h', port: 22, key: keyB, recorded: [{ key: keyA, line: 'h ssh-ed25519 AAAAkeyA', exact: true }] }),
+    ).rejects.toThrow();
+    await expect(store.editLines(() => [])).rejects.toThrow();
+    expect(s.writes).toEqual([]);
+  });
+
+  it('同步读全部行时读不出来就抛错，不当成没有记录；连接校验照旧当作空记录', async () => {
+    const s = flakySecrets('h ssh-ed25519 AAAAkeyA\n');
+    const store = new KnownHostsStore(s.secrets);
+    expect(await store.lines()).toEqual(['h ssh-ed25519 AAAAkeyA']);
+    s.fail();
+    await expect(store.lines()).rejects.toThrow();
+    expect(await store.load()).toBe('');
+  });
+
+  it('一次读失败不影响排在后面的修改', async () => {
+    const secrets = memorySecrets();
+    let failOnce = true;
+    const get = secrets.get;
+    secrets.get = async (id) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('钥匙串拒绝访问');
+      }
+      return get(id);
+    };
+    const store = new KnownHostsStore(secrets);
+    await expect(store.trust('a', 22, keyA)).rejects.toThrow();
+    await store.trust('b', 22, keyB);
+    expect(await store.load()).toBe('b ssh-ed25519 AAAAkeyB\n');
+  });
+
+  it('网页端（没有保险箱）存不进本地存储时报错', async () => {
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+      },
+      removeItem: () => {},
+    };
+    try {
+      const store = new KnownHostsStore({ ...memorySecrets(), available: false });
+      await expect(store.trust('a', 22, keyA)).rejects.toThrow('本机存储空间不足');
+    } finally {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
+});
+
+describe('记录里的密钥类型和指纹', () => {
+  const rsa: HostKeyInfo = { algorithm: 'ssh-rsa', fingerprint: 'SHA256:rrr', openssh: 'ssh-rsa AAAArsa' };
+  const entries = [
+    { key: rsa, line: 'h ssh-rsa AAAArsa', exact: true },
+    { key: keyA, line: 'h ssh-ed25519 AAAAkeyA', exact: true },
+    { key: rsa, line: 'h,10.0.0.1 ssh-rsa AAAArsa', exact: false },
+  ];
+
+  it('去重、照原顺序', () => {
+    expect(hostKeyTypes(entries)).toEqual(['ssh-rsa', 'ssh-ed25519']);
+    expect(uniqueFingerprints(entries)).toEqual(['SHA256:rrr', 'SHA256:aaa']);
   });
 });
 

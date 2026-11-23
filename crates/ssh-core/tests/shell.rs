@@ -9,7 +9,7 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{KeypairData, RsaKeypair};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Msg, Server as _, Session};
-use russh::{Channel, ChannelId, Pty};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use ssh_core::{
     Auth, ConnectConfig, Connection, Error, HostKey, HostKeyCheck, HostKeyProblem, OUTPUT_ACK_BATCH,
     OUTPUT_HIGH_WATER, OutputAck, Shell, ShellEvent, connect_tcp, known_hosts,
@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 
 /// 测试密钥在运行时现场生成，仓库里不放私钥
 struct TestKeys {
@@ -295,7 +296,7 @@ async fn password_login_echo_resize_and_exit() {
 async fn wrong_password_is_auth_failed() {
     let (port, log) = start_server_logged().await;
     let err = connect(port, Auth::Password("nope".into())).await.err().unwrap();
-    assert!(matches!(err, Error::AuthFailed), "{err}");
+    assert!(matches!(err, Error::AuthFailed(_)), "{err}");
     // 和 OpenSSH 一样先问一句要不要认证，再发密码
     assert_eq!(log.methods(), ["none", "password"]);
 }
@@ -326,7 +327,7 @@ async fn saved_password_is_not_sent_when_server_needs_none() {
 async fn empty_password_is_not_sent_to_server_that_needs_one() {
     let (port, log) = start_server_logged().await;
     let err = connect(port, Auth::Password(String::new())).await.err().unwrap();
-    assert!(matches!(err, Error::AuthFailed), "{err}");
+    assert!(matches!(err, Error::AuthFailed(_)), "{err}");
     assert_eq!(log.methods(), ["none"]);
 }
 
@@ -334,7 +335,7 @@ async fn empty_password_is_not_sent_to_server_that_needs_one() {
 async fn ed25519_and_rsa_key_login() {
     let port = start_server().await;
     for pem in [pem(&keys().ed25519), pem(&keys().rsa)] {
-        let auth = Auth::PrivateKey { pem, passphrase: None };
+        let auth = Auth::PrivateKey { pem, passphrase: None, password: None };
         let conn = connect(port, auth).await.unwrap();
         let (shell, mut rx) = open_shell(&conn).await;
         shell.write(b"ping").await.unwrap();
@@ -401,7 +402,7 @@ async fn real_openssh() {
     let (host, port) = addr.rsplit_once(':').unwrap();
     let stream = connect_tcp(host, port.parse().unwrap()).await.unwrap();
     let pem = std::fs::read_to_string(key).unwrap();
-    let conn = Connection::connect(stream, &user, Auth::PrivateKey { pem, passphrase: None }, &accept_any())
+    let conn = Connection::connect(stream, &user, Auth::PrivateKey { pem, passphrase: None, password: None }, &accept_any())
         .await
         .unwrap();
     let (shell, mut rx) = open_shell(&conn).await;
@@ -665,7 +666,7 @@ async fn real_openssh_yes_then_ctrl_c() {
     let (host, port) = addr.rsplit_once(':').unwrap();
     let stream = connect_tcp(host, port.parse().unwrap()).await.unwrap();
     let pem = std::fs::read_to_string(key).unwrap();
-    let conn = Connection::connect(stream, &user, Auth::PrivateKey { pem, passphrase: None }, &accept_any())
+    let conn = Connection::connect(stream, &user, Auth::PrivateKey { pem, passphrase: None, password: None }, &accept_any())
         .await
         .unwrap();
     let (shell, mut rx) = open_shell(&conn).await;
@@ -772,4 +773,214 @@ fn host_key_problem_serializes_for_the_ui() {
     assert_eq!(json["kind"], "unknown");
     assert_eq!(json["key"]["fingerprint"], key.fingerprint.as_str());
     assert_eq!(json["otherTypes"], serde_json::json!([]));
+}
+
+// ---------- 认证方式、报错文字 ----------
+
+/// 认证方式受限的服务端：只接受 `methods` 里的方式。`key_then_password` 时私钥只算过一半，
+/// 还要密码 secret（OpenSSH 的 `AuthenticationMethods publickey,password`）
+#[derive(Clone)]
+struct GateServer {
+    key_then_password: bool,
+    key_ok: bool,
+    auth_log: AuthLog,
+}
+
+impl server::Server for GateServer {
+    type Handler = Self;
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+        self.clone()
+    }
+}
+
+impl server::Handler for GateServer {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+        self.auth_log.push("none");
+        Ok(server::Auth::reject())
+    }
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<server::Auth, Self::Error> {
+        self.auth_log.push("password");
+        let ok = password == "secret" && (!self.key_then_password || self.key_ok);
+        // 和 OpenSSH 一样，密码不对时仍列出密码，可以再试
+        Ok(if ok {
+            server::Auth::Accept
+        } else {
+            server::Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: false,
+            }
+        })
+    }
+
+    async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<server::Auth, Self::Error> {
+        self.auth_log.push("publickey");
+        if key.key_data() != keys().ed25519.public_key().key_data() {
+            return Ok(server::Auth::reject());
+        }
+        if self.key_then_password {
+            self.key_ok = true;
+            return Ok(server::Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: true,
+            });
+        }
+        Ok(server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+}
+
+async fn start_gate(methods: &[MethodKind], key_then_password: bool) -> (u16, AuthLog) {
+    let config = Arc::new(server::Config {
+        keys: vec![keys().host.clone()],
+        methods: MethodSet::from(methods),
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let auth_log = AuthLog::default();
+    let mut server = GateServer { key_then_password, key_ok: false, auth_log: auth_log.clone() };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { server.run_on_socket(config, &listener).await });
+    (port, auth_log)
+}
+
+fn key_auth(password: Option<&str>) -> Auth {
+    Auth::PrivateKey { pem: pem(&keys().ed25519), passphrase: None, password: password.map(str::to_owned) }
+}
+
+/// 密码不对、私钥不对的报错以「认证失败」开头（界面据此弹框要密码）
+#[tokio::test]
+async fn wrong_credentials_say_which() {
+    let port = start_server().await;
+    let err = connect(port, Auth::Password("nope".into())).await.err().unwrap();
+    assert_eq!(err.to_string(), "认证失败：用户名或密码不正确");
+    let stranger = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let auth = Auth::PrivateKey { pem: pem(&stranger), passphrase: None, password: None };
+    let err = connect(port, auth).await.err().unwrap();
+    assert_eq!(err.to_string(), "认证失败：服务器不接受该私钥，或用户名不正确");
+}
+
+/// 服务器不接受密码：说清楚它接受什么，密码不发出去；不带密码时也不能报「认证失败」，否则界面会白问一遍密码
+#[tokio::test]
+async fn server_that_only_takes_keys_is_explained() {
+    let (port, log) = start_gate(&[MethodKind::PublicKey], false).await;
+    for auth in [Auth::Password("secret".into()), Auth::Password(String::new())] {
+        let err = connect(port, auth).await.err().unwrap();
+        assert!(matches!(err, Error::AuthUnsupported(_)), "{err}");
+        assert_eq!(err.to_string(), "服务器不接受密码登录，仅允许：公钥");
+    }
+    assert_eq!(log.methods(), ["none", "none"], "密码不应发出去");
+}
+
+#[tokio::test]
+async fn keyboard_interactive_is_explained() {
+    let (port, _) = start_gate(&[MethodKind::KeyboardInteractive], false).await;
+    let err = connect(port, Auth::Password("secret".into())).await.err().unwrap();
+    assert_eq!(err.to_string(), "该服务器仅允许键盘交互认证（常用于二次验证），EverShell 暂不支持该认证方式");
+
+    let (port, _) = start_gate(&[MethodKind::Password, MethodKind::KeyboardInteractive], false).await;
+    let err = connect(port, key_auth(None)).await.err().unwrap();
+    assert_eq!(err.to_string(), "服务器不接受私钥登录，仅允许：密码、键盘交互（EverShell 暂不支持键盘交互认证）");
+}
+
+/// 私钥过了、服务器还要密码：有密码就接着用密码，没有就说清楚
+#[tokio::test]
+async fn key_then_password() {
+    let (port, log) = start_gate(&[MethodKind::PublicKey], true).await;
+    let conn = connect(port, key_auth(Some("secret"))).await.unwrap();
+    conn.disconnect().await.unwrap();
+    assert_eq!(log.methods(), ["none", "publickey", "password"]);
+
+    let err = connect(port, key_auth(None)).await.err().unwrap();
+    assert_eq!(err.to_string(), "私钥已通过验证，服务器还要求密码认证，当前连接未提供密码");
+    let err = connect(port, key_auth(Some("nope"))).await.err().unwrap();
+    assert_eq!(err.to_string(), "认证失败：用户名或密码不正确");
+}
+
+/// 私钥要口令、口令不对：用私钥库里那套中文说明，不带英文原文
+#[tokio::test]
+async fn locked_key_errors_in_chinese() {
+    let port = start_server().await;
+    let locked = keys().ed25519.encrypt(&mut rand::rng(), "pw").unwrap();
+    let locked = pem(&locked);
+    let with = |passphrase: Option<&str>| Auth::PrivateKey {
+        pem: locked.clone(),
+        passphrase: passphrase.map(str::to_owned),
+        password: None,
+    };
+    let err = connect(port, with(None)).await.err().unwrap();
+    assert_eq!(err.to_string(), "无法使用私钥：该私钥已设置口令，请输入口令");
+    let err = connect(port, with(Some("wrong"))).await.err().unwrap();
+    assert_eq!(err.to_string(), "无法使用私钥：口令不正确");
+    connect(port, with(Some("pw"))).await.unwrap().disconnect().await.unwrap();
+}
+
+// ---------- 连接超时、取消 ----------
+
+/// 一个只收不回的服务端：`hello` 不为空时先发这一行（假装回了 SSH 版本信息），之后一直读，
+/// 读到连接被关掉时通过返回的接收端报告
+async fn start_silent(hello: &'static [u8]) -> (u16, oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (closed_tx, closed_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(hello).await.unwrap();
+        let mut buf = [0u8; 4096];
+        while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        let _ = closed_tx.send(());
+    });
+    (port, closed_rx)
+}
+
+fn quick_handshake() -> ConnectConfig {
+    let mut cfg = accept_any();
+    cfg.handshake_timeout = Duration::from_millis(300);
+    cfg
+}
+
+/// 端口通但不回 SSH 版本信息：在时限内报错，不会一直停在「正在连接」
+#[tokio::test]
+async fn silent_server_times_out() {
+    let (port, closed) = start_silent(b"").await;
+    let stream = connect_tcp("127.0.0.1", port).await.unwrap();
+    let started = Instant::now();
+    let err = Connection::connect(stream, "tester", Auth::Password("x".into()), &quick_handshake()).await.err().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(err.to_string().ends_with("秒内未完成 SSH 握手，对方可能不是 SSH 服务，或网络不稳定"), "{err}");
+    tokio::time::timeout(Duration::from_secs(2), closed).await.expect("超时后连接应已关掉").unwrap();
+}
+
+/// 回了版本信息、密钥交换卡住：russh 已经把会话放进后台任务，超时后它也要结束、把连接关掉
+#[tokio::test]
+async fn stalled_key_exchange_leaves_nothing_behind() {
+    let (port, closed) = start_silent(b"SSH-2.0-Stall_1.0\r\n").await;
+    let stream = connect_tcp("127.0.0.1", port).await.unwrap();
+    let err = Connection::connect(stream, "tester", Auth::Password("x".into()), &quick_handshake()).await.err().unwrap();
+    assert!(err.to_string().contains("未完成 SSH 握手"), "{err}");
+    tokio::time::timeout(Duration::from_secs(2), closed).await.expect("后台的会话任务应已结束、关掉连接").unwrap();
+}
+
+/// 连接中途取消（关掉还在连接的标签）：丢掉 connect 的 future，后台任务一样结束
+#[tokio::test]
+async fn dropped_connect_leaves_nothing_behind() {
+    let (port, closed) = start_silent(b"SSH-2.0-Stall_1.0\r\n").await;
+    let stream = connect_tcp("127.0.0.1", port).await.unwrap();
+    let cfg = accept_any();
+    let connecting = Connection::connect(stream, "tester", Auth::Password("x".into()), &cfg);
+    assert!(tokio::time::timeout(Duration::from_millis(300), connecting).await.is_err());
+    tokio::time::timeout(Duration::from_secs(2), closed).await.expect("取消后连接应已关掉").unwrap();
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_ADVANCED, type FolderRecord, type HostsData, type ServerRecord } from '../../hosts-store';
+import type { KeysData } from '../../key-library';
 import { parseEverShell } from '../evershell';
 import { buildExport, EXPORT_FORMAT, EXPORT_VERSION, exportFileName } from '../export';
 import { mergeImport } from '../merge';
@@ -75,6 +76,46 @@ describe('export file', () => {
     const text = JSON.stringify(file);
     expect(text).not.toMatch(/"password"\s*:|privateKey|passphrase|createdAt|lastConnectedAt|deletedAt/);
     expect(exportFileName(new Date(2026, 9, 17))).toBe('evershell-connections-20261017.json');
+  });
+
+  it('writes the key library name into keyLabel instead of the keyId', () => {
+    const keys: KeysData = {
+      version: 1,
+      migratedServerKeys: true,
+      keys: [
+        { id: 'key_dmit', name: 'dmit', algorithm: 'RSA', bits: 2048, fingerprint: 'SHA256:x', createdAt: T, updatedAt: T, deletedAt: null },
+        { id: 'key_gone', name: 'old', algorithm: 'RSA', bits: 2048, fingerprint: 'SHA256:y', createdAt: T, updatedAt: T, deletedAt: T },
+      ],
+    };
+    const withKeys: HostsData = {
+      ...data,
+      servers: [
+        server('k1', { name: 'lib', auth: 'key', keyId: 'key_dmit', keyLabel: 'id_rsa' }),
+        server('k2', { name: 'deleted-key', auth: 'key', keyId: 'key_gone', keyLabel: 'id_old' }),
+        server('k3', { name: 'not-chosen', auth: 'key', keyId: null, keyLabel: 'db.ppk' }),
+        server('k4', { name: 'password', auth: 'password', keyId: null, keyLabel: null }),
+      ],
+    };
+    const file = buildExport(withKeys, null, new Date(T), keys);
+    const label = (name: string) => file.servers.find((s) => s.name === name)!.keyLabel;
+    expect(label('lib')).toBe('dmit');
+    // 选的私钥已经删了、还没选私钥的：照原样
+    expect(label('deleted-key')).toBe('id_old');
+    expect(label('not-chosen')).toBe('db.ppk');
+    expect(label('password')).toBeNull();
+    expect(JSON.stringify(file)).not.toContain('keyId');
+    // 不给私钥库时照原样
+    expect(buildExport(withKeys, null, new Date(T)).servers.find((s) => s.name === 'lib')!.keyLabel).toBe('id_rsa');
+
+    // 导回来：没有 keyId，keyLabel 是私钥名，编辑连接、连接时据此提示
+    const parsed = parseEverShell([{ path: 'export.json', bytes: new TextEncoder().encode(JSON.stringify(file)) }]);
+    const out = mergeImport({ version: 1, folders: [], servers: [] }, parsed, {
+      selected: new Set(parsed.servers.map((s) => s.id)),
+      policy: 'skip',
+      target: { kind: 'root' },
+      now: T,
+    });
+    expect(out.data.servers.find((s) => s.name === 'lib')).toMatchObject({ auth: 'key', keyId: null, keyLabel: 'dmit' });
   });
 
   it('exports a selected folder subtree and selected servers at the top level', () => {

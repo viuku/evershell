@@ -8,8 +8,9 @@ import { SortHead } from './InfoTabView';
 /**
  * 网络页：每个监听的地址和端口是哪个程序开的、连了几个 IP、几条连接、上传下载速度；
  * 主动连出去的连接按进程汇总成一行，监听 IP 和端口写「-」
+ * connected 为 false 时还没取到连接就断开了，不再显示「正在读取…」
  */
-export function NetworkTab({ sockets }: { sockets: SocketTable | null }) {
+export function NetworkTab({ sockets, connected }: { sockets: SocketTable | null; connected: boolean }) {
   const sort = useStore(socketTableSort);
   const [selected, setSelected] = useState<string | null>(null);
   const rows = useMemo(() => (sockets ? sortSocketTable(sockets.rows, sort) : null), [sockets, sort]);
@@ -17,7 +18,7 @@ export function NetworkTab({ sockets }: { sockets: SocketTable | null }) {
   const hidden = rows?.some((r) => r.pid === null) ?? false;
 
   if (sockets && !sockets.available) {
-    return <div className="empty">服务器上没有 ss 命令，无法查看网络连接（安装 iproute2 后即可使用）</div>;
+    return <div className="empty">服务器未安装 ss 命令，无法查看网络连接（安装 iproute2 后即可使用）</div>;
   }
 
   return (
@@ -34,9 +35,9 @@ export function NetworkTab({ sockets }: { sockets: SocketTable | null }) {
       </div>
       {hidden && <div className="info-table__note">当前未以 root 身份登录，无法查看其他用户的端口所属程序，这些行的 PID 和名称显示为「-」</div>}
       {!rows ? (
-        <div className="empty">正在读取…</div>
+        <div className="empty">{connected ? '正在读取…' : '暂无数据'}</div>
       ) : rows.length === 0 ? (
-        <div className="empty">没有监听端口或网络连接</div>
+        <div className="empty">暂无监听端口或网络连接</div>
       ) : (
         rows.map((r) => {
           const key = socketRowKey(r);

@@ -40,7 +40,8 @@ pub struct WebSession {
 #[wasm_bindgen]
 impl WebSession {
     /// `relay_url` 是完整的中转地址（含目标主机和令牌）。
-    /// `private_key` 有值时用私钥认证，否则用 `password`。
+    /// `private_key` 有值时用私钥认证，否则用 `password`；两个都给时，服务器认可私钥后还要密码（多重认证）就接着用 `password`。
+    /// 中转握手限时 [`RELAY_TIMEOUT`]，SSH 握手、认证的时限见 `ssh_core::ConnectConfig`。
     /// `on_data(bytes)` 收到的输出显示完要调 [`WebSession::ack`] 回执；`on_exit(code, reason)` 见 ShellEvent::Exit。
     /// `host`、`port` 是 SSH 服务器（查 known_hosts 用），`known_hosts` 是 OpenSSH 格式的指纹记录。
     /// 指纹没通过时抛出 `{ kind: 'hostKey', problem }`（problem 见 types.ts 的 HostKeyProblem），其它错误抛 Error
@@ -63,7 +64,7 @@ impl WebSession {
 
         let stream = open_relay(&relay_url).await?;
         let auth = match private_key {
-            Some(pem) => Auth::PrivateKey { pem, passphrase },
+            Some(pem) => Auth::PrivateKey { pem, passphrase, password },
             None => Auth::Password(password.unwrap_or_default()),
         };
         let cfg = ConnectConfig::new(HostKeyCheck::KnownHosts { host, port, known_hosts });
@@ -311,6 +312,9 @@ fn js_err(e: ssh_core::Error) -> JsError {
     JsError::new(&e.to_string())
 }
 
+/// 连中转服务器（WebSocket 握手）最多等多久
+const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 打开到中转服务的 WebSocket，并把它桥接成 ssh-core 需要的字节流。
 ///
 /// 浏览器的 WebSocket 不是 `Send`，不能直接交给 russh，
@@ -365,10 +369,20 @@ async fn open_relay(url: &str) -> Result<DuplexStream, JsError> {
     ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
 
-    match opened_rx.await {
-        Ok(Ok(())) => {}
-        Ok(Err(reason)) => return Err(JsError::new(&reason)),
-        Err(_) => return Err(JsError::new("中转连接失败")),
+    // 计时走内核的函数（浏览器的定时器），见 docs/handbook/architecture.md 的运行时约定
+    let failed = match ssh_core::timeout(RELAY_TIMEOUT, opened_rx).await {
+        Some(Ok(Ok(()))) => None,
+        Some(Ok(Err(reason))) => Some(reason),
+        Some(Err(_)) => Some("中转连接失败".to_string()),
+        None => Some(format!("连接中转服务器超时：{} 秒内未完成握手", RELAY_TIMEOUT.as_secs())),
+    };
+    if let Some(reason) = failed {
+        // 回调闭包随本函数返回释放，先摘掉，免得浏览器之后再调已经释放的闭包
+        ws.set_onopen(None);
+        ws.set_onmessage(None);
+        ws.set_onclose(None);
+        let _ = ws.close();
+        return Err(JsError::new(&reason));
     }
 
     let (ssh_side, bridge) = tokio::io::duplex(256 * 1024);

@@ -45,10 +45,25 @@ const toLocalConfigs = (list: LocalConfigReply[]) =>
 /** 远端输出是原始字节（ArrayBuffer），退出事件是一条 JSON */
 type ShellEvent = ArrayBuffer | Uint8Array | { exit: number | null; reason: string | null };
 
-/** 原始字节请求（write / upload）的元数据放在请求头里 */
+/** 原始字节请求（write / 上传的一块）的元数据放在请求头里 */
 const SESSION_HEADER = 'x-session';
-const PATH_HEADER = 'x-path';
-const PROGRESS_HEADER = 'x-progress';
+const UPLOAD_HEADER = 'x-upload';
+
+/**
+ * 上传时每次送多少字节。整个文件不先读进内存：一块一块从 Blob 里切出来送，Rust 边收边写到服务器，
+ * 进度从第一块就开始走（src-tauri/src/transfer.rs）
+ */
+const UPLOAD_CHUNK = 1024 * 1024;
+
+/** sftp_download_dir 的结果，见 commands.rs 的 DownloadDirReply */
+interface DownloadDirReply {
+  path: string;
+  /** 本机磁盘不区分大小写等原因改了名的项（remote → local，都是相对路径）。界面现在只用 path */
+  renamed: { remote: string; local: string }[];
+}
+
+/** 连接参数里的 AbortSignal 中止时（关掉还在连接的标签），取消还没连上的连接，Rust 那边的连接任务随之结束 */
+let connectSeq = 0;
 
 /** Rust 侧返回的错误是字符串，统一包成 Error 交给界面显示 */
 function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -148,18 +163,27 @@ class TauriSession implements SshSession {
     return new Uint8Array(await call<ArrayBuffer>('sftp_read', { id: this.id, path, maxBytes, onProgress: progress }));
   }
 
+  // 一块一块送：每块作为原始字节正文发出，不转 JSON 数组；上一块 Rust 收下了再送下一块（服务器写得慢时跟着慢）
   async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void> {
     const progress = new Channel<TransferProgress>();
     progress.onmessage = (p) => onProgress?.(p);
-    // 文件内容作为原始字节正文发出，不转 JSON 数组；路径可能含非 ASCII，放请求头前先编码
-    const bytes = new Uint8Array(await data.arrayBuffer());
-    await invoke('sftp_upload', bytes, {
-      headers: {
-        [SESSION_HEADER]: this.id,
-        [PATH_HEADER]: encodeURIComponent(remotePath),
-        [PROGRESS_HEADER]: progress.toJSON(),
-      },
-    }).catch(rethrow);
+    const upload = await call<number>('sftp_upload_begin', {
+      id: this.id,
+      path: remotePath,
+      total: data.size,
+      onProgress: progress,
+    });
+    try {
+      for (let at = 0; at < data.size; at += UPLOAD_CHUNK) {
+        const bytes = new Uint8Array(await data.slice(at, at + UPLOAD_CHUNK).arrayBuffer());
+        await invoke('sftp_upload_chunk', bytes, { headers: { [UPLOAD_HEADER]: String(upload) } });
+      }
+    } catch (err) {
+      // 读本机文件失败、或者服务器那头已经出错：放弃这次上传，服务器上写了一半的临时文件会被清掉
+      invoke('sftp_upload_abort', { upload }).catch(() => {});
+      rethrow(err);
+    }
+    await call('sftp_upload_finish', { upload });
   }
 
   download(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
@@ -168,10 +192,11 @@ class TauriSession implements SshSession {
     return call('sftp_download', { id: this.id, path: remotePath, onProgress: progress });
   }
 
-  downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+  async downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
     const progress = new Channel<TransferProgress>();
     progress.onmessage = (p) => onProgress?.(p);
-    return call('sftp_download_dir', { id: this.id, path: remotePath, onProgress: progress });
+    const reply = await call<DownloadDirReply>('sftp_download_dir', { id: this.id, path: remotePath, onProgress: progress });
+    return reply.path;
   }
 
   packDownload(dir: string, names: string[], onProgress?: (p: TransferProgress) => void): Promise<string[]> {
@@ -236,15 +261,26 @@ const sync: SyncPlatform = {
 };
 
 export const tauriBackend: SshBackend = {
-  async connect(opts: ConnectOptions, handlers) {
+  async connect(options: ConnectOptions, handlers) {
+    const { signal, ...opts } = options;
     const onEvent = new Channel<ShellEvent>();
     onEvent.onmessage = (msg) => {
       if (msg instanceof ArrayBuffer) handlers.onData(new Uint8Array(msg));
       else if (msg instanceof Uint8Array) handlers.onData(msg);
       else handlers.onExit(msg.exit, msg.reason ?? null);
     };
-    const reply = await invoke<ConnectReply>('ssh_connect', { opts, onEvent }).catch(connectError);
-    return new TauriSession(reply.id, reply.fingerprint);
+    const connectId = signal ? `c${++connectSeq}` : null;
+    // 取消可能比连接请求先到 Rust，那边会记下
+    const cancel = () => void invoke('ssh_connect_cancel', { connectId }).catch(() => {});
+    const connecting = invoke<ConnectReply>('ssh_connect', { opts, connectId, onEvent });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const reply = await connecting.catch(connectError);
+      return new TauriSession(reply.id, reply.fingerprint);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
   },
   secrets,
   sync,

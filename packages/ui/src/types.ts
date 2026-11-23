@@ -14,6 +14,11 @@ export interface ConnectOptions {
   rows: number;
   /** 服务器指纹记录（OpenSSH known_hosts 格式，见 core/known-hosts.ts）。对不上时 connect 抛 HostKeyError */
   knownHosts: string;
+  /**
+   * 连接还没建好时标签被关掉，界面会 abort 它：后端放弃这次连接、关掉套接字（桌面端支持）。
+   * 不支持的后端可以忽略，靠连接超时兜底
+   */
+  signal?: AbortSignal;
 }
 
 /** 一把服务器公钥，和 crates/ssh-core/src/known_hosts.rs 的 HostKey 对应 */
@@ -196,6 +201,8 @@ export interface MonitorSnapshot {
   procs: { pid: number; name: string; memBytes: number; cpuPercent: number }[];
   /** 真实文件系统的挂载点（不含 tmpfs、overlay 等）。device 如 /dev/vda1，fsType 如 ext4，拿不到时为空字符串 */
   disks: { mount: string; size: number; used: number; avail: number; device: string; fsType: string }[];
+  /** 磁盘那条命令卡住了（比如挂死的网络盘），disks 是上次的结果；旧后端不给时当 false */
+  disksStale?: boolean;
   /** 打开了 MonitorDetail.procs 才有：全部进程，顺序不定；否则为 null */
   allProcs: ProcDetail[] | null;
   /** 打开了 MonitorDetail.sockets 才有；否则为 null */

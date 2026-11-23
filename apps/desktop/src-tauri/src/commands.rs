@@ -1,7 +1,6 @@
 //! 前端调用的命令。参数格式与 apps/desktop/src/tauri-backend.ts 对应。
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use percent_encoding::percent_decode_str;
@@ -10,21 +9,21 @@ use ssh_core::{
     Auth, FileEntry, FileKind, HostKeyProblem, MonitorDetail, MonitorSnapshot, PermScope, ShellEvent, SystemInfo,
     TransferProgress,
 };
-use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, JavaScriptChannelId, Request};
-use tauri::{AppHandle, Manager, State, Webview};
+use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, Request};
+use tauri::{AppHandle, Manager, State};
+use zeroize::Zeroizing;
 
 use crate::local_file::{self, PickedFile};
 use crate::local_import::{self, Dirs, LocalConfig, Platform};
 use crate::secrets::Secrets;
 use crate::session::{self, ConnectParams, SessionManager};
+use crate::transfer::{LocalTree, Renamed, Uploads};
 use crate::unpack;
 
-/// 原始字节请求（write / upload）的元数据放在请求头里，正文留给字节本身
+/// 原始字节请求（write / 上传的一块）的元数据放在请求头里，正文留给字节本身
 const SESSION_HEADER: &str = "x-session";
-/// 远端路径，percent 编码（HTTP 头只能放 ASCII）
-const PATH_HEADER: &str = "x-path";
-/// 进度 Channel 的序列化形式（`__CHANNEL__:<id>`）
-const PROGRESS_HEADER: &str = "x-progress";
+/// 分块上传的编号（sftp_upload_begin 返回的）
+const UPLOAD_HEADER: &str = "x-upload";
 /// save_download 的文件名（percent 编码）
 const NAME_HEADER: &str = "x-name";
 
@@ -49,6 +48,9 @@ enum AuthOpts {
     Key {
         private_key: String,
         passphrase: Option<String>,
+        /// 服务器认可私钥后还要密码时用（多重认证）。界面现在不传，见 ssh_core::Auth
+        #[serde(default)]
+        password: Option<String>,
     },
 }
 
@@ -75,21 +77,25 @@ impl From<session::Error> for ConnectError {
     }
 }
 
+/// 连接。`connect_id` 有值时可以用 ssh_connect_cancel 中途取消（关掉还在连接的标签）
 #[tauri::command]
 pub async fn ssh_connect(
     state: State<'_, SessionManager>,
     opts: ConnectOpts,
+    connect_id: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<ConnectReply, ConnectError> {
+    // 密码、私钥从这里移进 Auth，不再复制；Auth 被丢弃时清零
     let params = ConnectParams {
         host: opts.host,
         port: opts.port,
         user: opts.user,
         auth: match opts.auth {
             AuthOpts::Password { password } => Auth::Password(password),
-            AuthOpts::Key { private_key, passphrase } => Auth::PrivateKey {
+            AuthOpts::Key { private_key, passphrase, password } => Auth::PrivateKey {
                 pem: private_key,
                 passphrase,
+                password,
             },
         },
         cols: opts.cols,
@@ -97,7 +103,7 @@ pub async fn ssh_connect(
         known_hosts: opts.known_hosts,
     };
     let connected = state
-        .connect(params, move |ev| {
+        .connect_cancellable(connect_id.as_deref(), params, move |ev| {
             // 输出走原始字节，前端拿到 ArrayBuffer；退出事件是一条小 JSON。同一条 Channel 保证顺序
             let body = match ev {
                 ShellEvent::Data(bytes) => InvokeResponseBody::Raw(bytes),
@@ -114,6 +120,12 @@ pub async fn ssh_connect(
         id: connected.id,
         fingerprint: connected.fingerprint,
     })
+}
+
+/// 取消 ssh_connect 里带同一个 `connect_id` 的那次连接
+#[tauri::command]
+pub fn ssh_connect_cancel(state: State<'_, SessionManager>, connect_id: String) {
+    state.cancel_connect(&connect_id);
 }
 
 #[tauri::command]
@@ -257,35 +269,49 @@ pub async fn sftp_read(
     Ok(tauri::ipc::Response::new(data))
 }
 
-/// 上传：正文是文件的原始字节，会话 id、远端路径和进度 Channel 放在请求头里
+/// 分块上传的第一步：返回上传编号。之后前端用 sftp_upload_chunk 一块一块送内容（每块是请求正文），
+/// 送完调 sftp_upload_finish；中途放弃调 sftp_upload_abort。整个文件不用先读进内存，进度从第一块就开始走
 #[tauri::command]
-pub async fn sftp_upload(
+pub async fn sftp_upload_begin(
     state: State<'_, SessionManager>,
-    webview: Webview,
-    request: Request<'_>,
-) -> Result<(), String> {
-    let id = header(&request, SESSION_HEADER).ok_or("缺少会话 id")?;
-    let path = header(&request, PATH_HEADER).ok_or("缺少远端路径")?;
-    let path = percent_decode_str(path)
-        .decode_utf8()
-        .map_err(|_| "远端路径编码不正确")?
-        .into_owned();
-    let progress = header(&request, PROGRESS_HEADER)
-        .and_then(|s| JavaScriptChannelId::from_str(s).ok())
-        .map(|c| c.channel_on::<_, TransferProgress>(webview));
-    let InvokeBody::Raw(data) = request.body() else {
-        return Err("upload 只接受原始字节".into());
-    };
-
-    let sftp = sftp(&state, id).await?;
+    uploads: State<'_, Uploads>,
+    id: String,
+    path: String,
+    total: u64,
+    on_progress: Channel<TransferProgress>,
+) -> Result<u64, String> {
+    let sftp = sftp(&state, &id).await?;
     let mut throttle = ProgressThrottle::default();
-    sftp.upload(&path, &data[..], data.len() as u64, |p| {
-        if let (Some(ch), true) = (&progress, throttle.due(p)) {
-            let _ = ch.send(p);
+    Ok(uploads.begin(sftp, path, total, move |p| {
+        if throttle.due(p) {
+            let _ = on_progress.send(p);
         }
-    })
-    .await
-    .map_err(|e| e.to_string())
+    }))
+}
+
+/// 上传的一块：正文是原始字节，上传编号放在请求头里。服务器写得慢时这里等着，前端跟着慢下来
+#[tauri::command]
+pub async fn sftp_upload_chunk(uploads: State<'_, Uploads>, request: Request<'_>) -> Result<(), String> {
+    let upload = header(&request, UPLOAD_HEADER)
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or("缺少上传编号")?;
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("上传的内容只接受原始字节".into());
+    };
+    uploads.chunk(upload, data.clone()).await
+}
+
+/// 内容送完：等服务器上写完、改好名
+#[tauri::command]
+pub async fn sftp_upload_finish(uploads: State<'_, Uploads>, upload: u64) -> Result<(), String> {
+    uploads.finish(upload).await
+}
+
+/// 放弃上传：服务器上写了一半的临时文件会被清掉，原文件不动
+#[tauri::command]
+pub async fn sftp_upload_abort(uploads: State<'_, Uploads>, upload: u64) -> Result<(), String> {
+    uploads.abort(upload).await;
+    Ok(())
 }
 
 /// 下载到用户的"下载"目录，重名时自动加序号，返回保存路径
@@ -319,7 +345,11 @@ pub async fn sftp_download(
         .await;
     drop(file);
     match result {
-        Ok(_) => Ok(local.to_string_lossy().into_owned()),
+        Ok(n) => {
+            // 服务器没报大小（total 为 0）时，节流可能吞掉了最后一次进度
+            let _ = on_progress.send(TransferProgress { done: n, total: n });
+            Ok(local.to_string_lossy().into_owned())
+        }
         Err(e) => {
             let _ = tokio::fs::remove_file(&local).await;
             Err(e.to_string())
@@ -327,8 +357,17 @@ pub async fn sftp_download(
     }
 }
 
+/// sftp_download_dir 的结果。`renamed`：服务器上名字在本机撞了（本机磁盘不区分大小写时的 README 和 readme）、
+/// 改了名的项，界面可以据此提示
+#[derive(Serialize)]
+pub struct DownloadDirReply {
+    path: String,
+    renamed: Vec<Renamed>,
+}
+
 /// 下载整个文件夹到"下载"目录，重名时文件夹名加序号，返回本机路径。符号链接不下；
-/// 服务器给的名字不像正常文件名的跳过，不会写到下载目录外面（docs/specs/file-ops.md）
+/// 服务器给的名字不像正常文件名的跳过，不会写到下载目录外面（docs/specs/file-ops.md）。
+/// 文件夹里的名字在本机撞了的，后来的加编号，不覆盖
 #[tauri::command]
 pub async fn sftp_download_dir(
     app: AppHandle,
@@ -336,7 +375,7 @@ pub async fn sftp_download_dir(
     id: String,
     path: String,
     on_progress: Channel<TransferProgress>,
-) -> Result<String, String> {
+) -> Result<DownloadDirReply, String> {
     use tokio::io::AsyncWriteExt;
 
     let sftp = sftp(&state, &id).await?;
@@ -347,41 +386,42 @@ pub async fn sftp_download_dir(
     let total: u64 = entries.iter().filter(|(_, e)| e.kind == FileKind::File).map(|(_, e)| e.size).sum();
     let base = path.trim_end_matches('/');
     let name = base.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("download");
-    let root = create_unique_dir(&downloads, name).await?;
+    let mut tree = LocalTree::new(create_unique_dir(&downloads, name).await?);
 
     let mut done = 0u64;
     let mut throttle = ProgressThrottle::default();
     for (rel, entry) in entries {
-        let Some(local_rel) = unpack::local_relative(&rel) else {
-            log::warn!("{base} 里有名字不正常的项目，已跳过：{rel:?}");
-            continue;
+        let placed = match entry.kind {
+            FileKind::Dir => tree.dir(&rel).await?.map(|_| ()),
+            FileKind::File => match tree.file(&rel).await? {
+                Some((_, mut file)) => {
+                    let before = done;
+                    let n = sftp
+                        .download(&format!("{base}/{rel}"), &mut file, |p| {
+                            let all = TransferProgress { done: before + p.done, total: total.max(before + p.done) };
+                            if throttle.due(all) {
+                                let _ = on_progress.send(all);
+                            }
+                        })
+                        .await
+                        .map_err(|e| format!("{}：{e}", ssh_core::untrusted(&rel, 300)))?;
+                    file.flush()
+                        .await
+                        .map_err(|e| format!("无法写入下载目录：{}", ssh_core::describe_local_io(&e)))?;
+                    done += n;
+                    Some(())
+                }
+                None => None,
+            },
+            FileKind::Link => Some(()),
         };
-        let local = root.join(local_rel);
-        match entry.kind {
-            FileKind::Dir => {
-                tokio::fs::create_dir_all(&local).await.map_err(|e| format!("无法在下载目录创建文件夹：{e}"))?;
-            }
-            FileKind::File => {
-                let mut file =
-                    tokio::fs::File::create(&local).await.map_err(|e| format!("无法在下载目录创建文件：{e}"))?;
-                let before = done;
-                let n = sftp
-                    .download(&format!("{base}/{rel}"), &mut file, |p| {
-                        let all = TransferProgress { done: before + p.done, total };
-                        if throttle.due(all) {
-                            let _ = on_progress.send(all);
-                        }
-                    })
-                    .await
-                    .map_err(|e| format!("{rel}：{e}"))?;
-                file.flush().await.map_err(|e| format!("无法写入下载目录：{e}"))?;
-                done += n;
-            }
-            FileKind::Link => {}
+        if placed.is_none() {
+            log::warn!("{base:?} 里有名字不正常的项目，已跳过：{rel:?}");
         }
     }
-    let _ = on_progress.send(TransferProgress { done: total, total });
-    Ok(root.to_string_lossy().into_owned())
+    let _ = on_progress.send(TransferProgress { done, total: total.max(done) });
+    let path = tree.root().to_string_lossy().into_owned();
+    Ok(DownloadDirReply { path, renamed: tree.renamed() })
 }
 
 /// 打包传输：服务器上把 dir 里的 names 打成 .tar.gz，下载到"下载"目录里的隐藏临时文件，
@@ -414,7 +454,7 @@ pub async fn sftp_pack_download(
         .await
         .map(drop)
         .map_err(|e| e.to_string());
-    let flushed = file.flush().await.map_err(|e| format!("无法写入下载目录：{e}"));
+    let flushed = file.flush().await.map_err(|e| format!("无法写入下载目录：{}", ssh_core::describe_local_io(&e)));
     drop(file);
     // 服务器上的临时包成不成功都删
     let _ = sftp.remove(&remote, false).await;
@@ -479,7 +519,7 @@ pub async fn save_download(app: AppHandle, request: Request<'_>) -> Result<Strin
     if let Err(e) = file.write_all(data).await {
         drop(file);
         let _ = tokio::fs::remove_file(&local).await;
-        return Err(format!("写入文件失败：{e}"));
+        return Err(format!("写入文件失败：{}", ssh_core::describe_local_io(&e)));
     }
     Ok(local.to_string_lossy().into_owned())
 }
@@ -531,8 +571,11 @@ pub async fn local_pick_key_file(app: AppHandle) -> Result<Option<PickedFile>, S
 /// 认私钥的类型、长度和指纹（私钥库用，docs/specs/key-library.md）。带口令的私钥解开要一会儿，放到阻塞线程里
 #[tauri::command]
 pub async fn key_inspect(private_key: String, passphrase: Option<String>) -> Result<ssh_core::keys::KeyInfo, String> {
+    // 用完清零
+    let private_key = Zeroizing::new(private_key);
+    let passphrase = passphrase.map(Zeroizing::new);
     tauri::async_runtime::spawn_blocking(move || {
-        ssh_core::keys::inspect_private_key(&private_key, passphrase.as_deref()).map_err(|e| e.to_string())
+        ssh_core::keys::inspect_private_key(&private_key, passphrase.as_deref().map(String::as_str)).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("识别私钥时出错：{e}"))?
@@ -547,6 +590,8 @@ pub async fn secret_get(secrets: State<'_, Secrets>, id: String) -> Result<Optio
 #[tauri::command]
 pub async fn secret_set(secrets: State<'_, Secrets>, id: String, secret: String) -> Result<(), String> {
     let secrets = secrets.inner().clone();
+    // 存进保险箱后清零这份原文
+    let secret = Zeroizing::new(secret);
     blocking(move || secrets.set(&id, &secret)).await
 }
 
@@ -580,44 +625,21 @@ fn download_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// 在 `dir` 下新建一个不与现有文件重名的文件夹：`nginx`、`nginx (1)`…
 async fn create_unique_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    for n in 0u32.. {
-        let candidate = if n == 0 { dir.join(name) } else { dir.join(format!("{name} ({n})")) };
-        match tokio::fs::create_dir(&candidate).await {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("无法在下载目录创建文件夹：{e}")),
-        }
-    }
-    unreachable!()
+    crate::transfer::unique(dir, name, false, |p| async move { tokio::fs::create_dir(&p).await.map(|_| p) })
+        .await
+        .map_err(|e| format!("无法在下载目录创建文件夹：{}", ssh_core::describe_local_io(&e)))
 }
 
 /// 在 `dir` 下新建一个不与现有文件重名的文件：`a.txt`、`a (1).txt`、`a (2).txt`…
 async fn create_unique(dir: &Path, name: &str) -> Result<(PathBuf, tokio::fs::File), String> {
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
-    for n in 0u32.. {
-        let candidate = if n == 0 {
-            dir.join(name)
-        } else {
-            dir.join(format!("{stem} ({n}){ext}"))
-        };
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-            .await
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("无法在下载目录创建文件：{e}")),
-        }
-    }
-    unreachable!()
+    crate::transfer::unique(dir, name, true, |p| async move {
+        tokio::fs::OpenOptions::new().write(true).create_new(true).open(&p).await.map(|f| (p, f))
+    })
+    .await
+    .map_err(|e| format!("无法在下载目录创建文件：{}", ssh_core::describe_local_io(&e)))
 }
 
-/// 进度每 50ms 最多推一次，但完成时一定推
+/// 进度每 50ms 最多推一次，但完成时一定推（不知道总大小时 total 为 0，不算完成，照样节流）
 #[derive(Default)]
 struct ProgressThrottle {
     last: Option<Instant>,
@@ -626,7 +648,7 @@ struct ProgressThrottle {
 impl ProgressThrottle {
     fn due(&mut self, p: TransferProgress) -> bool {
         let now = Instant::now();
-        let due = p.done >= p.total
+        let due = (p.total > 0 && p.done >= p.total)
             || self
                 .last
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));

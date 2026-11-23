@@ -204,9 +204,21 @@
   padding: 2px 0 10px;
 }
 
+/* 常规、高级、端口转发三页叠在同一格里，高度取最高的那页：切页签时弹窗大小、位置都不变，页签不跟着跳 */
 .edit__body {
+  display: grid;
   min-height: 250px;
   padding: 0 0 4px;
+}
+
+.edit__page {
+  grid-area: 1 / 1;
+  align-self: start;
+  min-width: 0;
+}
+
+.edit__page--off {
+  visibility: hidden;
 }
 
 .form--plain {

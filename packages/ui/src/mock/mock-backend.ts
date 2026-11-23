@@ -29,7 +29,9 @@ import { encodeUtf8 } from '../core/importers/text';
 // 不连服务器也能完整预览界面的假后端。网页端 URL 带 ?mock 时使用。
 // 约定几个特殊输入方便测试：主机含 fail → 连接失败；密码 wrong → 认证失败；主机含 bsd → 监控不支持；
 // 主机含 rekey → 信任过一次指纹后再连，服务器换一把钥匙（看“指纹变了”的警告）；
-// 主机含 flaky → 连上 8 秒后像网络断了一样断开（看断线提示）；
+// 主机含 retype → 信任过一次指纹后再连，服务器改出示另一种类型的钥匙（ECDSA），看“以前记录的是另一种类型”的警告；
+// 主机含 flaky → 连上 8 秒后像网络断了一样断开（看断线提示）；断开后文件操作都报错，正在上传的也失败；
+// 主机含 nfs → 磁盘采集卡住，状态栏磁盘表写「未更新」；
 // 主机含 slow → 网络很慢：列目录、查文件信息多等 1.5 秒，传文件约 20KB/s（看“正在载入”和进度）。
 // 私钥库：按文件头给类型（RSA 头是 RSA 2048，其他算 ED25519）；内容里有 ENCRYPTED 的要口令 secret。
 // 服务器指纹和真的一样要先确认：第一次连每台服务器都会弹确认框。
@@ -81,6 +83,8 @@ async function mockInspectKey(text: string, passphrase?: string): Promise<Privat
 
 /** 主机名含 rekey、已经换过钥匙的服务器 */
 const rekeyed = new Set<string>();
+/** 主机名含 retype、已经换成另一种类型钥匙的服务器 */
+const retyped = new Set<string>();
 
 /** 假服务器的钥匙按主机名算，同一台每次一样。照真后端的规则对指纹记录，对不上抛 HostKeyError */
 function checkHostKey(opts: ConnectOptions): HostKeyInfo {
@@ -93,10 +97,15 @@ function checkHostKey(opts: ConnectOptions): HostKeyInfo {
     recorded.push({ key: mockKey(`${fields[1]} ${fields[2]}`), line, exact: true });
   }
   if (/rekey/i.test(opts.host) && recorded.some((r) => r.key.openssh === keyOf(1).openssh)) rekeyed.add(name);
-  const key = keyOf(rekeyed.has(name) ? 2 : 1);
+  if (/retype/i.test(opts.host) && recorded.some((r) => r.key.openssh === keyOf(1).openssh)) retyped.add(name);
+  const key = retyped.has(name)
+    ? mockKey(`ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAI${fakeBase64(`${name}#ecdsa`, 43)}`)
+    : keyOf(rekeyed.has(name) ? 2 : 1);
   if (recorded.some((r) => r.key.openssh === key.openssh)) return key;
-  if (recorded.length) throw new HostKeyError({ kind: 'changed', host: opts.host, port: opts.port, key, recorded });
-  throw new HostKeyError({ kind: 'unknown', host: opts.host, port: opts.port, key, otherTypes: [] });
+  // 和内核一样：记过同类型的钥匙算“已改变”，只记过别的类型算“没记过”，带上记过的那几把
+  const sameType = recorded.filter((r) => r.key.algorithm === key.algorithm);
+  if (sameType.length) throw new HostKeyError({ kind: 'changed', host: opts.host, port: opts.port, key, recorded: sameType });
+  throw new HostKeyError({ kind: 'unknown', host: opts.host, port: opts.port, key, otherTypes: recorded });
 }
 
 // 后面几个内存小、CPU 高，按 CPU 排时才排得上来。内核线程没有命令行和程序位置
@@ -176,7 +185,11 @@ class MockMonitor {
   private socketSamples = 0;
   detail: MonitorDetail = { procs: false, sockets: false };
 
-  constructor(private readonly supported: boolean) {}
+  /** disksStale：模拟服务器上有挂死的网络盘，df 卡住，磁盘一直是第一次的结果 */
+  constructor(
+    private readonly supported: boolean,
+    private readonly disksStale = false,
+  ) {}
 
   snapshot(): MonitorSnapshot {
     this.samples++;
@@ -247,6 +260,7 @@ class MockMonitor {
       // 真实后端只给内存前 10 和 CPU 前 10，这里进程少，全给；第一次采样 CPU 算不出来
       procs: procs.map((p) => ({ pid: p.pid, name: p.name, memBytes: p.mem, cpuPercent: p.cpuNow })),
       disks: DISKS,
+      disksStale: this.disksStale && this.samples > 1,
       allProcs: this.detail.procs
         ? procs.map((p): ProcDetail => ({ pid: p.pid, user: p.user, name: p.name, cmdline: p.cmd, exe: p.exe, memBytes: p.mem, cpuPercent: p.cpuNow }))
         : null,
@@ -306,6 +320,18 @@ async function simulateTransfer(total: number, onProgress?: (p: TransferProgress
   }
 }
 
+/** 假的「下载」文件夹里已经有的名字：和桌面端一样，重名时加序号（nginx (1).conf），不覆盖 */
+const mockDownloads = new Set<string>();
+
+function mockDownloadPath(name: string): string {
+  const dot = name.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+  let pick = name;
+  for (let n = 1; mockDownloads.has(pick); n++) pick = `${stem} (${n})${ext}`;
+  mockDownloads.add(pick);
+  return `~/Downloads/${pick}`;
+}
+
 class MockSession implements SshSession {
   readonly hostKeyFingerprint: string;
   private readonly shell: FakeShell;
@@ -330,7 +356,7 @@ class MockSession implements SshSession {
       this.closed = true;
       handlers.onExit(code, null);
     });
-    this.monitor = new MockMonitor(!/bsd|unsupported/i.test(opts.host));
+    this.monitor = new MockMonitor(!/bsd|unsupported/i.test(opts.host), /nfs/i.test(opts.host));
     setTimeout(() => this.shell.start(), 50);
     if (/flaky/i.test(opts.host)) {
       setTimeout(() => {
@@ -386,6 +412,11 @@ class MockSession implements SshSession {
     return mockSystemInfo(!/bsd|unsupported/i.test(this.opts.host), this.opts.host);
   }
 
+  /** 和真后端一样：会话断开或关掉以后，文件操作一律报错 */
+  private alive(): void {
+    if (this.closed) throw new Error('会话不存在或已关闭');
+  }
+
   /** 主机含 slow 时模拟很慢的网络 */
   private get slow(): boolean {
     return /slow/i.test(this.opts.host);
@@ -397,36 +428,43 @@ class MockSession implements SshSession {
   }
 
   async homeDir(): Promise<string> {
+    this.alive();
     await this.roundTrip(80);
     return this.home;
   }
 
   async listDir(path: string) {
+    this.alive();
     await this.roundTrip(60 + Math.random() * 120);
     return this.fs.list(path);
   }
 
   async mkdir(path: string): Promise<void> {
+    this.alive();
     await delay(80);
     this.fs.mkdir(path, this.opts.user);
   }
 
   async remove(path: string): Promise<void> {
+    this.alive();
     await delay(80);
     this.fs.remove(path);
   }
 
   async rename(from: string, to: string): Promise<void> {
+    this.alive();
     await delay(80);
     this.fs.rename(from, to);
   }
 
   async stat(path: string): Promise<FileEntry> {
+    this.alive();
     await this.roundTrip(40);
     return this.fs.stat(path);
   }
 
   async readFile(path: string, maxBytes: number, onProgress?: (p: TransferProgress) => void): Promise<Uint8Array> {
+    this.alive();
     const node = this.fs.stat(path);
     if (node.size > maxBytes) throw new Error(`文件大小为 ${node.size} 字节，超过 ${maxBytes} 字节的上限`);
     await simulateTransfer(node.size, onProgress, this.slow);
@@ -434,43 +472,51 @@ class MockSession implements SshSession {
   }
 
   async upload(remotePath: string, data: Blob, onProgress?: (p: TransferProgress) => void): Promise<void> {
+    this.alive();
     await simulateTransfer(data.size, onProgress, this.slow);
+    // 传到一半断开的也算失败
+    this.alive();
     // 小文件按文本存下来，编辑器保存后再打开能看到改过的内容
     const content = data.size <= 1024 * 1024 ? await data.text() : null;
     this.fs.writeFile(remotePath, data.size, this.opts.user, content);
   }
 
   async chmod(path: string, mode: number, scope: PermScope): Promise<void> {
+    this.alive();
     await delay(120);
     this.fs.chmod(path, mode, scope);
   }
 
   async removeFast(paths: string[]): Promise<void> {
+    this.alive();
     await delay(150);
     for (const p of paths) this.fs.remove(p);
   }
 
   async downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+    this.alive();
     onProgress?.({ done: 0, total: 0 });
     await this.roundTrip(300);
     await simulateTransfer(this.fs.treeSize(remotePath), onProgress, this.slow);
-    return `~/Downloads/${basename(remotePath)}`;
+    return mockDownloadPath(basename(remotePath));
   }
 
   async packDownload(dir: string, names: string[], onProgress?: (p: TransferProgress) => void): Promise<string[]> {
+    this.alive();
     onProgress?.({ done: 0, total: 0 });
     await this.roundTrip(600);
     // 压缩后大约是原来的三分之一
     const total = Math.max(1024, Math.round(names.reduce((n, name) => n + this.fs.treeSize(joinPath(dir, name)), 0) / 3));
     await simulateTransfer(total, onProgress, this.slow);
-    return names.map((n) => `~/Downloads/${n}`);
+    return names.map((n) => mockDownloadPath(n));
   }
 
   async download(remotePath: string, onProgress?: (p: TransferProgress) => void): Promise<string> {
+    this.alive();
     const node = this.fs.resolve(remotePath);
     if (!node) throw new Error(`没有这个文件：${remotePath}`);
     await simulateTransfer(node.kind === 'dir' ? 4096 : node.size, onProgress, this.slow);
-    return `~/Downloads/${remotePath.slice(remotePath.lastIndexOf('/') + 1)}`;
+    return mockDownloadPath(basename(remotePath));
   }
 }
 
@@ -582,10 +628,14 @@ export function createMockBackend(): SshBackend {
     inspectPrivateKey: mockInspectKey,
     async connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession> {
       await delay(400 + Math.random() * 500);
-      if (/fail/i.test(opts.host)) throw new Error('连接超时：服务器无响应');
+      // 报错文字和桌面端内核一致（crates/ssh-core/src/lib.rs）
+      if (/fail/i.test(opts.host)) throw new Error('连接超时，服务器在 10 秒内无响应，请检查地址、端口和网络');
       const hostKey = checkHostKey(opts);
-      if (opts.auth.type === 'password' && (opts.auth.password === 'wrong' || (opts.auth.password === '' && !/nopass/i.test(opts.host)))) {
-        throw new Error('认证失败：用户名、密码或私钥不正确');
+      if (opts.auth.type === 'password' && opts.auth.password === '' && !/nopass/i.test(opts.host)) {
+        throw new Error('认证失败：服务器要求输入密码');
+      }
+      if (opts.auth.type === 'password' && opts.auth.password === 'wrong') {
+        throw new Error('认证失败：用户名或密码不正确');
       }
       if (!opts.user) throw new Error('用户名不能为空');
       return new MockSession(fs, opts, handlers, hostKey);

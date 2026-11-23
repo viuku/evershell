@@ -16,6 +16,7 @@ import { authForReconnect, isAuthFailure, isBlankPassword, type ConnectTarget } 
 import { FileBrowser } from './file-browser';
 import { pushHistory } from './history-store';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce, type AskableHostKeyProblem, type HostKeyDecision } from './known-hosts';
+import { hasOpenModal } from './modal-stack';
 import { AckBatcher } from './output-ack';
 import { normalizePath } from './paths';
 import { Store } from './store';
@@ -39,6 +40,8 @@ export interface SessionInfo {
   rows: number;
   /** 终端当前目录（OSC 7 或从标题推断），不知道时为 null */
   cwd: string | null;
+  /** 最近一次连接是用户取消的（主机密钥、密码框点了取消）：状态是“未连接”，不是“连接已断开” */
+  cancelled: boolean;
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -111,8 +114,9 @@ export class MonitorStore extends Store<MonitorState> {
 
   push(snapshot: MonitorSnapshot): void {
     this.set((s) => {
-      const iface = s.iface && snapshot.net.some((n) => n.iface === s.iface) ? s.iface : null;
       const hasNet = snapshot.net.length > 0;
+      // 每次连上后的第一次采样算不出网速、没有网卡，不算“选中的网卡没了”，不然重连后总是回到「全部」
+      const iface = s.iface && (!hasNet || snapshot.net.some((n) => n.iface === s.iface)) ? s.iface : null;
       const netByIface = hasNet ? [...s.netByIface, snapshot.net].slice(-(NET_SAMPLES + 1)) : s.netByIface;
       return {
         snapshot,
@@ -161,6 +165,19 @@ interface Entry {
   sysInfo: Store<SystemInfoState>;
   /** 收到过 OSC 7 之后就不再用标题猜目录 */
   cwdFromOsc: boolean;
+  /**
+   * 这次连接里登录 shell 所在的主机名（OSC 7、标题里第一次出现的那个）。之后出现别的主机名，
+   * 是在终端里又 ssh 到了别的服务器，那边的目录在这台上不存在，文件区不跟
+   */
+  shellHost: string | null;
+  /** 命令栏输入框里还没发出去的命令 */
+  draft: string;
+  /** 这一轮连接已经问过密码：输了密码还是认证失败就报错停下，不再接着问。用户点重连时清掉 */
+  passwordAsked: boolean;
+  /** 已经按回车键要求重连、还在等界面凑认证信息，再按回车不重复要 */
+  reconnectRequested: boolean;
+  /** 正在进行的连接；关标签或换一次连接时 abort，后端放弃它 */
+  connecting: AbortController | null;
   /** 第几次连接。主动断开或重连后，旧连接迟到的输出和结束通知按这个认出来丢掉 */
   attempt: number;
   /** 搜索框开着：选中色换成搜索的橙色 */
@@ -169,6 +186,9 @@ interface Entry {
 
 /** 不带密码没连上时向用户要密码；返回 null 表示取消 */
 export type PasswordPrompt = (target: ConnectTarget) => Promise<string | null>;
+
+/** 断线后在终端里按回车键要求重连。由界面提供，走和命令栏闪电一样的重连流程（按连接管理器里的最新设置） */
+export type ReconnectRequest = (session: SessionInfo) => void | Promise<void>;
 
 export interface TerminalLook {
   theme: ITheme;
@@ -194,6 +214,8 @@ export type { AskableHostKeyProblem, HostKeyDecision } from './known-hosts';
 export type HostKeyPrompt = (problem: AskableHostKeyProblem) => Promise<HostKeyDecision>;
 
 const encoder = new TextEncoder();
+/** 连接结束（断开、失败、取消）后写在终端里的一行：这时按回车键就重连（见 openSession 里的 onData） */
+const RECONNECT_HINT = '\x1b[90m[按回车键重新连接]\x1b[0m\r\n';
 const FONT_FAMILY = '"SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Liberation Mono", monospace';
 
 /**
@@ -211,6 +233,7 @@ export class SessionManager {
   readonly knownHosts: KnownHostsStore;
   private hostKeyPrompt: HostKeyPrompt = async () => 'cancel';
   private passwordPrompt: PasswordPrompt = async () => null;
+  private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
   constructor(
     private readonly backend: SshBackend,
@@ -228,6 +251,11 @@ export class SessionManager {
   /** 界面挂上密码框；没挂时服务器要密码就当作取消 */
   setPasswordPrompt(prompt: PasswordPrompt): void {
     this.passwordPrompt = prompt;
+  }
+
+  /** 界面挂上重连流程；没挂时照上次的设置重连 */
+  setReconnectRequest(request: ReconnectRequest): void {
+    this.reconnectRequest = request;
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -283,6 +311,7 @@ export class SessionManager {
       cols: term.cols,
       rows: term.rows,
       cwd: null,
+      cancelled: false,
     };
     const entry: Entry = {
       info,
@@ -300,25 +329,45 @@ export class SessionManager {
       detail: { procs: false, sockets: false },
       sysInfo: new Store<SystemInfoState>({ status: 'idle' }),
       cwdFromOsc: false,
+      shellHost: null,
+      draft: '',
+      passwordAsked: false,
+      reconnectRequested: false,
+      connecting: null,
       attempt: 0,
       finding: false,
     };
     this.entries.set(id, entry);
 
     term.parser.registerOscHandler(7, (data) => {
-      const path = parseOsc7(data);
-      if (path) {
+      const osc = parseOsc7(data);
+      if (osc) {
         entry.cwdFromOsc = true;
-        this.setCwd(id, path);
+        if (this.onShellHost(entry, osc.host)) this.setCwd(id, osc.path);
       }
       return true;
     });
     term.onTitleChange((title) => {
       if (entry.cwdFromOsc) return;
-      const guess = cwdFromTitle(title, entry.files?.store.get().home ?? null);
-      if (guess) this.setCwd(id, guess);
+      const parsed = parseTitle(title);
+      if (!parsed || !this.onShellHost(entry, parsed.host)) return;
+      const path = resolveTitlePath(parsed, entry.options.user, entry.files?.store.get().home ?? null);
+      if (path) this.setCwd(id, path);
     });
     term.onResize(({ cols, rows }) => this.update(id, { cols, rows }));
+    // 断线后在终端里按回车键重连；其他按键不做事。连着的时候按键走 connect 里挂的那几个监听
+    term.onData((text) => {
+      if (text !== '\r' || entry.reconnectRequested) return;
+      const { status } = entry.info;
+      if (status !== 'closed' && status !== 'error') return;
+      entry.reconnectRequested = true;
+      void Promise.resolve()
+        .then(() => this.reconnectRequest(entry.info))
+        .catch(() => {})
+        .finally(() => {
+          entry.reconnectRequested = false;
+        });
+    });
 
     const tab: TabInfo = { id, session: info, info: null };
     const index = replaceTabId ? this.snapshot.tabs.findIndex((t) => t.id === replaceTabId && t.session === null) : -1;
@@ -408,6 +457,9 @@ export class SessionManager {
     const entry = closing.info ? undefined : owner;
     if (entry) {
       entry.stopMonitor?.();
+      // 还在连接的：让后端放弃这次连接，不留着套接字等超时
+      entry.connecting?.abort();
+      entry.connecting = null;
       entry.session?.close();
       entry.term.dispose();
       entry.container.remove();
@@ -442,7 +494,8 @@ export class SessionManager {
       entry.started = true;
       void this.connect(entry);
     }
-    entry.term.focus();
+    // 密码框之类的模态窗开着时不抢焦点，不然输入的密码会打进这个终端；模态窗关掉后由 focusActive 还回来
+    if (!hasOpenModal()) entry.term.focus();
   }
 
   detach(id: string): void {
@@ -459,6 +512,23 @@ export class SessionManager {
 
   focus(id: string): void {
     this.entries.get(id)?.term.focus();
+  }
+
+  /** 选中的是会话标签（不是信息页）就把焦点放进它的终端；模态窗全部关掉后用 */
+  focusActive(): void {
+    const tab = this.snapshot.tabs.find((t) => t.id === this.snapshot.activeId);
+    const entry = tab && !tab.info && tab.session ? this.entries.get(tab.session.id) : undefined;
+    if (entry?.container.isConnected) entry.term.focus();
+  }
+
+  /** 命令栏输入框里还没发出去的命令，每个会话一份 */
+  getDraft(id: string): string {
+    return this.entries.get(id)?.draft ?? '';
+  }
+
+  setDraft(id: string, text: string): void {
+    const entry = this.entries.get(id);
+    if (entry) entry.draft = text;
   }
 
   getMonitor(id: string | null): MonitorStore | null {
@@ -621,7 +691,7 @@ export class SessionManager {
     this.teardown(entry);
     session.close();
     this.update(id, { status: 'closed', error: null, exitCode: null });
-    entry.term.write('\r\n\x1b[90m[已断开连接]\x1b[0m\r\n');
+    entry.term.write('\r\n\x1b[90m[连接已断开，按回车键重新连接]\x1b[0m\r\n');
   }
 
   /** 重连。fresh 是连接管理器里的最新设置（用齿轮改过的这时生效），不给就照上次的连 */
@@ -634,8 +704,9 @@ export class SessionManager {
       this.update(id, { serverId, name, host, port, user });
     }
     entry.term.write('\r\n\x1b[90m[正在重新连接…]\x1b[0m\r\n');
-    entry.monitor.reset();
-    entry.sysInfo.set({ status: 'idle' });
+    // 用户要求的重连：服务器要密码的话可以再问一次
+    entry.passwordAsked = false;
+    // 监控数据和系统信息留到连上再清：连不上时信息页还能看断开前的数据，和顶上的提示对得上
     this.update(id, { status: 'connecting', error: null, exitCode: null, fingerprint: null });
     void this.connect(entry);
   }
@@ -649,6 +720,10 @@ export class SessionManager {
     const current = () => this.entries.has(info.id) && entry.attempt === attempt;
     const knownHosts = await this.knownHosts.load();
     if (!current()) return;
+    // 上一次还没连完的（主动断开后马上重连）先放弃
+    entry.connecting?.abort();
+    const connecting = new AbortController();
+    entry.connecting = connecting;
     const opts: ConnectOptions = {
       host: entry.options.host,
       port: entry.options.port,
@@ -657,8 +732,12 @@ export class SessionManager {
       cols: term.cols,
       rows: term.rows,
       knownHosts: withTrustOnce(knownHosts, trustOnce),
+      signal: connecting.signal,
     };
     const acks = new AckBatcher();
+    // 重连可能换了服务器（齿轮里改过），登录 shell 的主机名、目录来源重新认
+    entry.shellHost = null;
+    entry.cwdFromOsc = false;
     try {
       const session = await this.backend.connect(opts, {
         onData: (data) => {
@@ -670,12 +749,13 @@ export class SessionManager {
           this.teardown(entry);
           this.update(info.id, { status: 'closed', exitCode: code, error: reason });
           term.write(
-            reason
+            (reason
               ? `\r\n\x1b[33m[连接已断开：${reason}]\x1b[0m\r\n`
-              : `\r\n\x1b[90m[会话已结束${code === null ? '' : `，退出码 ${code}`}]\x1b[0m\r\n`,
+              : `\r\n\x1b[90m[会话已结束${code === null ? '' : `，退出码 ${code}`}]\x1b[0m\r\n`) + RECONNECT_HINT,
           );
         },
       });
+      if (entry.connecting === connecting) entry.connecting = null;
       if (!current()) {
         // 等待握手期间标签已被关掉
         session.close();
@@ -690,24 +770,32 @@ export class SessionManager {
       ];
       // 握手期间窗口可能变过
       if (term.cols !== opts.cols || term.rows !== opts.rows) session.resize(term.cols, term.rows);
+      // 上次连接留下的监控数据、系统信息到这时才清（重连失败时还要给信息页看）；系统信息页开着的话会重取
+      entry.monitor.reset();
+      entry.sysInfo.set({ status: 'idle' });
       entry.stopMonitor = session.watchMonitor((s) => entry.monitor.push(s), MONITOR_INTERVAL);
       if (entry.detail.procs || entry.detail.sockets) session.setMonitorDetail(entry.detail);
       entry.files = new FileBrowser(session);
       void entry.files.init();
       this.update(info.id, { status: 'connected', fingerprint: session.hostKeyFingerprint, error: null });
     } catch (err) {
+      if (entry.connecting === connecting) entry.connecting = null;
       if (!current()) return;
       if (err instanceof HostKeyError) {
         void this.resolveHostKey(entry, err.problem);
         return;
       }
       const message = errorMessage(err);
-      if (isAuthFailure(message) && isBlankPassword(entry.options.auth)) {
-        void this.askPassword(entry, trustOnce);
-        return;
+      if (isAuthFailure(message)) {
+        if (isBlankPassword(entry.options.auth) && !entry.passwordAsked) {
+          void this.askPassword(entry, trustOnce);
+          return;
+        }
+        // 输过的密码不对：不留着重连时再用，下次重连（没存密码时）重新问
+        if (entry.options.auth.type === 'password') entry.options = { ...entry.options, auth: { type: 'password', password: '' } };
       }
       this.update(info.id, { status: 'error', error: message });
-      term.write(`\r\n\x1b[31m连接失败：${message}\x1b[0m\r\n`);
+      term.write(`\r\n\x1b[31m连接失败：${message}\x1b[0m\r\n${RECONNECT_HINT}`);
     }
   }
 
@@ -724,17 +812,17 @@ export class SessionManager {
     } catch (err) {
       const message = `保存主机密钥失败：${errorMessage(err)}`;
       this.update(info.id, { status: 'error', error: message });
-      term.write(`\r\n\x1b[31m${message}\x1b[0m\r\n`);
+      term.write(`\r\n\x1b[31m${message}\x1b[0m\r\n${RECONNECT_HINT}`);
       return;
     }
     if (problem.kind === 'unknown') {
-      this.update(info.id, { status: 'closed', error: '连接已取消' });
-      term.write('\r\n\x1b[90m[连接已取消]\x1b[0m\r\n');
+      this.update(info.id, { status: 'closed', error: '连接已取消', cancelled: true });
+      term.write(`\r\n\x1b[90m[连接已取消]\x1b[0m\r\n${RECONNECT_HINT}`);
     } else {
       const where = problem.port === 22 ? problem.host : `${problem.host}:${problem.port}`;
       const what = problem.kind === 'changed' ? '的密钥已改变' : '的密钥已被吊销';
       this.update(info.id, { status: 'error', error: new HostKeyError(problem).message });
-      term.write(`\r\n\x1b[33m[已取消连接：主机 ${where} ${what}]\x1b[0m\r\n`);
+      term.write(`\r\n\x1b[33m[已取消连接：主机 ${where} ${what}]\x1b[0m\r\n${RECONNECT_HINT}`);
     }
   }
 
@@ -742,11 +830,12 @@ export class SessionManager {
    *  `trustOnce` 原样带回重连，免得“只接受本次”的主机密钥再问一遍 */
   private async askPassword(entry: Entry, trustOnce = ''): Promise<void> {
     const { term, info } = entry;
+    entry.passwordAsked = true;
     const password = await this.passwordPrompt(info).catch(() => null);
     if (!this.entries.has(info.id)) return;
     if (password === null) {
-      this.update(info.id, { status: 'closed', error: '连接已取消' });
-      term.write('\r\n\x1b[90m[连接已取消]\x1b[0m\r\n');
+      this.update(info.id, { status: 'closed', error: '连接已取消', cancelled: true });
+      term.write(`\r\n\x1b[90m[连接已取消]\x1b[0m\r\n${RECONNECT_HINT}`);
       return;
     }
     entry.options = { ...entry.options, auth: { type: 'password', password } };
@@ -760,6 +849,22 @@ export class SessionManager {
     entry.stopMonitor = null;
     entry.session = null;
     entry.files = null;
+    // 正在取的系统信息不会再回来了（attempt 变了，结果会被丢掉），别一直显示「正在读取…」
+    if (entry.sysInfo.get().status === 'loading') entry.sysInfo.set({ status: 'idle' });
+  }
+
+  /**
+   * 终端报了一个主机名（OSC 7 或标题里的）：是这次登录的那台就返回 true。
+   * 第一次报的就当作登录的那台；之后报的对不上，说明在终端里又连到了别的服务器
+   */
+  private onShellHost(entry: Entry, host: string | null): boolean {
+    if (!host) return true;
+    if (!entry.shellHost) {
+      entry.shellHost = host;
+      return true;
+    }
+    // 连接地址写的就是主机名时，和它一样也算（登录 shell 第一次报的是全名、之后是短名之类）
+    return sameHost(host, entry.shellHost) || sameHost(host, entry.info.host);
   }
 
   /** 按会话开着的信息页决定采样时顺带多取什么，变了才告诉后端 */
@@ -781,7 +886,9 @@ export class SessionManager {
   private update(id: string, patch: Partial<SessionInfo>): void {
     const entry = this.entries.get(id);
     if (!entry) return;
-    entry.info = { ...entry.info, ...patch };
+    // 状态一变，“取消”就作废，除非这次就是取消
+    const cancelled = patch.status !== undefined ? (patch.cancelled ?? false) : entry.info.cancelled;
+    entry.info = { ...entry.info, ...patch, cancelled };
     // 信息页也带着所属会话的信息，一起换
     this.snapshot = {
       ...this.snapshot,
@@ -814,27 +921,59 @@ function pickNear(tabs: TabInfo[], groups: Readonly<Record<string, TabGroup>>, i
   return tabs.slice(at).find(visible) ?? tabs.slice(0, at).reverse().find(visible) ?? tabs[at];
 }
 
-/** OSC 7 的内容形如 file://host/path，取出 path */
-function parseOsc7(data: string): string | null {
-  const m = /^file:\/\/[^/]*(\/.*)$/.exec(data.trim());
-  if (!m?.[1]) return null;
+/** OSC 7 的内容形如 file://host/path，取出主机名和 path；主机名为空时 host 为 null */
+export function parseOsc7(data: string): { host: string | null; path: string } | null {
+  const m = /^file:\/\/([^/]*)(\/.*)$/.exec(data.trim());
+  if (!m?.[2]) return null;
+  let path = m[2];
   try {
-    return decodeURIComponent(m[1]);
-  } catch {
-    return m[1];
-  }
+    path = decodeURIComponent(path);
+  } catch {}
+  return { host: m[1] || null, path };
 }
 
-/** 很多 shell 默认把标题设成 user@host: /path，从里面猜当前目录 */
-function cwdFromTitle(title: string, home: string | null): string | null {
-  const m = /(?:^|:\s*)(~(?:\/[^\s]*)?|\/[^\s]*)\s*$/.exec(title.trim());
-  const raw = m?.[1];
-  if (!raw) return null;
-  if (raw.startsWith('~')) {
-    if (!home) return null;
-    return home + raw.slice(1);
-  }
-  return raw;
+/**
+ * 很多 shell 默认把标题设成 user@host: /path，从里面取用户、主机和目录。
+ * 只有目录（比如 ~/src）时用户和主机为 null；标题结尾不是目录的（vim、top 之类）返回 null
+ */
+export function parseTitle(title: string): { user: string | null; host: string | null; path: string } | null {
+  const t = title.trim();
+  const m = /(?:^|:\s*)(~[^\s/]*(?:\/[^\s]*)?|\/[^\s]*)\s*$/.exec(t);
+  const path = m?.[1];
+  if (!m || !path) return null;
+  const who = /(?:^|\s)([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)$/.exec(t.slice(0, m.index));
+  return { user: who?.[1] ?? null, host: who?.[2] ?? null, path };
+}
+
+/**
+ * 把标题里的目录换成绝对路径。~ 按标题里的用户解析：是登录用户就用他的家目录，root 是 /root；
+ * 别的用户（sudo -iu postgres 之类）的家目录拿不准，返回 null 不跟。~name 形式同理
+ */
+export function resolveTitlePath(
+  parsed: { user: string | null; path: string },
+  loginUser: string,
+  home: string | null,
+): string | null {
+  const { path } = parsed;
+  if (!path.startsWith('~')) return path;
+  const slash = path.indexOf('/');
+  const named = path.slice(1, slash < 0 ? undefined : slash);
+  const rest = slash < 0 ? '' : path.slice(slash);
+  const user = named || parsed.user || loginUser;
+  if (user === loginUser && home) return home + rest;
+  if (user === 'root') return `/root${rest}`;
+  return null;
+}
+
+/** 两个主机名是不是同一台：不分大小写；一边是短名（web-1）一边是全名（web-1.example.com）也算。IP 要完全一样 */
+export function sameHost(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (x === y) return true;
+  const ip = /^[\d.]+$|:/;
+  if (ip.test(x) || ip.test(y)) return false;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return !short.includes('.') && long.startsWith(`${short}.`);
 }
 
 /** Tauri 的 invoke 失败时 reject 的是字符串，其他后端可能是 Error */

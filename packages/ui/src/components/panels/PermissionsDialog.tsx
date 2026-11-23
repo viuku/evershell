@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { chmodTargets } from '../../core/file-browser';
 import { formatBytesLong, formatMtime } from '../../core/format';
 import { formatPerm, parseOctal, parsePerm, PERM_PRESETS, toOctal } from '../../core/permissions';
 import type { FileEntry, PermScope } from '../../types';
@@ -10,7 +11,7 @@ import { Modal } from '../common/Modal';
 
 interface Props {
   cwd: string;
-  /** 右键时选中的项，至少一项 */
+  /** 右键时选中的项，至少有一项不是符号链接 */
   entries: readonly FileEntry[];
   onCancel(): void;
   onApply(mode: number, scope: PermScope): void;
@@ -43,7 +44,10 @@ function same(values: readonly string[]): string {
   return values.every((v) => v === first) ? first : '多个';
 }
 
-export function PermissionsDialog({ cwd, entries, onCancel, onApply }: Props) {
+export function PermissionsDialog({ cwd, entries: picked, onCancel, onApply }: Props) {
+  // 符号链接不改（改到的是它指向的文件），也不拿它的 lrwxrwxrwx 当默认值；执行时 chmodMany 同样跳过
+  const entries = chmodTargets(picked);
+  const skipped = picked.length - entries.length;
   const first = entries[0];
   const one = entries.length === 1 ? first : undefined;
   const [mode, setMode] = useState(() => (first ? parsePerm(first.perm) : null) ?? 0o644);
@@ -96,6 +100,9 @@ export function PermissionsDialog({ cwd, entries, onCancel, onApply }: Props) {
           </div>
         </div>
         <div className="perm__body">
+          {skipped > 0 && (
+            <p className="muted perm__note">已跳过 {skipped} 个符号链接：修改其权限将改动链接指向的文件。</p>
+          )}
           <div className="perm__owners">
             <span className="muted">所有者</span>
             <span className="mono ellipsis">{same(entries.map((e) => e.owner))}</span>

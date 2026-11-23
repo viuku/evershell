@@ -1,6 +1,16 @@
 import { useEffect, useState, type KeyboardEvent } from 'react';
-import { hostsStore } from '../../core/hosts-store';
-import { findKey, keyBits, keysStore, keyType, keyUsers, liveKeys, type KeyLibrary } from '../../core/key-library';
+import { HOSTS_READ_ONLY_MESSAGE, hostsStore } from '../../core/hosts-store';
+import {
+  findKey,
+  keyBits,
+  KEYS_READ_ONLY_HINT,
+  KEYS_READ_ONLY_MESSAGE,
+  keysStore,
+  keyType,
+  keyUsers,
+  liveKeys,
+  type KeyLibrary,
+} from '../../core/key-library';
 import { useStore } from '../../core/store';
 import type { LocalTextFile } from '../../types';
 import { KeyPicker, useDialogs } from '../common/Dialogs';
@@ -26,9 +36,18 @@ export function KeyLibraryDialog({ library, selectedId, pickFile, onPick, onClos
   const [sel, setSel] = useState<string | null>(() => findKey(keysData, selectedId)?.id ?? keys[0]?.id ?? null);
   const [importing, setImporting] = useState(false);
   const current = findKey(keysData, sel);
+  const readOnly = keysStore.readOnly;
+
+  /** 私钥库（删除时还有连接清单）是更新版本写的：拦下修改，说明原因；返回 true 表示拦下了 */
+  const blocked = (alsoHosts = false): boolean => {
+    if (keysStore.readOnly) void dialogs.alert('无法修改私钥库', KEYS_READ_ONLY_MESSAGE);
+    else if (alsoHosts && hostsStore.readOnly) void dialogs.alert('无法删除私钥', HOSTS_READ_ONLY_MESSAGE);
+    else return false;
+    return true;
+  };
 
   const rename = async () => {
-    if (!current) return;
+    if (!current || blocked()) return;
     const name = await dialogs.prompt({
       title: '重命名私钥',
       label: '新名称',
@@ -39,7 +58,7 @@ export function KeyLibraryDialog({ library, selectedId, pickFile, onPick, onClos
   };
 
   const remove = async () => {
-    if (!current) return;
+    if (!current || blocked(true)) return;
     const users = keyUsers(hosts, current.id);
     const ok = await dialogs.confirm({
       title: '删除私钥',
@@ -105,7 +124,7 @@ export function KeyLibraryDialog({ library, selectedId, pickFile, onPick, onClos
           )}
         </div>
         <div className="keylib__side">
-          <button type="button" className="btn" onClick={() => setImporting(true)}>
+          <button type="button" className="btn" onClick={() => !blocked() && setImporting(true)}>
             导入…
           </button>
           <button type="button" className="btn" disabled={!current} onClick={() => void rename()}>
@@ -117,7 +136,7 @@ export function KeyLibraryDialog({ library, selectedId, pickFile, onPick, onClos
         </div>
       </div>
       <div className="keylib__foot">
-        <span className="muted keylib__hint">双击某一行可直接选用</span>
+        <span className="muted keylib__hint">{readOnly ? KEYS_READ_ONLY_HINT : '双击某一行可直接选用'}</span>
         <button type="button" className="btn" onClick={onClose}>
           取消
         </button>

@@ -1,6 +1,7 @@
 import type { PrivateKeyInfo, SecretStore, SshBackend } from '../types';
-import { hostsStore, type HostsData, type ServerRecord } from './hosts-store';
-import { PersistentStore, newId, readText, writeText } from './storage';
+import { HOSTS_READ_ONLY_MESSAGE, hostsStore, type HostsData, type ServerRecord } from './hosts-store';
+import { newId, readText, writeText } from './storage';
+import { VersionedStore } from './versioned-store';
 
 // 私钥库：私钥导入一次，多台服务器共用（照 FinalShell，docs/specs/key-library.md）。
 // 清单（名称、类型、长度、指纹）在这里存，各窗口同步；私钥原文和口令只进保险箱。
@@ -26,9 +27,12 @@ export interface KeysData {
   migratedServerKeys: boolean;
 }
 
+/** 本版本认识的格式版本；读到更新的只读（core/versioned-store.ts） */
+export const KEYS_VERSION = 1;
+
 const EMPTY: KeysData = { version: 1, keys: [], migratedServerKeys: false };
 
-function normalize(raw: unknown, fallback: KeysData): KeysData {
+export function normalizeKeys(raw: unknown, fallback: KeysData): KeysData {
   if (!raw || typeof raw !== 'object') return fallback;
   const r = raw as Partial<KeysData>;
   if (!Array.isArray(r.keys)) return fallback;
@@ -47,7 +51,11 @@ function normalize(raw: unknown, fallback: KeysData): KeysData {
   };
 }
 
-export const keysStore = new PersistentStore<KeysData>('evershell.keys.v1', EMPTY, normalize);
+export const keysStore = new VersionedStore<KeysData>('evershell.keys.v1', EMPTY, normalizeKeys, KEYS_VERSION);
+
+/** 私钥库清单是更新版本写的、当前只读时，界面上的说明 */
+export const KEYS_READ_ONLY_HINT = '私钥库由更新版本的 EverShell 保存，当前为只读';
+export const KEYS_READ_ONLY_MESSAGE = '私钥库由更新版本的 EverShell 保存，当前版本只能查看和选用。如需修改，请使用更新版本的 EverShell。';
 
 /**
  * 保险箱里的条目编号：`<id>.privateKey`、`<id>.passphrase`。
@@ -134,6 +142,8 @@ export class KeyLibrary {
     const info = await this.inspect(input.privateKey, input.passphrase);
     const existing = liveKeys(keysStore.get()).find((k) => k.fingerprint === info.fingerprint);
     if (existing) return { key: existing, duplicate: true };
+    // 清单写不回去时不往保险箱里放东西，免得留下没人认领的私钥
+    if (keysStore.readOnly) throw new Error(KEYS_READ_ONLY_MESSAGE);
     const id = newId('key');
     await this.secrets.set(keySecrets.text(id), input.privateKey);
     if (info.encrypted && input.passphrase) await this.secrets.set(keySecrets.passphrase(id), input.passphrase);
@@ -163,7 +173,7 @@ export class KeyLibrary {
 
   rename(id: string, name: string): void {
     const trimmed = name.trim();
-    if (!trimmed) return;
+    if (!trimmed || keysStore.readOnly) return;
     keysStore.set((d) => ({
       ...d,
       keys: d.keys.map((k) => (k.id === id ? { ...k, name: trimmed, updatedAt: Date.now() } : k)),
@@ -172,6 +182,9 @@ export class KeyLibrary {
 
   /** 删除：清单里留墓碑，保险箱里的原文和口令立刻删掉；选了它的服务器变回“未选择” */
   async remove(id: string): Promise<void> {
+    // 清单或连接写不回去时一样都不删，保险箱里的私钥也留着
+    if (keysStore.readOnly) throw new Error(KEYS_READ_ONLY_MESSAGE);
+    if (hostsStore.readOnly) throw new Error(HOSTS_READ_ONLY_MESSAGE);
     const now = Date.now();
     keysStore.set((d) => ({ ...d, keys: d.keys.map((k) => (k.id === id ? { ...k, deletedAt: now, updatedAt: now } : k)) }));
     hostsStore.set((d) => ({
@@ -196,9 +209,11 @@ let migrating: Promise<boolean> | null = null;
 
 /**
  * 把以前跟着服务器存的私钥搬进私钥库（docs/specs/key-library.md 的“旧数据搬家”）。
- * 主窗口启动时调；全部搬完返回 true，以后不再跑。中途出错就停下，旧条目不动，下次启动再试
+ * 主窗口启动时调；全部搬完返回 true，以后不再跑。中途出错就停下，旧条目不动，下次启动再试。
+ * 连接清单或私钥库是更新版本写的（只读）时不搬：写不回去，搬了会删掉旧条目，返回 false
  */
 export function migrateServerKeys(library: KeyLibrary, secrets: SecretStore): Promise<boolean> {
+  if (keysStore.readOnly || hostsStore.readOnly) return Promise.resolve(false);
   if (!library.available || keysStore.get().migratedServerKeys) return Promise.resolve(true);
   migrating ??= runMigration(library, secrets).finally(() => {
     migrating = null;

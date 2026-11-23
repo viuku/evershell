@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { clearHistory, historyLine, historyStore, recentCommands } from '../../core/history-store';
 import { shortcutLabel } from '../../core/platform';
 import type { SessionStatus } from '../../core/session-manager';
@@ -8,6 +8,9 @@ import { BoltIcon, DownIcon, GearIcon, PaletteIcon, SearchIcon, UpIcon } from '.
 import { Dropdown, type MenuItem } from '../common/Menu';
 
 interface Props {
+  /** 输入框里还没发出去的命令（每个会话各存一份，切标签不串）；onDraft 每次改动时存回去 */
+  draft: string;
+  onDraft(text: string): void;
   lookOpen: boolean;
   onToggleLook(): void;
   /** 发到当前会话；返回 false 表示没发出去（未连接） */
@@ -32,24 +35,34 @@ const BOLT_TITLES: Record<SessionStatus, string> = {
 
 /** 终端下方的命令栏：外观、历史、输入框、发送；右边是连接状态、搜索、连接设置、底栏开关。发到全部会话在底栏的「命令」页 */
 export function CommandBar(props: Props) {
-  const { lookOpen, onToggleLook, onSend, status } = props;
-  const [cmd, setCmd] = useState('');
+  const { draft, onDraft, lookOpen, onToggleLook, onSend, status } = props;
+  const [cmd, setCmdState] = useState(draft);
   const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const history = useStore(historyStore);
   const recent = recentCommands(history);
   const dialogs = useDialogs();
 
+  useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
+
+  const setCmd = (text: string) => {
+    setCmdState(text);
+    onDraft(text);
+  };
+
+  // 提示放在输入框旁边：放进占位文字的话，输入框里有字时看不到
   const flash = (text: string) => {
     setNotice(text);
-    setTimeout(() => setNotice(null), 1600);
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 2400);
   };
 
   const send = () => {
     const text = cmd.trim();
     if (!text) return;
     if (!onSend(text)) {
-      flash('当前会话未连接');
+      flash('当前会话未连接，命令未发送');
       return;
     }
     setCmd('');
@@ -61,6 +74,8 @@ export function CommandBar(props: Props) {
       : [
           ...recent.map((c) => ({
             label: historyLine(c),
+            // 菜单里放不下时省略，将指针悬停在该项上可看到完整命令
+            tip: c,
             onSelect: () => {
               setCmd(historyLine(c));
               inputRef.current?.focus();
@@ -100,7 +115,7 @@ export function CommandBar(props: Props) {
         ref={inputRef}
         className="field cmdbar__input mono"
         value={cmd}
-        placeholder={notice ?? '输入命令后按回车键发送到当前会话'}
+        placeholder="输入命令后按回车键发送到当前会话"
         autoComplete="off"
         spellCheck={false}
         onChange={(e) => setCmd(e.target.value)}
@@ -111,6 +126,9 @@ export function CommandBar(props: Props) {
           }
         }}
       />
+      <span role="status" className="cmds__flash cmds__flash--fail cmdbar__flash">
+        {notice}
+      </span>
       <button type="button" className="btn btn-primary" onClick={send} disabled={status !== 'connected'}>
         发送
       </button>

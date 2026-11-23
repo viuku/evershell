@@ -8,6 +8,7 @@ mod local_import;
 pub mod secrets;
 pub mod session;
 mod sync;
+pub mod transfer;
 mod unpack;
 mod windows;
 
@@ -18,6 +19,7 @@ pub fn run() {
     let context = tauri::generate_context!();
     tauri::Builder::default()
         .manage(session::SessionManager::new())
+        .manage(transfer::Uploads::default())
         .manage(windows::EditorState::default())
         .manage(sync::SyncState::default())
         .on_window_event(|window, event| match (window.label(), event) {
@@ -41,6 +43,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::ssh_connect,
+            commands::ssh_connect_cancel,
             commands::ssh_write,
             commands::ssh_ack,
             commands::ssh_resize,
@@ -56,7 +59,10 @@ pub fn run() {
             commands::sftp_rename,
             commands::sftp_stat,
             commands::sftp_read,
-            commands::sftp_upload,
+            commands::sftp_upload_begin,
+            commands::sftp_upload_chunk,
+            commands::sftp_upload_finish,
+            commands::sftp_upload_abort,
             commands::sftp_download,
             commands::sftp_download_dir,
             commands::sftp_pack_download,

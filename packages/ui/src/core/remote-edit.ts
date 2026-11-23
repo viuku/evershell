@@ -1,5 +1,6 @@
 import type { FileEntry, SshSession, TransferProgress } from '../types';
 import { basename, normalizePath, parentPath } from './paths';
+import type { SessionManager } from './session-manager';
 import { newId } from './storage';
 import { trackTransfer } from './transfers-store';
 
@@ -78,10 +79,12 @@ export type ToMain =
   | { type: 'save'; id: string; text: string; force: boolean }
   | { type: 'reload'; id: string }
   | { type: 'close'; id: string }
+  /** 文件有没有没保存的修改变了（主窗口关会话标签前要问） */
+  | { type: 'dirty'; id: string; dirty: boolean }
   | { type: 'gone' };
 
 const TO_EDITOR = new Set(['hello', 'open', 'focus', 'progress', 'saved', 'failed', 'conflict', 'reloaded']);
-const TO_MAIN = new Set(['ready', 'save', 'reload', 'close', 'gone']);
+const TO_MAIN = new Set(['ready', 'save', 'reload', 'close', 'dirty', 'gone']);
 
 function typeOf(raw: unknown): string | null {
   return raw && typeof raw === 'object' && typeof (raw as { type?: unknown }).type === 'string'
@@ -131,6 +134,39 @@ export interface EditTarget {
 
 export type OpenResult = { kind: 'opened' } | { kind: 'too-large'; size: number } | { kind: 'not-text' };
 
+/** 认服务器用的：主机、端口、用户名 */
+export interface ServerRef {
+  host: string;
+  port: number;
+  user: string;
+}
+
+/** 同一台服务器：主机（不分大小写）、端口、用户名都一样。用户名不同时权限也不同，不算 */
+export function sameServer(a: ServerRef, b: ServerRef): boolean {
+  return a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port && a.user === b.user;
+}
+
+/** 一个连着的会话标签 */
+export interface LiveSession {
+  id: string;
+  server: ServerRef;
+  target: EditTarget;
+}
+
+/** 查会话标签用的（SessionManager 的这两个方法），测试里可以换成假的 */
+export type SessionDirectory = Pick<SessionManager, 'getSnapshot' | 'connected'>;
+
+/** 现在连着的所有会话标签；服务器名的写法和 App.tsx 里 RemoteEdit 的 resolve 一致 */
+export function liveSessions(manager: SessionDirectory): LiveSession[] {
+  const out: LiveSession[] = [];
+  for (const tab of manager.getSnapshot().tabs) {
+    if (tab.info || !tab.session) continue;
+    const c = manager.connected(tab.session.id);
+    if (c) out.push({ id: c.info.id, server: c.info, target: { session: c.session, host: `${c.info.user}@${c.info.name}` } });
+  }
+  return out;
+}
+
 interface DocMeta {
   sessionId: string;
   path: string;
@@ -140,6 +176,11 @@ interface DocMeta {
   size: number;
   eol: Eol;
   bom: boolean;
+  /** 编辑窗口说有没保存的修改 */
+  dirty: boolean;
+  /** 打开它的会话标签关掉以后：按服务器找连着的会话（releaseSession） */
+  server: ServerRef | null;
+  sessions: SessionDirectory | null;
 }
 
 /** 主窗口重新加载过，不认识这个文档了 */
@@ -170,6 +211,11 @@ export class RemoteEdit {
     private readonly show: () => void | Promise<void>,
     /** 存好了，文件区开着这个目录的话刷新一下 */
     private readonly onSaved?: (sessionId: string, path: string) => void,
+    /**
+     * 会话目录（SessionManager）。给了的话，打开文件时就记下是哪台服务器：
+     * 原来的标签断开了还没关、另开一个标签连上同一台服务器时，也能接着保存
+     */
+    private readonly directory?: SessionDirectory,
   ) {}
 
   /** 开始收编辑窗口的消息，返回停止函数。放在 useEffect 里，StrictMode 下重复挂载也只有一份在听 */
@@ -187,13 +233,32 @@ export class RemoteEdit {
     return this.docs.size;
   }
 
+  /** 这个会话里打开的、有没保存修改的文件名（关会话标签前问一句） */
+  unsavedIn(sessionId: string): string[] {
+    return [...this.docs.values()].filter((d) => d.sessionId === sessionId && d.dirty).map((d) => d.name);
+  }
+
+  /**
+   * 会话标签要关了：它打开的文件改成按服务器找连接。之后同一台服务器重新连上（新开的标签也行），
+   * 这些文件照样能保存、重新载入。sessions 是 SessionManager，到时候从里面找连着的会话
+   */
+  releaseSession(session: ServerRef & { id: string }, sessions: SessionDirectory): void {
+    const server = { host: session.host, port: session.port, user: session.user };
+    for (const d of this.docs.values()) {
+      if (d.sessionId !== session.id) continue;
+      d.server = server;
+      d.sessions = sessions;
+    }
+  }
+
   /** 读进来再交给编辑器；onProgress 报读文件的进度，文件区据此在那一行显示“打开中” */
   async open(sessionId: string, path: string, onProgress?: (p: TransferProgress) => void): Promise<OpenResult> {
     const target = this.resolve(sessionId);
     if (!target) throw new Error('会话未连接');
     const p = normalizePath(path);
     for (const [id, d] of this.docs) {
-      if (d.sessionId === sessionId && d.path === p) {
+      if (d.path === p && (d.sessionId === sessionId || this.adoptable(d, sessionId))) {
+        d.sessionId = sessionId;
         await this.show();
         this.send({ type: 'focus', id });
         return { kind: 'opened' };
@@ -216,13 +281,32 @@ export class RemoteEdit {
       const decoded = decodeText(bytes);
       if (!decoded) return { kind: 'not-text' };
       const id = newId('doc');
-      this.docs.set(id, { sessionId, path: p, name, mtime: st.mtime, size: st.size, eol: decoded.eol, bom: decoded.bom });
+      const live = this.directory ? liveSessions(this.directory).find((s) => s.id === sessionId) : undefined;
+      this.docs.set(id, {
+        sessionId,
+        path: p,
+        name,
+        mtime: st.mtime,
+        size: st.size,
+        eol: decoded.eol,
+        bom: decoded.bom,
+        dirty: false,
+        server: live ? { host: live.server.host, port: live.server.port, user: live.server.user } : null,
+        sessions: live ? this.directory! : null,
+      });
       await this.show();
       this.send({ type: 'open', doc: { id, sessionId, host: target.host, path: p, name, text: decoded.text, eol: decoded.eol } });
       return { kind: 'opened' };
     } finally {
       this.opening.delete(key);
     }
+  }
+
+  /** 打开它的会话标签已经关了，而 sessionId 连的是同一台服务器：再打开同一个文件时切过去，不开第二份 */
+  private adoptable(doc: DocMeta, sessionId: string): boolean {
+    const server = doc.server;
+    if (!server || !doc.sessions || this.resolve(doc.sessionId)) return false;
+    return liveSessions(doc.sessions).some((s) => s.id === sessionId && sameServer(s.server, server));
   }
 
   /** 进度只在百分比变了时发，免得消息太多 */
@@ -257,6 +341,11 @@ export class RemoteEdit {
       case 'close':
         this.docs.delete(msg.id);
         return;
+      case 'dirty': {
+        const doc = this.docs.get(msg.id);
+        if (doc) doc.dirty = msg.dirty;
+        return;
+      }
       case 'save':
         return this.save(msg.id, msg.text, msg.force);
       case 'reload':
@@ -264,8 +353,15 @@ export class RemoteEdit {
     }
   }
 
+  /** 先找打开它的会话标签；那个标签关掉了，就找同一台服务器现在连着的会话，找到后改记在它名下 */
   private target(doc: DocMeta): EditTarget | null {
-    return this.resolve(doc.sessionId);
+    const direct = this.resolve(doc.sessionId);
+    const server = doc.server;
+    if (direct || !server || !doc.sessions) return direct;
+    const hit = liveSessions(doc.sessions).find((s) => sameServer(s.server, server));
+    if (!hit) return null;
+    doc.sessionId = hit.id;
+    return hit.target;
   }
 
   private async save(id: string, text: string, force: boolean): Promise<void> {

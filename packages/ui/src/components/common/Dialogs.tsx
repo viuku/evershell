@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
-import type { AskableHostKeyProblem, HostKeyDecision } from '../../core/known-hosts';
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import { hostKeyTypes, uniqueFingerprints, type AskableHostKeyProblem, type HostKeyDecision } from '../../core/known-hosts';
 import type { LocalTextFile } from '../../types';
 import { CautionIcon } from './Icons';
 import { Modal } from './Modal';
@@ -76,7 +76,7 @@ interface DialogsApi {
   hostKey(problem: AskableHostKeyProblem): Promise<HostKeyDecision>;
 }
 
-type Pending =
+type PendingBody =
   | { kind: 'prompt'; opts: PromptOptions; resolve(v: string | null): void }
   | { kind: 'confirm'; opts: ConfirmOptions; resolve(v: boolean): void }
   | { kind: 'choose'; opts: ChooseOptions; resolve(v: string): void }
@@ -84,6 +84,9 @@ type Pending =
   | { kind: 'key'; opts: KeyOptions; resolve(v: KeyResult | null): void }
   | { kind: 'alert'; title: string; message: string; resolve(): void }
   | { kind: 'hostKey'; problem: AskableHostKeyProblem; resolve(v: HostKeyDecision): void };
+
+/** id 是排队时发的编号，当对话框的 key：后面又排进来一个时，眼前这个不会被重建、清空已输入的内容 */
+type Pending = PendingBody & { id: number };
 
 const Ctx = createContext<DialogsApi | null>(null);
 
@@ -102,7 +105,11 @@ export function DialogsProvider({
   pickKeyFile?: () => Promise<LocalTextFile | null>;
 }) {
   const [queue, setQueue] = useState<Pending[]>([]);
-  const push = useCallback((p: Pending) => setQueue((q) => [...q, p]), []);
+  const seq = useRef(0);
+  const push = useCallback((p: PendingBody) => {
+    const id = ++seq.current;
+    setQueue((q) => [...q, { ...p, id }]);
+  }, []);
   const pop = useCallback(() => setQueue((q) => q.slice(1)), []);
 
   const api = useMemo<DialogsApi>(
@@ -122,13 +129,13 @@ export function DialogsProvider({
   return (
     <Ctx.Provider value={api}>
       {children}
-      {current?.kind === 'prompt' && <PromptDialog key={queue.length} pending={current} done={pop} />}
-      {current?.kind === 'confirm' && <ConfirmDialog key={queue.length} pending={current} done={pop} />}
-      {current?.kind === 'choose' && <ChooseDialog key={queue.length} pending={current} done={pop} />}
-      {current?.kind === 'password' && <PasswordDialog key={queue.length} pending={current} done={pop} />}
-      {current?.kind === 'key' && <KeyDialog key={queue.length} pending={current} done={pop} pickFile={pickKeyFile} />}
-      {current?.kind === 'alert' && <AlertDialog key={queue.length} pending={current} done={pop} />}
-      {current?.kind === 'hostKey' && <HostKeyDialog key={queue.length} pending={current} done={pop} />}
+      {current?.kind === 'prompt' && <PromptDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'confirm' && <ConfirmDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'choose' && <ChooseDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'password' && <PasswordDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'key' && <KeyDialog key={current.id} pending={current} done={pop} pickFile={pickKeyFile} />}
+      {current?.kind === 'alert' && <AlertDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'hostKey' && <HostKeyDialog key={current.id} pending={current} done={pop} />}
     </Ctx.Provider>
   );
 }
@@ -277,15 +284,38 @@ function HostKeyDialog({ pending, done }: { pending: Extract<Pending, { kind: 'h
   };
   const where = problem.port === 22 ? problem.host : `${problem.host}:${problem.port}`;
   const changed = problem.kind === 'changed';
-  const old = changed ? [...new Set(problem.recorded.map((r) => r.key.fingerprint))] : [];
+  // 没记过这种类型、却记过别的类型：冒充者可能故意换一种类型来躲过“密钥已改变”，按同样的警告处理
+  const retyped = problem.kind === 'unknown' && problem.otherTypes.length > 0;
+  const recorded = problem.kind === 'changed' ? problem.recorded : problem.otherTypes;
+  const old = uniqueFingerprints(recorded);
   return (
-    <Modal title="安全警告" onClose={() => finish('cancel')} width={changed ? 520 : 460} tone="sheet">
+    <Modal title="安全警告" onClose={() => finish('cancel')} width={changed || retyped ? 520 : 460} tone="sheet">
       <div className="dialog-body">
         <div className="hostkey">
-          <CautionIcon className="hostkey__icon" />
+          <CautionIcon className="hostkey__icon" danger={changed || retyped} />
           {changed ? (
             <div className="hostkey__text">
-              <p>主机 {where} 的密钥已改变，该连接可能遭到劫持。如无法确认原因，建议取消连接。</p>
+              <p className="hostkey__alarm">主机 {where} 的密钥已改变，该连接可能遭到劫持。</p>
+              <p>如无法确认原因，建议取消连接。</p>
+              <p className="muted">
+                原密钥指纹：
+                {old.map((fp) => (
+                  <span key={fp} className="hostkey__fp">
+                    {fp}
+                  </span>
+                ))}
+              </p>
+              <p>
+                当前密钥指纹：<span className="hostkey__fp">{problem.key.fingerprint}</span>
+              </p>
+            </div>
+          ) : retyped ? (
+            <div className="hostkey__text">
+              <p className="hostkey__alarm">主机 {where} 出示的密钥类型与记录不符。</p>
+              <p>
+                该主机此前记录的是 {hostKeyTypes(recorded).join('、')} 类型的密钥，本次出示的是 {problem.key.algorithm}{' '}
+                类型的密钥。可能有人冒充该服务器，也可能是服务器更换了密钥。如无法确认原因，建议取消连接。
+              </p>
               <p className="muted">
                 原密钥指纹：
                 {old.map((fp) => (

@@ -171,7 +171,7 @@
 ## 9. 待定事项
 
 - [x] 名字：EverShell（2026-10-17 定）。Ever 对着 FinalShell 的 Final，意思是不会停更的 shell
-- [ ] 开源协议（仓库已公开，暂未附协议）
+- [x] 开源协议：GPL-3.0-or-later（2026-10-17 定，见 [LICENSE](../LICENSE) 和 [licensing.md](handbook/licensing.md)）
 - [ ] 开放给别人用时的注册方式（邀请码 / 开放注册）和存储配额
 - [x] 主密码恢复码：不做，忘了同步密码只能重置，照 FinalShell（2026-10-28 定，见第 4 节）
 - [ ] ⌘K 命令面板是否要做

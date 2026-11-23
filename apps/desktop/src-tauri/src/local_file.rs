@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// 私钥文件最大多少：最长的 RSA 私钥也只有十几 KB，比这大的多半是选错了文件
 const MAX_KEY_BYTES: u64 = 1024 * 1024;
@@ -16,6 +17,13 @@ const MAX_KEY_BYTES: u64 = 1024 * 1024;
 pub struct PickedFile {
     name: String,
     text: String,
+}
+
+/// 内容是私钥：交给前端（序列化）以后清零这一份
+impl Drop for PickedFile {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
 }
 
 /// 弹系统的选文件框选一个文件，取消返回 None。要在主线程调，选的时候会一直等着
@@ -46,17 +54,24 @@ pub fn read_key_file(path: &Path) -> Result<PickedFile, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    let mut bytes = Vec::new();
+    // 读出来的是私钥，出错返回时也清零
+    let mut bytes = Zeroizing::new(Vec::new());
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_KEY_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|e| {
             let hint = if in_cloud_folder(path) { "。如文件存放在云盘中，请联网后重试" } else { "" };
-            format!("无法读取「{name}」：{e}{hint}")
+            format!("无法读取「{name}」：{}{hint}", ssh_core::describe_local_io(&e))
         })?;
     if bytes.len() as u64 > MAX_KEY_BYTES {
         return Err(format!("「{name}」超过 1 MB，可能不是私钥文件"));
     }
-    let text = String::from_utf8(bytes).map_err(|_| format!("「{name}」不是文本文件，可能不是私钥文件"))?;
+    let text = match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => text,
+        Err(e) => {
+            e.into_bytes().zeroize();
+            return Err(format!("「{name}」不是文本文件，可能不是私钥文件"));
+        }
+    };
     Ok(PickedFile { name, text })
 }
 

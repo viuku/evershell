@@ -42,7 +42,7 @@ async fn real_openssh_through_session_manager() {
         host: host.into(),
         port: port.parse().unwrap(),
         user: user.clone(),
-        auth: Auth::PrivateKey { pem: pem.clone(), passphrase: None },
+        auth: Auth::PrivateKey { pem: pem.clone(), passphrase: None, password: None },
         cols: 80,
         rows: 24,
         known_hosts,
@@ -162,9 +162,8 @@ async fn real_openssh_through_session_manager() {
 /// 连不上的地址要把 ssh-core 的中文错误原样带出来
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_refused_reports_chinese_error() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    // 本机的 1 号端口没人监听；刚放掉的随机端口可能被并行的测试拿去
+    let port = 1;
 
     let manager = SessionManager::new();
     let params = ConnectParams {
@@ -178,7 +177,7 @@ async fn connect_refused_reports_chinese_error() {
     };
     let err = manager.connect(params, |_| {}).await.err().unwrap();
     assert!(matches!(err, Error::Ssh(ssh_core::Error::Io(_))), "{err}");
-    assert!(err.to_string().starts_with("网络错误"), "{err}");
+    assert!(err.to_string().starts_with("服务器拒绝连接"), "{err}");
 }
 
 /// 连本机测试服务器的参数，指纹记录里已经有它（先探一次拿到指纹）
@@ -196,7 +195,7 @@ async fn e2e_params() -> Option<ConnectParams> {
         host: host.into(),
         port: port.parse().unwrap(),
         user,
-        auth: Auth::PrivateKey { pem: std::fs::read_to_string(key).unwrap(), passphrase: None },
+        auth: Auth::PrivateKey { pem: std::fs::read_to_string(key).unwrap(), passphrase: None, password: None },
         cols: 80,
         rows: 24,
         known_hosts: String::new(),
@@ -306,5 +305,105 @@ async fn yes_then_ctrl_c_through_session_manager() {
     let latency = pressed.elapsed();
     eprintln!("经会话管理层：Ctrl-C 后 {latency:?} 停下");
     assert!(latency < Duration::from_secs(1), "Ctrl-C 后 {latency:?} 才停");
+    manager.close(&id).unwrap();
+}
+
+/// 关掉还在连接的标签：取消后马上返回「连接已取消」，不用等超时；取消比连接请求先到也算数
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_can_be_cancelled() {
+    // 只收不回的服务端：连接会一直停在 SSH 握手
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let closed_tx = closed_tx.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 1024];
+                while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                let _ = closed_tx.send(());
+            });
+        }
+    });
+    let params = move || ConnectParams {
+        host: "127.0.0.1".into(),
+        port,
+        user: "nobody".into(),
+        auth: Auth::Password("x".into()),
+        cols: 80,
+        rows: 24,
+        known_hosts: String::new(),
+    };
+
+    let manager = std::sync::Arc::new(SessionManager::new());
+    let m = manager.clone();
+    let connecting = tokio::spawn(async move { m.connect_cancellable(Some("c1"), params(), |_| {}).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    manager.cancel_connect("c1");
+    let err = tokio::time::timeout(Duration::from_secs(2), connecting).await.expect("取消后应马上返回").unwrap().err().unwrap();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    assert_eq!(err.to_string(), "连接已取消");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    tokio::time::timeout(Duration::from_secs(2), closed_rx.recv()).await.expect("取消后 TCP 连接应已关掉");
+
+    // 取消先到
+    manager.cancel_connect("c2");
+    let err = manager.connect_cancellable(Some("c2"), params(), |_| {}).await.err().unwrap();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+}
+
+/// 分块上传：内容一块一块送，边收边写到服务器；中途放弃时原文件不动、临时文件清掉
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_upload_streams_and_abort_keeps_original() {
+    use evershell_desktop_lib::transfer::Uploads;
+
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let id = manager.connect(params, |_| {}).await.unwrap().id;
+    let sftp = manager.connection(&id).unwrap().sftp().await.unwrap();
+    let dir = std::env::temp_dir().join(format!("evershell-chunked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.bin");
+    let remote = file.to_str().unwrap().to_string();
+
+    // 3 MB + 一点，分成 1 MB 一块
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 123u32).map(|i| (i % 251) as u8).collect();
+    let uploads = Uploads::default();
+    let (tx, mut progress) = mpsc::unbounded_channel();
+    let up = uploads.begin(sftp.clone(), remote.clone(), data.len() as u64, move |p| {
+        let _ = tx.send(p);
+    });
+    for chunk in data.chunks(1024 * 1024) {
+        uploads.chunk(up, chunk.to_vec()).await.unwrap();
+    }
+    // 还没说送完，进度已经在走
+    let first = tokio::time::timeout(Duration::from_secs(5), progress.recv()).await.unwrap().unwrap();
+    assert_eq!(first.total, data.len() as u64);
+    uploads.finish(up).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), data);
+    assert!(uploads.finish(up).await.is_err(), "结束后编号就没了");
+
+    // 放弃：原文件一字不差，不留 .evershell-part
+    let up = uploads.begin(sftp.clone(), remote.clone(), 10 * 1024 * 1024, |_| {});
+    uploads.chunk(up, vec![7u8; 1024 * 1024]).await.unwrap();
+    uploads.abort(up).await;
+    assert_eq!(std::fs::read(&file).unwrap(), data, "放弃后原文件应不动");
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, ["big.bin"], "不应留下临时文件");
+
+    // 服务器那头出错（目标是文件夹）：送块或收尾时拿到错误原因
+    let up = uploads.begin(sftp, dir.to_str().unwrap().to_string(), 1, |_| {});
+    let chunk = uploads.chunk(up, vec![1]).await;
+    let err = match chunk {
+        Err(e) => e,
+        Ok(()) => uploads.finish(up).await.err().unwrap(),
+    };
+    assert!(err.contains("目录"), "{err}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
     manager.close(&id).unwrap();
 }

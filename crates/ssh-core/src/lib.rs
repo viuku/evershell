@@ -10,20 +10,23 @@ mod flow;
 pub mod keys;
 pub mod known_hosts;
 pub mod monitor;
+mod net;
 pub mod remote_cmd;
 pub mod sftp;
+mod text;
 
 use std::borrow::Cow;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, DisconnectReason, Handle, Msg};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
-use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, Preferred};
+use russh::client::{self, AuthResult, DisconnectReason, Handle, Msg};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, MethodKind, MethodSet, Preferred};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 pub use flow::{OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, OutputAck};
 pub use known_hosts::{HostKey, KnownEntry};
@@ -31,35 +34,80 @@ pub use monitor::{
     CpuDetail, CpuGroup, IfaceStat, MonitorDetail, MonitorHandle, MonitorSnapshot, ProcDetail, SocketRow, SocketTable,
     SystemInfo,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use net::connect_tcp;
 pub use sftp::{FileEntry, FileKind, PermScope, Sftp, TransferProgress};
+pub use text::{describe_local_io, untrusted};
 
+/// 错误的文字直接给用户看，都是中文；常见的英文原因翻成了说明，不常见的原文附在中文后面
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("SSH 错误：{0}")]
+    #[error("{}", text::describe_ssh(.0))]
     Ssh(#[from] russh::Error),
-    #[error("无法解析私钥：{0}")]
-    Key(#[from] russh::keys::Error),
-    /// 界面按开头的「认证失败」认出这种错误（packages/ui/src/core/connect.ts 的 isAuthFailure），改文案要一起改
-    #[error("认证失败：用户名、密码或私钥不正确")]
-    AuthFailed,
+    /// 私钥解不开：要口令、口令不对、认不出来、选成了公钥
+    #[error("无法使用私钥：{0}")]
+    Key(keys::KeyProblem),
+    /// 用户名、密码或私钥不对。界面按开头的「认证失败」认出这种错误
+    /// （packages/ui/src/core/connect.ts 的 isAuthFailure，没存密码时据此弹框要密码），改开头要一起改
+    #[error("认证失败：{0}")]
+    AuthFailed(AuthFailure),
+    /// 服务器不接受这种认证方式，或者通过一种以后还要求别的方式（多重认证）。
+    /// 文字不以「认证失败」开头：再问一遍密码也没用
+    #[error("{0}")]
+    AuthUnsupported(String),
     /// 服务器指纹没通过校验，连接在发送密码之前就停下了。界面据此弹确认框或警告
     #[error("{0}")]
     HostKey(Box<HostKeyProblem>),
-    #[error("网络错误：{0}")]
+    #[error("{}", text::describe_io(.0))]
     Io(#[from] std::io::Error),
+    /// 建连接时的问题（域名解析、超时），文字已是完整的中文说明
+    #[error("{0}")]
+    Connect(String),
+    /// 命令或请求在时限内没完成
+    #[error("{0}")]
+    Timeout(String),
     #[error("{0}")]
     Sftp(String),
 }
 
+/// 认证没通过时，具体是哪一项不对
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthFailure {
+    #[error("用户名或密码不正确")]
+    Password,
+    #[error("服务器不接受该私钥，或用户名不正确")]
+    Key,
+    /// 没给密码（不带密码试过了），服务器要密码
+    #[error("服务器要求输入密码")]
+    PasswordRequired,
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// 登录用的机密，用完（被丢弃时）清零
 pub enum Auth {
     /// 空字符串表示没有密码：只在服务器不要认证时能连上，空密码本身不会发出去
     Password(String),
     PrivateKey {
         pem: String,
         passphrase: Option<String>,
+        /// 服务器认可私钥后还要密码时（部分成功，OpenSSH 的 `AuthenticationMethods publickey,password`）接着用它；
+        /// 没有就报错
+        password: Option<String>,
     },
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        match self {
+            Auth::Password(p) => p.zeroize(),
+            Auth::PrivateKey { pem, passphrase, password } => {
+                pem.zeroize();
+                passphrase.zeroize();
+                password.zeroize();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +173,11 @@ pub struct ConnectConfig {
     pub keepalive_interval: Option<Duration>,
     /// 连续几次心跳没有回应就判定断线
     pub keepalive_max: usize,
+    /// 从收发版本信息到密钥交换完成最多等多久。端口通、对方却不回 SSH 版本信息时（不是 SSH 服务、被中间设备拦了）
+    /// 不设就会一直停在「正在连接」
+    pub handshake_timeout: Duration,
+    /// 认证（含不带密码先问一次）最多等多久
+    pub auth_timeout: Duration,
 }
 
 impl ConnectConfig {
@@ -136,6 +189,8 @@ impl ConnectConfig {
             host_key,
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,
+            handshake_timeout: Duration::from_secs(20),
+            auth_timeout: Duration::from_secs(30),
         }
     }
 
@@ -202,11 +257,12 @@ impl client::Handler for Client {
         reason: DisconnectReason<Self::Error>,
     ) -> std::result::Result<(), Self::Error> {
         let text = match &reason {
-            DisconnectReason::ReceivedDisconnect(info) if info.message.is_empty() => {
+            DisconnectReason::ReceivedDisconnect(info) if info.message.trim().is_empty() => {
                 Some("服务器已断开连接".to_string())
             }
+            // 断开原因是服务器给的文字，会显示在终端和状态栏上，清掉控制字符
             DisconnectReason::ReceivedDisconnect(info) => {
-                Some(format!("服务器已断开连接：{}", info.message))
+                Some(format!("服务器已断开连接：{}", text::untrusted(info.message.trim(), 200)))
             }
             // 自己调 disconnect() 结束时 russh 也走这里，不算异常
             DisconnectReason::Error(russh::Error::Disconnect) => None,
@@ -217,11 +273,11 @@ impl client::Handler for Client {
                 ),
                 None => "服务器未响应心跳，可能是网络中断".to_string(),
             }),
-            DisconnectReason::Error(russh::Error::IO(e)) => Some(format!("网络连接中断：{e}")),
-            DisconnectReason::Error(e) => Some(format!("连接出错：{e}")),
+            DisconnectReason::Error(russh::Error::IO(e)) => Some(format!("网络连接中断：{}", text::describe_io(e))),
+            DisconnectReason::Error(e) => Some(format!("连接出错：{}", text::describe_ssh(e))),
         };
         if let Some(text) = text {
-            log::info!("连接断开：{text}");
+            log::info!("连接断开：{text:?}");
             *self.close_reason.lock().unwrap() = Some(text);
         }
         Ok(())
@@ -265,10 +321,14 @@ pub struct Connection {
 impl Connection {
     /// 在给定的字节流上完成 SSH 握手、指纹校验和认证。
     /// 指纹没通过时在发送密码之前就返回 [`Error::HostKey`]。
+    ///
+    /// 握手限时 [`ConnectConfig::handshake_timeout`]、认证限时 [`ConnectConfig::auth_timeout`]。
+    /// 超时、出错或者这个 future 被中途丢掉（取消连接）时，russh 在后台的会话任务一起结束，不残留
     pub async fn connect<S>(stream: S, user: &str, auth: Auth, cfg: &ConnectConfig) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let (stream, guard) = net::abortable(stream);
         let config = Arc::new(client::Config {
             keepalive_interval: cfg.keepalive_interval,
             keepalive_max: cfg.keepalive_max,
@@ -285,36 +345,29 @@ impl Connection {
             close_reason: close_reason.clone(),
             dead_after: cfg.dead_after(),
         };
-        let mut handle = match client::connect_stream(config, stream, client).await {
-            Ok(h) => h,
-            Err(e) => {
+        let mut handle = match timeout(cfg.handshake_timeout, client::connect_stream(config, stream, client)).await {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => {
                 return Err(match problem.lock().unwrap().take() {
                     Some(p) => Error::HostKey(Box::new(p)),
                     None => e.into(),
                 });
             }
-        };
-
-        // 先用 none 方式（RFC 4252 5.2 节）问服务器要不要认证，OpenSSH 和 FinalShell 用的 JSch 都这么做。
-        // 不需要认证的服务器、没设密码的账号（OpenSSH 的 PermitEmptyPasswords、dropbear 的 -B）
-        // 在这一步就放行，密码和私钥都不用发出去
-        let none = handle.authenticate_none(user).await?;
-        let auth = match auth {
-            _ if none.success() => none,
-            // 空密码只靠上面的 none。真把空密码发给要密码的服务器，它的日志里会多一条密码错误，
-            // fail2ban 这类工具会算进封禁次数
-            Auth::Password(password) if password.is_empty() => none,
-            Auth::Password(password) => handle.authenticate_password(user, password).await?,
-            Auth::PrivateKey { pem, passphrase } => {
-                let key = decode_secret_key(&pem, passphrase.as_deref())?;
-                let hash = handle.best_supported_rsa_hash().await?.flatten();
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-                handle.authenticate_publickey(user, key).await?
+            None => {
+                return Err(Error::Connect(format!(
+                    "服务器在 {} 秒内未完成 SSH 握手，对方可能不是 SSH 服务，或网络不稳定",
+                    cfg.handshake_timeout.as_secs()
+                )));
             }
         };
-        if !auth.success() {
-            return Err(Error::AuthFailed);
+        match timeout(cfg.auth_timeout, authenticate(&mut handle, user, &auth)).await {
+            Some(result) => result?,
+            None => {
+                return Err(Error::Connect(format!("服务器在 {} 秒内未完成登录认证", cfg.auth_timeout.as_secs())));
+            }
         }
+        drop(auth);
+        guard.disarm();
 
         let host_key_fingerprint = fingerprint.lock().unwrap().take();
         Ok(Self {
@@ -378,28 +431,57 @@ impl Connection {
         Ok((Shell { writer, ack }, rx))
     }
 
-    /// 执行一条命令（不分配 PTY），等它结束后返回全部输出和退出码。
+    /// 执行一条命令（不分配 PTY），等它结束后返回全部输出和退出码。命令交给登录 shell 解析，
+    /// 拼的时候要按登录 shell 的规矩（服务器上的文件名之类不要拼进来，用 [`remote_cmd`]）
     pub async fn exec(&self, cmd: &str) -> Result<ExecOutput> {
-        let mut channel = self.handle.channel_open_session().await?;
-        channel.exec(true, cmd).await?;
-        // 命令不需要标准输入，先关掉，免得 cat 之类的命令一直等
-        channel.eof().await?;
-
-        let mut out = ExecOutput::default();
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => out.exit_code = Some(exit_status),
-                _ => {}
-            }
-        }
-        Ok(out)
+        self.run(cmd, &[], None).await
     }
 
-    /// 快速删除：一条 `rm -rf` 删掉 paths（绝对路径）。命令怎么拼、怎么防注入见 `remote_cmd`
+    /// 同 [`Self::exec`]，超过 `limit` 还没结束就关掉 channel、报 [`Error::Timeout`]。
+    /// 命令在服务器上可能还卡着（比如 `df` 碰上挂死的 NFS），调用方别马上重试
+    pub async fn exec_timeout(&self, cmd: &str, limit: Duration) -> Result<ExecOutput> {
+        self.run(cmd, &[], Some(limit)).await
+    }
+
+    /// 执行一段 POSIX sh 脚本：exec 只发 `sh -s`，脚本从标准输入喂进去，不经过登录 shell 解析（见 [`remote_cmd`]）
+    pub async fn run_script(&self, script: &str) -> Result<ExecOutput> {
+        self.run(remote_cmd::LAUNCH, script.as_bytes(), None).await
+    }
+
+    async fn run(&self, cmd: &str, input: &[u8], limit: Option<Duration>) -> Result<ExecOutput> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+        if !input.is_empty() {
+            channel.data(input).await?;
+        }
+        // 写完就关掉标准输入，免得 cat 之类的命令一直等
+        channel.eof().await?;
+
+        let collect = async {
+            let mut out = ExecOutput::default();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => out.exit_code = Some(exit_status),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let Some(limit) = limit else { return Ok(collect.await) };
+        match timeout(limit, collect).await {
+            Some(out) => Ok(out),
+            None => {
+                let _ = channel.close().await;
+                Err(Error::Timeout(format!("命令在 {} 秒内未执行完，已放弃", limit.as_secs())))
+            }
+        }
+    }
+
+    /// 快速删除：一条 `rm -rf` 删掉 paths（绝对路径）。脚本怎么拼、怎么防注入见 `remote_cmd`
     pub async fn remove_fast(&self, paths: &[String]) -> Result<()> {
-        let out = self.exec(&remote_cmd::rm_rf(paths)?).await?;
+        let out = self.run_script(&remote_cmd::rm_rf(paths)?).await?;
         if out.exit_code == Some(0) {
             return Ok(());
         }
@@ -407,21 +489,35 @@ impl Connection {
     }
 
     /// 打包传输的第一步：把 dir 里的 names 在服务器上打成 .tar.gz，返回临时包的路径。
-    /// 只有登录用户自己能读；下载完由调用方删掉
+    /// 只有登录用户自己能读；下载完由调用方删掉。路径从标准输出里带标记的那一行取，
+    /// 登录脚本往标准输出打印的文字不影响
     pub async fn pack(&self, dir: &str, names: &[String]) -> Result<String> {
-        let out = self.exec(&remote_cmd::pack(dir, names)?).await?;
-        let path = out.stdout_lossy();
-        if out.exit_code == Some(0) && path.starts_with('/') && !path.contains('\n') {
-            return Ok(path);
+        let out = self.run_script(&remote_cmd::pack(dir, names)?).await?;
+        let failed = || Error::Sftp(format!("服务器上无法打包：{}", remote_cmd::failure_reason(&out.stderr, out.exit_code)));
+        match remote_cmd::parse_pack_output(&out.stdout_lossy()) {
+            Some(path) if out.exit_code == Some(0) => Ok(path),
+            Some(path) => {
+                // 打出了包但退出码不对（罕见），包不能用，删掉
+                if let Ok(script) = remote_cmd::rm_rf(std::slice::from_ref(&path)) {
+                    let _ = self.run_script(&script).await;
+                }
+                Err(failed())
+            }
+            None if out.exit_code == Some(0) => Err(Error::Sftp("服务器上无法打包：未返回压缩包的路径".into())),
+            None => Err(failed()),
         }
-        Err(Error::Sftp(format!("服务器上无法打包：{}", remote_cmd::failure_reason(&out.stderr, out.exit_code))))
     }
 
-    /// SFTP 会话。第一次调用时打开，之后返回同一个。
+    /// SFTP 会话。第一次调用时打开，之后返回同一个；发现它已经断了（sftp-server 被杀、
+    /// 服务器关了这个 channel）就重新打开一个
     pub async fn sftp(&self) -> Result<Sftp> {
         let mut guard = self.sftp.lock().await;
         if let Some(sftp) = guard.as_ref() {
-            return Ok(sftp.clone());
+            if !sftp.is_closed() {
+                return Ok(sftp.clone());
+            }
+            log::info!("SFTP 会话已断开，重新打开");
+            *guard = None;
         }
         let sftp = Sftp::open(&self.handle).await?;
         *guard = Some(sftp.clone());
@@ -491,13 +587,112 @@ impl Shell {
     }
 }
 
-/// 桌面端直连：建立 TCP 连接后交给 [`Connection::connect`]。
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn connect_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
-    let stream = tokio::net::TcpStream::connect((host, port)).await?;
-    // 终端按键是小包，关掉 Nagle 才不会有输入延迟
-    stream.set_nodelay(true)?;
-    Ok(stream)
+/// 服务器在 none 那一步给的可用方式里有没有 `m`。没给（空列表）时当作不知道，照样试
+fn accepts(allowed: &MethodSet, m: MethodKind) -> bool {
+    allowed.is_empty() || allowed.contains(&m)
+}
+
+/// 先用 none 方式（RFC 4252 5.2 节）问服务器要不要认证，OpenSSH 和 FinalShell 用的 JSch 都这么做。
+/// 不需要认证的服务器、没设密码的账号（OpenSSH 的 PermitEmptyPasswords、dropbear 的 -B）
+/// 在这一步就放行，密码和私钥都不用发出去。没放行时服务器会列出它接受哪些方式，
+/// 不接受我们这种的就直接说明，不白发一次密码
+async fn authenticate(handle: &mut Handle<Client>, user: &str, auth: &Auth) -> Result<()> {
+    let allowed = match handle.authenticate_none(user).await? {
+        AuthResult::Success => return Ok(()),
+        AuthResult::Failure { remaining_methods, .. } => remaining_methods,
+    };
+    match auth {
+        Auth::Password(password) => {
+            if !accepts(&allowed, MethodKind::Password) {
+                return Err(not_accepted(MethodKind::Password, &allowed));
+            }
+            // 空密码只靠上面的 none。真把空密码发给要密码的服务器，它的日志里会多一条密码错误，
+            // fail2ban 这类工具会算进封禁次数
+            if password.is_empty() {
+                return Err(Error::AuthFailed(AuthFailure::PasswordRequired));
+            }
+            let result = handle.authenticate_password(user, password.as_str()).await?;
+            finish(handle, result, MethodKind::Password)
+        }
+        Auth::PrivateKey { pem, passphrase, password } => {
+            if !accepts(&allowed, MethodKind::PublicKey) {
+                return Err(not_accepted(MethodKind::PublicKey, &allowed));
+            }
+            let key = keys::decode_for_login(pem, passphrase.as_deref()).map_err(Error::Key)?;
+            let hash = handle.best_supported_rsa_hash().await?.flatten();
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            match handle.authenticate_publickey(user, key).await? {
+                // 私钥过了，服务器还要密码（AuthenticationMethods publickey,password）
+                AuthResult::Failure { partial_success: true, remaining_methods }
+                    if remaining_methods.contains(&MethodKind::Password) =>
+                {
+                    let Some(password) = password.as_deref().filter(|p| !p.is_empty()) else {
+                        return Err(Error::AuthUnsupported(
+                            "私钥已通过验证，服务器还要求密码认证，当前连接未提供密码".into(),
+                        ));
+                    };
+                    let result = handle.authenticate_password(user, password).await?;
+                    finish(handle, result, MethodKind::Password)
+                }
+                result => finish(handle, result, MethodKind::PublicKey),
+            }
+        }
+    }
+}
+
+/// 一次认证的结果变成 Result。`used` 是这次用的方式
+fn finish(handle: &Handle<Client>, result: AuthResult, used: MethodKind) -> Result<()> {
+    match result {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure { partial_success: true, remaining_methods } => Err(more_required(used, &remaining_methods)),
+        // 服务器在回答之前就断开时 russh 也报“失败”（可用方式为空），不能说成密码不对。
+        // 正常的失败回答总会列出还能用的方式，回完再断开（超过尝试次数）的照样算密码不对
+        AuthResult::Failure { remaining_methods, .. } if remaining_methods.is_empty() && handle.is_closed() => {
+            Err(Error::Connect("认证过程中连接已被服务器关闭".into()))
+        }
+        AuthResult::Failure { .. } if used == MethodKind::Password => Err(Error::AuthFailed(AuthFailure::Password)),
+        AuthResult::Failure { .. } => Err(Error::AuthFailed(AuthFailure::Key)),
+    }
+}
+
+/// 服务器列出的方式，去掉 none
+fn offered(set: &MethodSet) -> Vec<MethodKind> {
+    set.iter().copied().filter(|m| *m != MethodKind::None).collect()
+}
+
+fn names(methods: &[MethodKind], sep: &str) -> String {
+    methods.iter().map(|m| text::method_name(*m)).collect::<Vec<_>>().join(sep)
+}
+
+const KBD_ONLY: &str = "键盘交互认证（常用于二次验证），EverShell 暂不支持该认证方式";
+
+/// 服务器不接受 `tried` 这种方式
+fn not_accepted(tried: MethodKind, allowed: &MethodSet) -> Error {
+    let offered = offered(allowed);
+    if offered == [MethodKind::KeyboardInteractive] {
+        return Error::AuthUnsupported(format!("该服务器仅允许{KBD_ONLY}"));
+    }
+    let what = if tried == MethodKind::Password { "密码" } else { "私钥" };
+    let note = if offered.contains(&MethodKind::KeyboardInteractive) { "（EverShell 暂不支持键盘交互认证）" } else { "" };
+    Error::AuthUnsupported(format!("服务器不接受{what}登录，仅允许：{}{note}", names(&offered, "、")))
+}
+
+/// `used` 通过了，服务器还要别的（多重认证）
+fn more_required(used: MethodKind, remaining: &MethodSet) -> Error {
+    let done = if used == MethodKind::Password { "密码" } else { "私钥" };
+    let rest = offered(remaining);
+    if rest == [MethodKind::KeyboardInteractive] {
+        return Error::AuthUnsupported(format!("{done}已通过验证，服务器还要求{KBD_ONLY}"));
+    }
+    Error::AuthUnsupported(format!("{done}已通过验证，服务器还要求{}认证，EverShell 暂不支持这种多重认证", names(&rest, "或")))
+}
+
+/// `fut` 在 `d` 之内没完成就放弃它，返回 None。计时按平台走 tokio 或浏览器的定时器，网页端（ssh-wasm）也用它
+pub async fn timeout<F: Future>(d: Duration, fut: F) -> Option<F::Output> {
+    tokio::select! {
+        r = fut => Some(r),
+        _ = sleep(d) => None,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

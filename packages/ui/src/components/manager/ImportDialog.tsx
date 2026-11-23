@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { secretKeys } from '../../core/connect';
-import { hostsStore } from '../../core/hosts-store';
+import { HOSTS_READ_ONLY_MESSAGE, hostsStore } from '../../core/hosts-store';
 import { firstFound, scanLocalConfigs, type LocalScan } from '../../core/importers/local';
 import { mergeImport, type DuplicatePolicy, type MergeOutcome } from '../../core/importers/merge';
 import { SOURCES, sourceInfo, type SourceInfo } from '../../core/importers/sources';
 import type { ImportResult, ImportSource } from '../../core/importers/types';
 import { useStore } from '../../core/store';
 import type { SshBackend } from '../../types';
+import { useDialogs } from '../common/Dialogs';
 import { Modal } from '../common/Modal';
 import { collectImportFiles, pickedFromDrop, pickedFromList, type PickedFile } from './import-files';
 import { ImportPreview, importTarget, type TargetKind } from './ImportPreview';
@@ -48,6 +49,7 @@ export function ImportDialog({ backend, onClose, onImported }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const dirInput = useRef<HTMLInputElement>(null);
   const secrets = backend.secrets;
+  const dialogs = useDialogs();
   /** 各来源默认位置的查找结果；网页端、还没查完时为 null */
   const [local, setLocal] = useState<Map<ImportSource, LocalScan> | null>(null);
   /** 用户自己点过来源后，查找结果不再改选中项 */
@@ -107,6 +109,11 @@ export function ImportDialog({ backend, onClose, onImported }: Props) {
   };
 
   const runImport = async (source: SourceInfo, result: ImportResult) => {
+    // 连接清单是更新版本写的：写不回去，不导入
+    if (hostsStore.readOnly) {
+      await dialogs.alert('无法导入连接', HOSTS_READ_ONLY_MESSAGE);
+      return;
+    }
     setImporting(true);
     try {
       const before = new Set(hostsStore.get().folders.map((f) => f.id));

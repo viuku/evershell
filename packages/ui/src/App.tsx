@@ -26,15 +26,24 @@ import { SyncDialog } from './components/sync/SyncDialog';
 import { TabBar } from './components/TabBar';
 import { askServerPassword, resolveAuth } from './core/connect';
 import { KeyLibrary, migrateServerKeys } from './core/key-library';
-import { getServer, hostsStore, touchServerConnected, type ServerRecord } from './core/hosts-store';
+import {
+  getServer,
+  hostsStore,
+  purgeExpiredTrash,
+  touchServerConnected,
+  TRASH_PURGE_INTERVAL_MS,
+  type ServerRecord,
+} from './core/hosts-store';
 import { exportConnections } from './core/importers/export';
 import { parentPath } from './core/paths';
 import { ManagerLink } from './core/manager-link';
+import { closeTopModal, hasOpenModal, onModalsClosed } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
 import { SessionManager, type SessionInfo, type TerminalLook } from './core/session-manager';
 import { isAppShortcut, shortcutLabel } from './core/platform';
 import { appearanceClass, appearanceMode, sidebarOpen, useEffectiveScheme } from './core/settings';
+import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
 import { useStore } from './core/store';
 import { startSync, syncUnavailableReason } from './core/sync';
 import { resolveScheme, tabNeedsEdge, terminalAppearance, terminalBgImage, toXtermTheme } from './core/terminal-appearance';
@@ -42,6 +51,14 @@ import type { SshBackend } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
 const FloatingEditor = lazy(() => import('./components/editor/FloatingEditor'));
+
+/** 本地存储写不进去时弹框的正文；占空间最多的通常是终端背景图片，有的话提示先清除 */
+function storageFailureText(kind: StorageFailureKind, hasBgImage: boolean): string {
+  if (kind === 'unavailable') return '本机存储不可用，最近的修改尚未保存，重启后将丢失。';
+  return hasBgImage
+    ? '本机存储空间不足，最近的修改尚未保存，重启后将丢失。请在「终端外观」中清除背景图片后重试。'
+    : '本机存储空间不足，最近的修改尚未保存，重启后将丢失。';
+}
 
 /** 界面现在的底色，新开的独立窗口先铺上它，深色模式下不会先白一下（见 WindowLink.open） */
 function contentColor(): string | undefined {
@@ -91,9 +108,34 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   const keyLibrary = useMemo(() => KeyLibrary.of(backend), [backend]);
   // 以前跟着服务器存的私钥搬进私钥库（docs/specs/key-library.md），只在主窗口跑
   useEffect(() => void migrateServerKeys(keyLibrary, backend.secrets), [keyLibrary, backend]);
+  // 回收站里满 30 天的服务器：删掉它保存的密码、私钥（docs/handbook/data.md）。连接管理器打开时也会跑，重复跑没关系
+  useEffect(() => {
+    const run = () => void purgeExpiredTrash(backend.secrets).catch(() => {});
+    run();
+    const timer = setInterval(run, TRASH_PURGE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [backend]);
   useEffect(() => manager.applyLook(look), [manager, look]);
   useEffect(() => manager.setHostKeyPrompt((problem) => dialogs.hostKey(problem)), [manager, dialogs]);
   useEffect(() => manager.setPasswordPrompt((target) => askServerPassword(target, backend.secrets, dialogs)), [manager, backend, dialogs]);
+  // 模态窗开着时新显示的终端不抢焦点（core/modal-stack.ts）；全部关掉后焦点没处去了，就还给当前终端
+  useEffect(
+    () =>
+      onModalsClosed(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) manager.focusActive();
+      }),
+    [manager],
+  );
+  // 本地存储写不进去时说一声：没写进去的修改只在内存里，重启后就没了。同一种失败只说一次
+  useEffect(() => {
+    const told = new Set<string>();
+    return onStorageWriteFailure((f) => {
+      if (told.has(f.kind)) return;
+      told.add(f.kind);
+      void dialogs.alert('无法保存设置', storageFailureText(f.kind, terminalBgImage.get() !== null));
+    });
+  }, [dialogs]);
   // 云同步只在主窗口跑（docs/specs/sync.md），其他窗口改的数据经 store-sync 传过来
   useEffect(() => startSync(backend), [backend]);
   const [syncOpen, setSyncOpen] = useState(false);
@@ -116,6 +158,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         },
         () => (backend.editorWindow ? backend.editorWindow.open(contentColor()) : setFloatingEditor(true)),
         (sid, path) => manager.getFiles(sid)?.refreshIfShowing(parentPath(path) ?? '/'),
+        manager,
       ),
     [backend, manager, editorPorts],
   );
@@ -228,26 +271,56 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     },
     [backend, manager, dialogs, keyLibrary],
   );
+  // 断线后在终端里按回车键：和点命令栏的闪电一样走上面的重连
+  useEffect(() => manager.setReconnectRequest(reconnect), [manager, reconnect]);
 
   const openFind = useCallback((id: string) => setFind((f) => ({ id, seq: (f?.seq ?? 0) + 1 })), []);
 
   const closeTab = useCallback(
     async (id: string) => {
       const tab = manager.getSnapshot().tabs.find((t) => t.id === id);
-      if (tab && !tab.info && tab.session?.status === 'connected') {
-        const ok = await dialogs.confirm({ title: '关闭会话', message: `${tab.session.name} 仍在连接中，确定要关闭吗？`, okText: '关闭' });
-        if (!ok) return;
+      const s = tab && !tab.info ? tab.session : null;
+      if (s) {
+        // 编辑器里有这个会话打开、还没保存的文件：关掉会话后要重新连上这台服务器才能存回去
+        const unsaved = remoteEdit.unsavedIn(s.id);
+        const first = unsaved[0];
+        if (first !== undefined) {
+          const what = unsaved.length === 1 ? `「${first}」尚未保存。` : `「${first}」等 ${unsaved.length} 个文件尚未保存。`;
+          const ok = await dialogs.confirm({
+            title: '关闭会话',
+            message: `${what}关闭会话后，需重新连接该服务器才能保存。确定要关闭吗？`,
+            okText: '关闭',
+          });
+          if (!ok) return;
+        } else if (s.status === 'connected') {
+          const ok = await dialogs.confirm({ title: '关闭会话', message: `「${s.name}」仍处于连接状态，确定要关闭吗？`, okText: '关闭' });
+          if (!ok) return;
+        }
+        // 编辑器里这个会话打开的文件改按服务器找连接，同一台服务器重新连上就能接着保存
+        remoteEdit.releaseSession(s, manager);
       }
       manager.closeTab(id);
     },
-    [manager, dialogs],
+    [manager, dialogs, remoteEdit],
   );
 
   // 快捷键：连接管理器、新标签页、关闭标签，按键见 core/platform.ts（浏览器里后两个可能被浏览器自己接管）
+  // ⌘W 问“确定要关闭吗”还没答时，连按的那几下不再问一遍（确认框弹出来之前就按了第二下）
+  const closingByKey = useRef(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // 浮动编辑器里的 ⌘W、⌘F 归编辑器
       if ((e.target as HTMLElement | null)?.closest?.('.ed-float')) return;
+      // 模态窗开着时不作用于后面的标签：⌘W 关掉最上面的模态窗（和按 Esc 一样），其余几个不做事
+      if (hasOpenModal()) {
+        if (isAppShortcut(e, 'w')) {
+          e.preventDefault();
+          closeTopModal();
+        } else if (isAppShortcut(e, 'o') || isAppShortcut(e, 't') || isAppShortcut(e, 'f')) {
+          e.preventDefault();
+        }
+        return;
+      }
       if (isAppShortcut(e, 'o')) {
         e.preventDefault();
         openManager();
@@ -258,7 +331,11 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         const id = manager.getSnapshot().activeId;
         if (id) {
           e.preventDefault();
-          void closeTab(id);
+          if (closingByKey.current) return;
+          closingByKey.current = true;
+          void closeTab(id).finally(() => {
+            closingByKey.current = false;
+          });
         }
       } else if (isAppShortcut(e, 'f')) {
         const { tabs, activeId } = manager.getSnapshot();

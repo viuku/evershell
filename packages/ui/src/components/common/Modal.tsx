@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
 import { clampModalOffset, type ModalBase, type Offset } from '../../core/modal-position';
+import { pushModal } from '../../core/modal-stack';
 
 interface Props {
   title: string;
@@ -17,7 +18,8 @@ interface Props {
 
 /**
  * 模态窗：遮罩 + 居中对话框，顶部是 Mac 式标题栏，左边的红点就是关闭按钮。
- * Esc 关闭；点遮罩不关，防止误触丢掉表单。按住标题栏能拖动，每次打开都回到正中。
+ * Esc 关闭（关闭标签的快捷键也是关掉最上面的模态窗，见 core/modal-stack.ts）；点遮罩不关，防止误触丢掉表单。
+ * 按住标题栏能拖动，每次打开都回到正中。
  */
 export function Modal({ title, onClose, children, width = 470, height, tone = 'window', className, titleExtra }: Props) {
   const titleId = useId();
@@ -67,6 +69,10 @@ export function Modal({ title, onClose, children, width = 470, height, tone = 'w
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  // 按关闭标签的快捷键关最上面的模态窗时调用；onClose 每次渲染可能是新函数，取最新的
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -74,7 +80,11 @@ export function Modal({ title, onClose, children, width = 470, height, tone = 'w
     // 优先聚焦第一个可输入控件
     const first = el.querySelector<HTMLElement>('input:not([type=checkbox]), select, textarea, [data-autofocus]');
     (first ?? el).focus();
-    return () => previous?.focus();
+    const release = pushModal(() => closeRef.current());
+    return () => {
+      release();
+      previous?.focus();
+    };
   }, []);
 
   const style: CSSProperties = { maxWidth: width };

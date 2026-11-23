@@ -6,6 +6,7 @@ import {
   addServer,
   DEFAULT_ADVANCED,
   folderOptions,
+  HOSTS_READ_ONLY_HINT,
   hostsStore,
   updateServer,
   type AdvancedOptions,
@@ -213,6 +214,10 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
   };
 
   const save = async () => {
+    if (hostsStore.readOnly) {
+      setError(`无法保存：${HOSTS_READ_ONLY_HINT}`);
+      return;
+    }
     const err = validate();
     if (err) {
       setError(err);
@@ -264,6 +269,7 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
   };
 
   const title = editing ? `编辑连接 · ${editing.name}` : '新建连接';
+  const pageClass = (p: Page) => (p === page ? 'edit__page' : 'edit__page edit__page--off');
   const otherServers = data.servers.filter((s) => !s.deletedAt && s.id !== editing?.id);
 
   return (
@@ -282,8 +288,9 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
         />
       </div>
 
+      {/* 三页都渲染、叠在同一格里，只显示当前页：弹窗高度取三页中最高的，切页签时大小、位置都不变 */}
       <div className="edit__body">
-        {page === 'general' && (
+        <div className={pageClass('general')} role="tabpanel" aria-label="常规" inert={page !== 'general'}>
           <div className="form form--plain">
             <label htmlFor="e-name" className="lbl">
               名称
@@ -370,7 +377,7 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
                     </button>
                   </div>
                   <span className="muted">
-                    {!chosenKey && form.keyLabel ? `原私钥文件为 ${form.keyLabel}，请将其导入后选择` : '私钥和口令加密保存在本机，其他服务器也可选用同一私钥'}
+                    {!chosenKey && form.keyLabel ? `原私钥为 ${form.keyLabel}，请导入该私钥后选择` : '私钥和口令加密保存在本机，其他服务器也可选用同一私钥'}
                   </span>
                 </div>
               </>
@@ -403,9 +410,9 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
               </>
             )}
           </div>
-        )}
+        </div>
 
-        {page === 'advanced' && (
+        <div className={pageClass('advanced')} role="tabpanel" aria-label="高级" inert={page !== 'advanced'}>
           <div className="form form--plain form--wide">
             <span className="edit__pending">本页设置会保存，但暂未生效</span>
             <label htmlFor="e-jump" className="lbl">
@@ -487,9 +494,11 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
               <option>vt100</option>
             </select>
           </div>
-        )}
+        </div>
 
-        {page === 'forward' && <ForwardPage rules={form.forwards} onChange={(forwards) => patch({ forwards })} />}
+        <div className={pageClass('forward')} role="tabpanel" aria-label="端口转发" inert={page !== 'forward'}>
+          <ForwardPage rules={form.forwards} onChange={(forwards) => patch({ forwards })} />
+        </div>
       </div>
 
       <div className="edit__foot">

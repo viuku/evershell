@@ -377,7 +377,9 @@
   min-width: 160px;
 }
 
+/* 最宽不超过窗口；放不下的项单行省略，悬停看全文（Menu.tsx 的 markTruncated） */
 .menu {
+  max-width: min(520px, calc(100vw - 16px));
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -431,9 +433,13 @@
 
 .menu__text {
   flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .menu__hint {
+  flex: 0 0 auto;
   margin-left: 16px;
   color: var(--muted);
   font-size: 11px;
@@ -447,8 +453,11 @@
 
 .menu__label {
   padding: 4px 8px 2px 24px;
+  overflow: hidden;
   color: var(--muted);
   font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 二级菜单：贴在那一项右边，打开时那一项保持高亮 */
@@ -664,6 +673,12 @@
 .hostkey__fp {
   display: block;
   overflow-wrap: anywhere;
+}
+
+/* 可能有人冒充服务器时的第一句话 */
+.hostkey__text p.hostkey__alarm {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .hostkey__default {

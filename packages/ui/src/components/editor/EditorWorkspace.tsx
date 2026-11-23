@@ -30,11 +30,12 @@ interface Entry {
   state: EditorState | null;
   /** 最后一次和服务器一致的内容，用来判断有没有改过 */
   base: Text | null;
-  /** 正在保存的内容，存好了变成 base */
-  pending: Text | null;
+  /** 发出去还没确认存好的内容，键是 docs.save() 返回的编号；存好的那份变成 base */
+  sent: Map<number, Text>;
   /** 已经装进来的是第几次载入（对应 EditorTab.loadSeq） */
   seq: number;
-  savedAt: number | null;
+  /** 已经处理过的 EditorTab.savedSeq */
+  savedSeq: number | null;
   lang: EditLanguage;
 }
 
@@ -96,8 +97,9 @@ export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, c
     (id: string, force = false) => {
       const e = entries.current.get(id);
       if (!e?.state) return;
-      e.pending = e.state.doc;
-      docs.save(id, e.state.doc.toString(), force);
+      // 正在上传时再存也记下来：docs 会在这次传完后接着传它
+      const seq = docs.save(id, e.state.doc.toString(), force);
+      if (seq !== null) e.sent.set(seq, e.state.doc);
     },
     [docs],
   );
@@ -111,7 +113,7 @@ export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, c
     for (const tab of tabs) {
       let e = map.get(tab.id);
       if (!e) {
-        e = { state: null, base: null, pending: null, seq: 0, savedAt: null, lang: 'plain' };
+        e = { state: null, base: null, sent: new Map(), seq: 0, savedSeq: null, lang: 'plain' };
         map.set(tab.id, e);
       }
       if (e.seq >= tab.loadSeq) continue;
@@ -124,7 +126,8 @@ export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, c
         const cur = map.get(tab.id);
         if (!cur || cur.seq !== seq) return;
         const state = EditorState.create({ doc: text, extensions: editorExtensions(ext, () => saveRef.current(tab.id)) });
-        Object.assign(cur, { state, base: state.doc, pending: null, lang });
+        cur.sent.clear();
+        Object.assign(cur, { state, base: state.doc, lang });
         rerender();
       });
     }
@@ -134,12 +137,14 @@ export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, c
   useEffect(() => {
     for (const tab of tabs) {
       const e = entries.current.get(tab.id);
-      if (!e || e.savedAt === tab.savedAt) continue;
-      e.savedAt = tab.savedAt;
-      if (e.pending && e.state) {
-        e.base = e.pending;
-        e.pending = null;
-        docs.setDirty(tab.id, !e.state.doc.eq(e.base));
+      if (!e || tab.savedSeq === null || e.savedSeq === tab.savedSeq) continue;
+      e.savedSeq = tab.savedSeq;
+      const stored = e.sent.get(tab.savedSeq);
+      // 比它早发的不会再确认了（上传期间连按几次只传最后一次）
+      for (const k of [...e.sent.keys()]) if (k <= tab.savedSeq) e.sent.delete(k);
+      if (stored && e.state) {
+        e.base = stored;
+        docs.setDirty(tab.id, !e.state.doc.eq(stored));
       }
     }
   }, [tabs, docs]);

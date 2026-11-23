@@ -76,6 +76,18 @@ describe('MonitorStore 网速', () => {
     ]);
   });
 
+  it('重连后第一次采样没有网速：选中的网卡留着，等有数据时照旧画这块', () => {
+    const m = new MonitorStore();
+    m.push(snap({ eth0: [100, 10], wg0: [5, 5] }));
+    m.setIface('wg0');
+    m.reset();
+    m.push(snap({}));
+    expect(m.get().iface).toBe('wg0');
+    m.push(snap({ eth0: [200, 20], wg0: [7, 8] }));
+    expect(m.get().iface).toBe('wg0');
+    expect(m.get().net).toEqual([{ rx: 7, tx: 8 }]);
+  });
+
   it('只留图上的格数再多一个', () => {
     const m = new MonitorStore();
     for (let i = 0; i < NET_SAMPLES + 5; i++) m.push(snap({ eth0: [i, i] }));

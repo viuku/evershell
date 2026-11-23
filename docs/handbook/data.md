@@ -8,17 +8,17 @@
 
 ## 本机存了什么
 
-桌面端和网页端的界面数据都经 `packages/ui/src/core/storage.ts` 存在 WebView 的本地存储里（守则 5）。全部清单用 `grep -rn "'evershell\." packages/ui/src apps/web/src` 现查，下表是 2026-10-23 的样子：
+桌面端和网页端的界面数据都经 `packages/ui/src/core/storage.ts` 存在 WebView 的本地存储里（守则 5）。WebKit 一个页面的本地存储一共约 5 MB，所有键共用；写不进去时 `writeText` / `writeJson` 返回 false 并通知 `onStorageWriteFailure`，主窗口弹一次「无法保存设置」（同一种原因只弹一次），因为没写进去的修改重启后就没了。全部清单用 `grep -rn "'evershell\." packages/ui/src apps/web/src` 现查，下表是 2026-10-23 的样子：
 
 | 数据 | 存储键或位置 | 格式版本 | 云同步（集合名见 [sync.md](../specs/sync.md#同步什么)） |
 |---|---|---|---|
-| 连接和文件夹 | `evershell.hosts.v1`；服务器的 `keyId` 指向私钥库里的私钥。搬私钥进私钥库之前的原样备份在 `evershell.hosts.v1.before-key-library` | 数据里 `version: 1` | 按条同步（`folder`、`server`）；`deletedAt` 是回收站，照常同步；`lastConnectedAt` 留在本机 |
+| 连接和文件夹 | `evershell.hosts.v1`；服务器的 `keyId` 指向私钥库里的私钥。搬私钥进私钥库之前的原样备份在 `evershell.hosts.v1.before-key-library` | 数据里 `version: 1` | 按条同步（`folder`、`server`）；`deletedAt` 是回收站（保留 30 天，见下面「记录的字段约定」），照常同步；`lastConnectedAt` 留在本机 |
 | 私钥库清单 | `evershell.keys.v1`：名称、类型、长度、公钥指纹，不含机密（`packages/ui/src/core/key-library.ts`，规格 [key-library.md](../specs/key-library.md)） | 数据里 `version: 1` | 按条同步（`key`），`migratedServerKeys` 不同步 |
 | 快捷命令 | `evershell.snippets.v1`（`group` 是分类名；不自动回车的带 `noEnter: true`，没有这项就是自动回车，规格 [command-import.md](../specs/command-import.md)） | 键名里的 v1 | 按条同步（`snippet`），删除由同步账本记墓碑 |
 | 快捷命令的分类 | `evershell.snippet-groups.v1`：分类名的数组，顺序即显示顺序（规格 [command-groups.md](../specs/command-groups.md)） | 键名里的 v1 | 整份一条（`meta` / `snippet-groups`），后写的赢 |
 | 历史命令 | `evershell.history.v1` | 键名里的 v1 | 按条同步（`history`）；挤出 300 条的不算删除，「清空」写水位线 |
 | 最近连接 | `evershell.recents.v1` | 键名里的 v1 | 按服务器 id 同步（`recent`），清空同上 |
-| 终端外观 | `evershell.terminal-appearance.v1`、背景图 `evershell.terminal-bg-image` | 键名里的 v1 | 本机偏好，不同步 |
+| 终端外观 | `evershell.terminal-appearance.v1`、背景图 `evershell.terminal-bg-image`（data URL；2026-11-23 起选图后先在本机缩到长边 2560、压成 JPEG，不超过约 1 MB，之前存的原图不动） | 键名里的 v1 | 本机偏好，不同步 |
 | 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、`evershell.manager.*`；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
 | 主机密钥记录 | 桌面端：保险箱条目 `known_hosts`；网页端：`evershell.knownHosts`（`packages/ui/src/core/known-hosts.ts`） | OpenSSH known_hosts 文本格式 | 按行同步（`known-host`） |
 | 网页端的中转设置 | `evershell.relay`（`apps/web/src/relay-bar.tsx`） | 无 | 不同步 |
@@ -35,7 +35,7 @@
 
 所有持久化的格式都要有版本号，改格式时守三条规则：
 
-1. **读到比自己新的版本：只读或拒绝，绝不覆盖写回。** 防止老版本软件把新数据毁掉。保险箱已经这样做（读到更高版本直接拒绝）。
+1. **读到比自己新的版本：只读或拒绝，绝不覆盖写回。** 防止老版本软件把新数据毁掉。保险箱已经这样做（读到更高版本直接拒绝）；同步状态 `evershell.sync.v1` 读到更高版本不同步、不写回；连接清单和私钥库清单用 `packages/ui/src/core/versioned-store.ts` 的 `VersionedStore`：照常显示，但改动只留在内存里、不写回，修改的入口提示「由更新版本的 EverShell 保存，当前为只读」，也不搬私钥、不清理回收站。
 2. **读到旧版本：按迁移链一级一级升上来，升级前先备份原数据。**
 3. **每个版本留一份样例做测试**，迁移代码有单元测试（[quality.md](quality.md#什么必须有测试)）。
 
@@ -47,7 +47,12 @@
 
 - **每条要同步的记录有稳定的 `id`**，用 `core/storage.ts` 的 `newId`。id 一旦发出去就不能改，改了在别的设备上就是“删了一条、多了一条”。
 
-连接和文件夹的 `deletedAt` 是回收站（界面上能恢复），不是同步用的墓碑。新加一种要同步的数据时，在 `packages/ui/src/core/sync/` 里加一个集合适配器，并在 [sync.md](../specs/sync.md#同步什么) 的表里加一行。
+连接和文件夹的 `deletedAt` 是回收站（界面上能恢复），不是同步用的墓碑。规则在 `packages/ui/src/core/hosts-store.ts`（2026-11-23 所有者定 30 天）：
+
+- 删文件夹时，里面还没删的子文件夹和连接用同一个 `deletedAt` 一起进回收站，之前单独删的保持原来的时间；恢复文件夹只恢复 `deletedAt` 和它相同的那些。恢复连接或子文件夹时，还在回收站里的上级文件夹一并恢复（只恢复文件夹本身），不然列表里找不到它。已经是那个状态的记录不改，`updatedAt` 不动，同步不会当成新改动。
+- 进回收站满 30 天的不再列出、不能恢复；`purgeExpiredTrash` 删掉这台服务器在保险箱里的密码、私钥、口令（`<id>.password` 等三条），记录本身留着，`deletedAt` 照常同步给其他设备。连接管理器打开时和之后每小时跑一次。
+
+新加一种要同步的数据时，在 `packages/ui/src/core/sync/` 里加一个集合适配器，并在 [sync.md](../specs/sync.md#同步什么) 的表里加一行。
 
 ## 导入导出
 
