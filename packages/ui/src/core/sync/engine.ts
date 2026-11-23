@@ -1,5 +1,6 @@
 import type { RecordAad, SecretStore, SyncPlatform } from '../../types';
 import type { Store } from '../store';
+import { formatUsage } from '../sync-text';
 import { SyncClient, classify, reasonFor, statusReason, type PulledRecord, type WireRecord } from './client';
 import {
   COLLECTIONS,
@@ -194,9 +195,13 @@ export class SyncEngine {
   private timerAt = Infinity;
   private failures = 0;
   private reloginNeeded = false;
-  /** 这次启动以来有记录解不开（数据坏了或被篡改，重试也没用），状态一直显示同步失败 */
-  private undecryptable = false;
-  private tooLarge = false;
+  /** 启动时读保险箱里的登录令牌出错（钥匙串弹框被拒、超时）：不是没有令牌，每一轮先重读一次 */
+  private tokenUnread = false;
+  /**
+   * 加密后超过服务器单条上限的待上传：待上传键 → 当时账本里的时间戳。它们留在待上传里（重启后照样知道没传上去），
+   * 时间戳没变（内容没改）就不再加密重试；内容改了、删了，时间戳跟着变，下一批照常重试
+   */
+  private oversized = new Map<string, string>();
   /** 正在写远端来的数据：清空检测不当成用户点了「清空」 */
   private applying = false;
   private started = false;
@@ -253,19 +258,48 @@ export class SyncEngine {
       this.persist();
       this.deps.materialize?.();
       this.setState('syncing', '');
-      const token = await this.secrets.get(SESSION_SECRET).catch(() => null);
-      if (!this.started || this.st !== loaded) return;
-      if (token) {
-        this.token = token;
-        this.schedule(0);
-      } else {
-        // 令牌没了多半是保险箱重建过（令牌也存在里面），查一下好给出原因；查不了就不给原因
-        const reset = await this.vaultLooksReset().catch(() => false);
-        if (!this.started || this.st !== loaded) return;
-        this.markRelogin(reset ? VAULT_RESET_MESSAGE : '');
+      this.tokenUnread = true;
+      try {
+        if (await this.readToken(loaded)) this.schedule(0);
+        else if (!this.reloginNeeded) return;
+      } catch (e) {
+        // 读不出来：按一般失败退避，下一轮先重读令牌
+        if (!this.started || !this.alive(loaded)) return;
+        this.failures++;
+        this.setState(classify(e), statusReason(e));
+        this.schedule(this.backoff());
       }
     }
     await this.refreshKnownHostCount();
+  }
+
+  /**
+   * 读保险箱里的登录令牌。读不出来（钥匙串弹框被拒、超时）抛 keychain 错误，按一般失败退避重试，不当成没有令牌；
+   * 确实没有才转「需重新登录」并返回 false。令牌没了多半是保险箱重建过（令牌也存在里面），查一下好给出原因，查不了就不给原因
+   */
+  private async readToken(st: SyncStateData): Promise<boolean> {
+    let token: string | null;
+    try {
+      token = await this.secrets.get(SESSION_SECRET);
+    } catch (e) {
+      console.warn('[sync] 读取登录令牌失败', e);
+      throw new SyncError('keychain', reasonFor('keychain'));
+    }
+    if (!this.started || !this.alive(st)) return false;
+    this.tokenUnread = false;
+    if (token) {
+      this.token = token;
+      return true;
+    }
+    const reset = await this.vaultLooksReset().catch(() => false);
+    if (!this.started || !this.alive(st)) return false;
+    this.markRelogin(reset ? VAULT_RESET_MESSAGE : '');
+    return false;
+  }
+
+  /** 第几次失败该等多久：30 秒、1 分钟、2 分钟、5 分钟封顶 */
+  private backoff(): number {
+    return BACKOFF_MS[Math.min(this.failures - 1, BACKOFF_MS.length - 1)]!;
   }
 
   stop(): void {
@@ -296,6 +330,11 @@ export class SyncEngine {
     return this.reloginNeeded;
   }
 
+  /** 登录令牌暂时读不出来（不是没有）：要登录的操作报「无法读取本机保险箱钥匙」，不转「需重新登录」 */
+  get tokenUnreadable(): boolean {
+    return this.tokenUnread && !this.token;
+  }
+
   client(server?: string, token?: string | null): SyncClient {
     return new SyncClient(server ?? this.st?.server ?? '', this.fetchFn, token === undefined ? this.token : token);
   }
@@ -307,10 +346,10 @@ export class SyncEngine {
     this.load(state);
     this.future = false;
     this.token = token;
+    this.tokenUnread = false;
     this.reloginNeeded = false;
     this.failures = 0;
-    this.undecryptable = false;
-    this.tooLarge = false;
+    this.oversized.clear();
     this.deps.materialize?.();
     this.persist();
     this.setState('syncing', '');
@@ -324,10 +363,10 @@ export class SyncEngine {
     this.clock = null;
     this.pending = new Set();
     this.future = false;
+    this.tokenUnread = false;
     this.reloginNeeded = false;
     this.failures = 0;
-    this.undecryptable = false;
-    this.tooLarge = false;
+    this.oversized.clear();
     this.deps.state.clear();
     await this.secrets.remove(SESSION_SECRET).catch(() => {});
     this.status.set((prev) => ({ ...prev, state: 'off', message: '', lastSyncAt: null, server: null, account: null, deviceName: null }));
@@ -343,6 +382,7 @@ export class SyncEngine {
     await this.secrets.set(SESSION_SECRET, token);
     if (this.st !== st) return;
     this.token = token;
+    this.tokenUnread = false;
     this.reloginNeeded = false;
     this.failures = 0;
     st.keyCheck = opts.keyCheck;
@@ -367,10 +407,37 @@ export class SyncEngine {
     this.setState('relogin', message);
   }
 
-  /** 解密失败的记录出现过：状态显示同步失败 */
-  flagUndecryptable(): void {
-    this.undecryptable = true;
-    if (this.st && !this.reloginNeeded) this.setState('error', reasonFor('decrypt'));
+  /** 第一次登录、开启以后才写进保险箱时解不开的机密：记下来，状态显示同步失败 */
+  recordUndecryptable(records: { collection: string; id: string; hlc: string; seq: number }[]): void {
+    const st = this.st;
+    if (!st || !records.length) return;
+    for (const r of records) this.noteUndecryptable(st, r);
+    this.persist();
+    if (!this.reloginNeeded) this.setState('error', reasonFor('decrypt'));
+  }
+
+  /** 记下一条解不开的远端记录（存进同步状态，重启后也记得）；同一条留时间戳大的 */
+  private noteUndecryptable(st: SyncStateData, r: { collection: string; id: string; hlc: string; seq: number }): void {
+    const key = pendingKey(r.collection, r.id);
+    const prev = st.undecryptable[key];
+    if (!prev || r.hlc >= prev.hlc) st.undecryptable[key] = { hlc: r.hlc, seq: r.seq };
+  }
+
+  /** 这一条拿到了能用的版本：解开了不比它旧的（给 hlc），或本机的版本推上去被服务器收下了（不给） */
+  private clearUndecryptable(st: SyncStateData, collection: string, id: string, hlc?: string): void {
+    const key = pendingKey(collection, id);
+    const prev = st.undecryptable[key];
+    if (prev && (hlc === undefined || hlc >= prev.hlc)) delete st.undecryptable[key];
+  }
+
+  /** 还有没有解不开的。本机已经有不比它旧、而且传上去了的版本（例如覆盖过）也算解决，顺手去掉 */
+  private hasUndecryptable(st: SyncStateData): boolean {
+    for (const [key, u] of Object.entries(st.undecryptable)) {
+      const k = splitPendingKey(key);
+      const entry = k && ledgerGet(st.ledger, k.collection, k.id);
+      if (entry && entry[0] >= u.hlc && !this.pending.has(key)) delete st.undecryptable[key];
+    }
+    return Object.keys(st.undecryptable).length > 0;
   }
 
   setDeviceName(name: string): void {
@@ -454,7 +521,20 @@ export class SyncEngine {
 
   /** known_hosts 现有的行，按记录 id（平台用保险箱钥匙算）；不给 lines 就现读 */
   async knownHostSnapshot(lines?: string[]): Promise<Map<string, { line: string }>> {
-    return knownHostSnapshot(lines ?? (await this.knownHosts.lines()), (l) => this.platform.knownHostIds(l));
+    return knownHostSnapshot(lines ?? (await this.readKnownHostLines()), (l) => this.platform.knownHostIds(l));
+  }
+
+  /**
+   * known_hosts 的全部行。读不出来（钥匙串拒绝访问等）抛 keychain 错误，这一轮按一般失败退避重试：
+   * 当成空的话，每条指纹都会被当成删了，删除发到所有设备上
+   */
+  async readKnownHostLines(): Promise<string[]> {
+    try {
+      return await this.knownHosts.lines();
+    } catch (e) {
+      console.warn('[sync] 读取服务器指纹失败', e);
+      throw new SyncError('keychain', reasonFor('keychain'));
+    }
   }
 
   private async refreshKnownHostCount(): Promise<void> {
@@ -512,7 +592,7 @@ export class SyncEngine {
     this.scanPlain();
     // 重建后重新登录的那一轮，先拉云端的机密和 known_hosts 回来再比
     const resync = st.secretsResync;
-    const lines = await this.knownHosts.lines();
+    const lines = await this.readKnownHostLines();
     const rawDigests = await this.platform.secretDigests();
     const secretDigests = Object.fromEntries(Object.entries(rawDigests).filter(([id]) => syncableSecret(id)));
     // 保险箱重建过时本机的机密和 known_hosts 都没了，比出来全是删除：先停下，绝不发这两样的墓碑。
@@ -596,11 +676,18 @@ export class SyncEngine {
     if (!liveSecrets && !liveKnownHosts) return false;
     const counts = found ?? {
       secretCount: Object.keys(await this.platform.secretDigests()).filter(syncableSecret).length,
-      knownHostCount: (await this.knownHosts.lines()).length,
+      knownHostCount: (await this.readKnownHostLines()).length,
     };
     const emptied = (liveSecrets > 0 && counts.secretCount === 0) || (liveKnownHosts > 0 && counts.knownHostCount === 0);
     if (!emptied) return false;
-    return (await this.secrets.get(SESSION_SECRET)) === null;
+    let token: string | null;
+    try {
+      token = await this.secrets.get(SESSION_SECRET);
+    } catch (e) {
+      console.warn('[sync] 读取登录令牌失败', e);
+      throw new SyncError('keychain', reasonFor('keychain'));
+    }
+    return token === null;
   }
 
   /** 记下见过的远端时间戳：拨上本机时钟，并留下最大的一个，拨回时钟时不拨到它以下 */
@@ -628,7 +715,7 @@ export class SyncEngine {
     const counts = emptyCounts();
     const snaps = new Map<string, Map<string, unknown>>();
     for (const key of this.pending) {
-      if (exclude?.has(key)) continue;
+      if (exclude?.has(key) || this.oversized.has(key)) continue;
       const k = splitPendingKey(key);
       if (!k) continue;
       const field = countField(k.collection);
@@ -647,23 +734,27 @@ export class SyncEngine {
 
   // ---------- 一轮同步 ----------
 
-  /** 立即同步一轮；正在同步时等这一轮结束。出错不抛，看状态 */
-  syncNow(): Promise<void> {
-    return this.round(true);
+  /**
+   * 立即同步一轮；正在同步时等这一轮结束。出错不抛，看状态。
+   * retryUndecryptable：用户单击「重试」时，把解不开的那几条从服务器上重拉一遍再试
+   */
+  syncNow(opts: { retryUndecryptable?: boolean } = {}): Promise<void> {
+    return this.round(true, opts.retryUndecryptable === true);
   }
 
-  private round(manual: boolean): Promise<void> {
+  private round(manual: boolean, retry = false): Promise<void> {
     if (this.running) return this.running;
-    const p = this.runRound(manual).finally(() => {
+    const p = this.runRound(manual, retry).finally(() => {
       if (this.running === p) this.running = null;
     });
     this.running = p;
     return p;
   }
 
-  private async runRound(manual: boolean): Promise<void> {
+  private async runRound(manual: boolean, retry: boolean): Promise<void> {
     const st = this.st;
-    if (!st || this.future || this.reloginNeeded || !this.token || this.exclusive) return;
+    if (!st || this.future || this.reloginNeeded || this.exclusive) return;
+    if (!this.token && !this.tokenUnread) return;
     this.clearTimer();
     if (!this.online()) {
       this.setState('offline', '网络未连接');
@@ -674,11 +765,31 @@ export class SyncEngine {
     // 后台每 30 秒一轮时不把「已同步」闪成「正在同步…」
     if (manual || this.status.get().state !== 'ok') this.setState('syncing', '');
     try {
+      if (!this.token && !(await this.readToken(st))) return;
       await this.scanAll();
       if (!this.alive(st)) return;
-      await this.push(st);
-      const rewound = await this.pullAll(st);
+      // 推送被拒（例如云端空间已满）不耽误拉取，别的设备的修改照样拿下来，最后再报推送的错。
+      // 连不上、令牌失效时拉取也一样不行，直接报
+      let pushError: unknown = null;
+      try {
+        await this.push(st);
+      } catch (e) {
+        if (!this.alive(st) || classify(e) !== 'error') throw e;
+        pushError = e;
+      }
+      // 重试解不开的：游标退到其中最小的序号前面重拉。重拉完还没见到的，已经从服务器上没了，不用再提示
+      const retrying = retry && Object.keys(st.undecryptable).length > 0;
+      const seen = retrying ? new Set<string>() : undefined;
+      if (retrying) {
+        const from = Math.min(...Object.values(st.undecryptable).map((u) => u.seq)) - 1;
+        st.cursor = Math.max(0, Math.min(st.cursor, from));
+      }
+      const rewound = await this.pullAll(st, seen);
       if (!this.alive(st)) return;
+      if (seen) {
+        for (const key of Object.keys(st.undecryptable)) if (!seen.has(key)) delete st.undecryptable[key];
+        this.persist();
+      }
       let resynced = false;
       if (st.secretsResync) {
         // 云端的机密拉回来了，现在才比本机的：云端没有的才上传
@@ -687,15 +798,17 @@ export class SyncEngine {
         await this.scanAll();
         resynced = true;
       }
+      if (pushError) throw pushError;
       if (rewound || resynced) await this.push(st);
       if (!this.alive(st)) return;
       st.lastSyncAt = this.now();
       this.persist();
       this.failures = 0;
-      if (this.undecryptable) this.setState('error', reasonFor('decrypt'));
-      else if (this.tooLarge) this.setState('error', reasonFor('too_large'));
+      const oversized = this.hasOversized(st);
+      if (this.hasUndecryptable(st)) this.setState('error', reasonFor('decrypt'));
+      else if (oversized) this.setState('error', reasonFor('too_large'));
       else this.setState('ok', '');
-      this.schedule(this.pending.size ? DEBOUNCE_MS : INTERVAL_MS);
+      this.schedule(this.hasPushable() ? DEBOUNCE_MS : INTERVAL_MS);
     } catch (e) {
       if (!this.alive(st)) return;
       this.persist();
@@ -706,9 +819,37 @@ export class SyncEngine {
       }
       if (kind === 'error') console.warn('[sync] 同步失败', e);
       this.failures++;
-      this.setState(kind, statusReason(e));
-      this.schedule(BACKOFF_MS[Math.min(this.failures - 1, BACKOFF_MS.length - 1)]!);
+      const reason = await this.failureReason(e);
+      if (!this.alive(st) || this.reloginNeeded) return;
+      this.setState(kind, reason);
+      this.schedule(this.backoff());
     }
+  }
+
+  /** 状态栏的原因。云端空间已满时再问一次服务器，补上已用和上限；问不到就只写空间已满 */
+  private async failureReason(e: unknown): Promise<string> {
+    const reason = statusReason(e);
+    if (!(e instanceof SyncError && e.code === 'quota_exceeded') || !this.token) return reason;
+    const info = await this.client().account().catch(() => null);
+    if (!info?.quotaBytes) return reason;
+    return quotaReason(info.usedBytes, info.quotaBytes);
+  }
+
+  /** 过大、传不上去的还有没有（内容改了、删了、被远端的盖掉了的不算，顺手去掉） */
+  private hasOversized(st: SyncStateData): boolean {
+    for (const [key, hlc] of this.oversized) {
+      const k = splitPendingKey(key);
+      const entry = k && ledgerGet(st.ledger, k.collection, k.id);
+      if (this.pending.has(key) && entry && entry[0] === hlc) return true;
+      this.oversized.delete(key);
+    }
+    return false;
+  }
+
+  /** 待上传里有没有这一轮之后还能推的（过大、内容没变的不算），有就 1.5 秒后再来一轮 */
+  private hasPushable(): boolean {
+    for (const key of this.pending) if (!this.oversized.has(key)) return true;
+    return false;
   }
 
   /** 推送；服务器说时间太快、而存下的时钟确实比现在快时，拨回时钟重推一次 */
@@ -731,10 +872,13 @@ export class SyncEngine {
       if (!this.alive(st)) return;
       results.forEach((r, i) => {
         const w = batch[i]!.wire;
+        const key = pendingKey(w.collection, w.id);
         // stale：服务器上已有更新的，拉取时会拿回来。推的时候本机又改了（账本时间戳变了）就留着下次推
         const entry = ledgerGet(st.ledger, w.collection, w.id);
-        if (!entry || entry[0] === w.hlc) this.pending.delete(pendingKey(w.collection, w.id));
-        void r;
+        if (!entry || entry[0] === w.hlc) this.pending.delete(key);
+        this.oversized.delete(key);
+        // 服务器收下了本机的这一版，云端那条解不开的就被盖掉了
+        if (r.status === 'ok') this.clearUndecryptable(st, w.collection, w.id);
       });
       this.persist();
     }
@@ -757,6 +901,8 @@ export class SyncEngine {
         this.pending.delete(key);
         continue;
       }
+      // 上次加密后过大、内容没再改过的，不再加密重试
+      if (this.oversized.get(key) === entry[0]) continue;
       const [hlc, d] = entry;
       const deleted = d === null;
       let plain: string | null = deleted ? '' : null;
@@ -814,9 +960,8 @@ export class SyncEngine {
       const data = dataOf.get(it);
       if (data === undefined) continue;
       if (data.length > MAX_DATA) {
-        // 服务器收不下：不推了，等内容变小（再改一次）时重新标为待上传
-        this.pending.delete(pendingKey(it.collection, it.id));
-        this.tooLarge = true;
+        // 服务器收不下：留在待上传里（重启后照样知道它没传上去），内容改了再试
+        this.oversized.set(pendingKey(it.collection, it.id), it.hlc);
         continue;
       }
       bytes += data.length + it.id.length + 120;
@@ -826,8 +971,8 @@ export class SyncEngine {
     return out;
   }
 
-  /** 拉 since=游标 直到 more=false。服务器序号比游标小（恢复过备份）就从 0 重拉，返回 true */
-  private async pullAll(st: SyncStateData): Promise<boolean> {
+  /** 拉 since=游标 直到 more=false。服务器序号比游标小（恢复过备份）就从 0 重拉，返回 true。seen 收集拉到的每条的待上传键 */
+  private async pullAll(st: SyncStateData, seen?: Set<string>): Promise<boolean> {
     const client = this.client();
     let rewound = false;
     for (let guard = 0; guard < 100_000; guard++) {
@@ -844,6 +989,7 @@ export class SyncEngine {
         this.persist();
         continue;
       }
+      if (seen) for (const r of res.records) if (r.collection) seen.add(pendingKey(r.collection, r.id));
       await this.applyRemote(st, res.records);
       if (!this.alive(st)) return rewound;
       const last = res.records[res.records.length - 1];
@@ -854,7 +1000,11 @@ export class SyncEngine {
     return rewound;
   }
 
-  /** 应用一页远端记录：比账本新的才要；每个集合先更新账本再写数据，写入触发的改动发现看到的摘要就是一致的 */
+  /**
+   * 应用一页远端记录：比账本新的才要；每个集合先更新账本再写数据，写入触发的改动发现看到的摘要就是一致的。
+   * 中间要等解密、等保险箱，这期间本机可能改了同一条：写之前先把本机的改动记进账本，再按时间戳比一次，
+   * 远端的不比本机新就不写（本机的留着、照常上传）
+   */
   async applyRemote(st: SyncStateData, records: PulledRecord[]): Promise<void> {
     const fresh: PulledRecord[] = [];
     const secretsIn: PulledRecord[] = [];
@@ -873,15 +1023,20 @@ export class SyncEngine {
     }
     const values = await decodeRecords(this.platform, st.account, fresh, this.byName);
     if (!this.alive(st)) return;
+    // 前端数据改了会立刻记账（onStoreChange），这里再扫一遍兜底，然后按时间戳重新比
+    const names = new Set(fresh.map((r) => r.collection));
+    this.scanPlain(this.collections.filter((c) => names.has(c.name)));
 
     const grouped = new Map<string, { r: PulledRecord; value: unknown }[]>();
     fresh.forEach((r, i) => {
       const v = values[i];
       if (v === 'skip') return;
+      if (r.collection !== 'known-host' && !isNewer(st.ledger, r.collection, r.id, r.hlc)) return;
       if (v === null) {
-        this.undecryptable = true;
+        this.noteUndecryptable(st, r);
         return;
       }
+      this.clearUndecryptable(st, r.collection, r.id, r.hlc);
       const list = grouped.get(r.collection) ?? [];
       list.push({ r, value: r.deleted ? null : v });
       grouped.set(r.collection, list);
@@ -918,9 +1073,13 @@ export class SyncEngine {
     // 老版本写的老 id 指纹换算成新 id，和新 id 的一起按时间戳比；换算来的服务器上还没有新 id 的那份，标为待上传
     let aliased: AliasedKnownHost[] = [];
     if (legacyKnownHosts.length) {
-      const res = await aliasLegacyKnownHosts(this.platform, st.account, legacyKnownHosts, await this.knownHosts.lines());
+      const res = await aliasLegacyKnownHosts(this.platform, st.account, legacyKnownHosts, await this.readKnownHostLines());
       if (!this.alive(st)) return;
-      if (res.bad) this.undecryptable = true;
+      const bad = new Set(res.bad);
+      for (const r of legacyKnownHosts) {
+        if (bad.has(r)) this.noteUndecryptable(st, r);
+        else this.clearUndecryptable(st, r.collection, r.id, r.hlc);
+      }
       aliased = res.aliased.filter((a) => isNewer(st.ledger, 'known-host', a.record.id, a.record.hlc));
     }
     if (knownHostItems.length || aliased.length) {
@@ -931,8 +1090,16 @@ export class SyncEngine {
         if (!prev || a.record.hlc > prev.r.hlc) byId.set(a.record.id, { r: a.record, value: a.value, alias: true });
       }
       const current = await this.knownHostSnapshot();
-      // 保险箱重建后的那次重拉：本机已有的是重建后存的，不让云端的覆盖或删掉，留给之后的比较推上去
-      const items = st.secretsResync ? [...byId.values()].filter(({ r }) => !current.has(r.id)) : [...byId.values()];
+      if (!this.alive(st)) return;
+      let items: { r: PulledRecord; value: unknown; alias: boolean }[];
+      if (st.secretsResync) {
+        // 保险箱重建后的那次重拉：本机已有的是重建后存的，不让云端的覆盖或删掉，留给之后的比较推上去
+        items = [...byId.values()].filter(({ r }) => !current.has(r.id));
+      } else {
+        const now = new Map([...current].map(([id, v]) => [id, digest(v)]));
+        const skip = this.catchUpLocal(st, 'known-host', byId.keys(), now);
+        items = [...byId.values()].filter(({ r }) => !skip.has(r.id) && isNewer(st.ledger, 'known-host', r.id, r.hlc));
+      }
       const changes = new Map<string, { line: string } | null>();
       for (const { r, value } of items) changes.set(r.id, value as { line: string } | null);
       await writeKnownHosts(this.knownHosts, changes, current);
@@ -949,15 +1116,24 @@ export class SyncEngine {
 
     // 机密：解密后直接写进保险箱。摘要由平台算（对原文的带钥匙哈希），写完重新取，不自己算
     const applied: PulledRecord[] = [];
-    if (st.secretsResync && secretsIn.length) {
+    if (secretsIn.length) {
+      const existing = await this.platform.secretDigests();
+      if (!this.alive(st)) return;
       // 同上：重建后本机已有的机密不碰，只补本机没有的
-      const existing = new Set(Object.keys(await this.platform.secretDigests()));
-      for (let i = secretsIn.length - 1; i >= 0; i--) if (existing.has(secretsIn[i]!.id)) secretsIn.splice(i, 1);
+      const skip = st.secretsResync
+        ? new Set(Object.keys(existing))
+        : this.catchUpLocal(st, 'secret', secretsIn.map((r) => r.id), new Map(Object.entries(existing)));
+      for (let i = secretsIn.length - 1; i >= 0; i--) {
+        const r = secretsIn[i]!;
+        if (skip.has(r.id) || !isNewer(st.ledger, 'secret', r.id, r.hlc)) secretsIn.splice(i, 1);
+      }
     }
     for (const r of secretsIn) {
       const ok = await this.platform.openSecret(r.id, aadFor(st.account, 'secret', r.id, r.hlc, r.deleted), r.data);
-      if (ok) applied.push(r);
-      else this.undecryptable = true;
+      if (ok) {
+        applied.push(r);
+        this.clearUndecryptable(st, 'secret', r.id, r.hlc);
+      } else this.noteUndecryptable(st, r);
     }
     if (applied.length) {
       const digests = await this.platform.secretDigests();
@@ -969,6 +1145,29 @@ export class SyncEngine {
       }
       this.persist();
     }
+  }
+
+  /**
+   * 远端要写进 known_hosts、保险箱的这几条，本机在这一轮扫描以后又改过没有（这两样没有改动通知，只在每轮开头比一遍）。
+   * 新增或改过的现在记新时间戳、标为待上传，之后照常按时间戳和远端的比；本机删掉了的返回出来，这次不写远端的，
+   * 留给下一轮扫描记成删除（那里先查保险箱是不是重建过，不会把重建当成删除发出去）
+   */
+  private catchUpLocal(st: SyncStateData, collection: 'known-host' | 'secret', ids: Iterable<string>, current: Map<string, string>): Set<string> {
+    const skip = new Set<string>();
+    const clock = this.clock;
+    if (!clock) return skip;
+    for (const id of ids) {
+      const entry = ledgerGet(st.ledger, collection, id);
+      const d = current.get(id);
+      if (d === undefined) {
+        if (entry && entry[1] !== null) skip.add(id);
+        continue;
+      }
+      if (entry && entry[1] === d) continue;
+      ledgerSet(st.ledger, collection, id, [clock.tick(), d]);
+      this.pending.add(pendingKey(collection, id));
+    }
+    return skip;
   }
 
   // ---------- 云端数据：查看、覆盖（docs/specs/sync-admin.md「三个操作」） ----------
@@ -994,6 +1193,7 @@ export class SyncEngine {
   private async runExclusive<T>(fn: (st: SyncStateData) => Promise<T>): Promise<T> {
     const st = this.st;
     if (!st || this.future) throw new SyncError('state', '尚未开启云同步');
+    if (this.tokenUnreadable) throw new SyncError('keychain', reasonFor('keychain'));
     if (this.reloginNeeded || !this.token) throw new SyncError('unauthorized', reasonFor('unauthorized'));
     this.exclusive = true;
     this.clearTimer();
@@ -1015,7 +1215,7 @@ export class SyncEngine {
       throw e;
     } finally {
       this.exclusive = false;
-      if (this.alive(st) && !this.reloginNeeded) this.schedule(this.pending.size ? DEBOUNCE_MS : INTERVAL_MS);
+      if (this.alive(st) && !this.reloginNeeded) this.schedule(this.hasPushable() ? DEBOUNCE_MS : INTERVAL_MS);
     }
   }
 
@@ -1060,7 +1260,7 @@ export class SyncEngine {
     const aliased = new Map<PulledRecord, { line: string } | null>();
     const legacy = fetched.records.filter(isLegacyKnownHost);
     if (legacy.length) {
-      const { aliased: list } = await aliasLegacyKnownHosts(this.platform, st.account, legacy, await this.knownHosts.lines());
+      const { aliased: list } = await aliasLegacyKnownHosts(this.platform, st.account, legacy, await this.readKnownHostLines());
       if (!this.alive(st)) throw new SyncError('state', '尚未开启云同步');
       for (const a of list) {
         const i = records.findIndex((r) => r.collection === 'known-host' && r.id === a.record.id);
@@ -1121,6 +1321,9 @@ export class SyncEngine {
         else ledgerDelete(st.ledger, collection, id);
         this.pending.delete(pendingKey(collection, id));
       };
+      // 解不开的照这次读到的整个云端重新记（游标会跳到最新，没记下的以后就拉不到了）；机密的在下面解密时记
+      st.undecryptable = {};
+      for (const r of remote) if (byKey.get(pendingKey(r.collection, r.id))?.cloud?.undecryptable) this.noteUndecryptable(st, r);
 
       // 前端数据：先改账本再写，写入触发的改动发现看到的摘要就是一致的
       this.applying = true;
@@ -1132,9 +1335,8 @@ export class SyncEngine {
           for (const r of remoteOf(col.name)) {
             const e = byKey.get(pendingKey(r.collection, r.id));
             if (!e?.cloud) continue;
-            // 解不开的留着本机的不动，下一轮照常报「部分数据无法解密」
+            // 解不开的留着本机的不动，照常报「部分数据无法解密」
             if (!r.deleted && e.cloud.value === undefined) {
-              if (e.cloud.undecryptable) this.undecryptable = true;
               seen.add(r.id);
               continue;
             }
@@ -1173,10 +1375,7 @@ export class SyncEngine {
         const e = byKey.get(pendingKey(r.collection, r.id));
         if (!e?.cloud) continue;
         khSeen.add(r.id);
-        if (!r.deleted && e.cloud.value === undefined) {
-          if (e.cloud.undecryptable) this.undecryptable = true;
-          continue;
-        }
+        if (!r.deleted && e.cloud.value === undefined) continue;
         // 从老 id 换算来的（不带密文）：云端还没有这一行的新 id 记录，账本里不记，下一轮扫描时按新 id 传上去
         const fromLegacy = r.data === '';
         if (r.deleted) {
@@ -1212,7 +1411,7 @@ export class SyncEngine {
         }
         const ok = await this.platform.openSecret(r.id, aadFor(st.account, 'secret', r.id, r.hlc, r.deleted), r.data);
         if (ok) applied.push(r);
-        else this.undecryptable = true;
+        else this.noteUndecryptable(st, r);
       }
       const dropped: string[] = [];
       for (const id of localSecrets) {
@@ -1233,7 +1432,8 @@ export class SyncEngine {
       st.lastSyncAt = this.now();
       this.persist();
       this.refreshCounts();
-      this.setState(this.undecryptable ? 'error' : 'ok', this.undecryptable ? reasonFor('decrypt') : '');
+      const undecryptable = this.hasUndecryptable(st);
+      this.setState(undecryptable ? 'error' : 'ok', undecryptable ? reasonFor('decrypt') : '');
       return entries;
     });
   }
@@ -1266,7 +1466,9 @@ export class SyncEngine {
       await this.pullAll(st);
       st.lastSyncAt = this.now();
       this.persist();
-      this.setState(this.undecryptable ? 'error' : this.tooLarge ? 'error' : 'ok', this.undecryptable ? reasonFor('decrypt') : this.tooLarge ? reasonFor('too_large') : '');
+      const oversized = this.hasOversized(st);
+      const undecryptable = this.hasUndecryptable(st);
+      this.setState(undecryptable || oversized ? 'error' : 'ok', undecryptable ? reasonFor('decrypt') : oversized ? reasonFor('too_large') : '');
       return entries;
     });
   }
@@ -1302,6 +1504,11 @@ export class SyncEngine {
     if (reason === 'focus' && this.now() - this.lastRoundAt < FOCUS_THROTTLE_MS) return;
     this.schedule(0);
   }
+}
+
+/** 云端空间已满时的原因，带上服务器给的已用和上限 */
+export function quotaReason(usedBytes: number, quotaBytes: number): string {
+  return `云端空间已满（${formatUsage(usedBytes, quotaBytes)}），请在同步服务的管理后台提高空间上限`;
 }
 
 function liveCount(book: Record<string, [string, string | null]> | undefined): number {

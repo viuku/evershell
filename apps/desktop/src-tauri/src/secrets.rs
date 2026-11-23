@@ -110,18 +110,24 @@ impl Secrets {
     /// 不存在时返回 None
     pub fn get(&self, id: &str) -> Result<Option<String>, String> {
         check_id(id)?;
-        let mut inner = self.lock();
-        if let Some(opened) = inner.open(false)?
-            && let Some(secret) = opened.vault.get(&opened.key, id).map_err(|e| e.to_string())?
-        {
-            return Ok(Some(secret));
-        }
-        inner.migrate_legacy(id)
+        self.lock().get(id)
     }
 
     pub fn set(&self, id: &str, secret: &str) -> Result<(), String> {
         check_id(id)?;
         self.lock().set(id, secret)
+    }
+
+    /// 现在存的和 `expected` 一样（`None` 表示没有这一条）才写，返回写了没有。比较和写入在同一把锁里：
+    /// 主窗口和连接管理器窗口各自读改写同一条（服务器指纹）时，后写的不会把先写的盖掉，对不上的那边重读再改
+    pub fn set_if(&self, id: &str, expected: Option<&str>, secret: &str) -> Result<bool, String> {
+        check_id(id)?;
+        let mut inner = self.lock();
+        if inner.get(id)?.as_deref() != expected {
+            return Ok(false);
+        }
+        inner.set(id, secret)?;
+        Ok(true)
     }
 
     /// 不存在时视为成功
@@ -394,6 +400,15 @@ impl Inner {
         Ok(Some(Opened { key, vault }))
     }
 
+    fn get(&mut self, id: &str) -> Result<Option<String>, String> {
+        if let Some(opened) = self.open(false)?
+            && let Some(secret) = opened.vault.get(&opened.key, id).map_err(|e| e.to_string())?
+        {
+            return Ok(Some(secret));
+        }
+        self.migrate_legacy(id)
+    }
+
     fn set(&mut self, id: &str, secret: &str) -> Result<(), String> {
         self.update(|vault, key| vault.set(key, id, secret))?;
         // 开发期的旧条目留着也读不到（保险箱优先），删不掉不影响这次保存
@@ -596,6 +611,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn set_if_only_writes_when_unchanged() {
+        let dir = TempDir::new("set-if");
+        let secrets = Secrets::new(dir.vault(), MemoryKeychain::default());
+        // 没有这一条时，只有 expected 为 None 才写
+        assert!(!secrets.set_if("known_hosts", Some(""), "a").unwrap());
+        assert!(secrets.set_if("known_hosts", None, "a\n").unwrap());
+        // 别的窗口读到的是旧内容：不写，内容不变
+        assert!(!secrets.set_if("known_hosts", None, "b\n").unwrap());
+        assert!(!secrets.set_if("known_hosts", Some("old\n"), "b\n").unwrap());
+        assert_eq!(secrets.get("known_hosts").unwrap().as_deref(), Some("a\n"));
+        // 拿现在的内容重做一遍就能写
+        assert!(secrets.set_if("known_hosts", Some("a\n"), "a\nb\n").unwrap());
+        assert_eq!(secrets.get("known_hosts").unwrap().as_deref(), Some("a\nb\n"));
+        assert!(secrets.set_if("", None, "x").is_err());
     }
 
     #[test]

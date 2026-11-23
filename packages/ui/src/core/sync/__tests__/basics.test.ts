@@ -153,4 +153,21 @@ describe('同步状态的存储格式', () => {
     const again = normalizeState(JSON.parse(JSON.stringify({ ...up, cursor: 7 })));
     expect(again).toMatchObject({ version: 2, cursor: 7, knownHostsRekey: true });
   });
+
+  it('解不开的记录（2026-11-24 加的可选项，不升版本）：没有就是空的，格式不对的条目丢掉', () => {
+    const st = newState({ server: 'https://s', account: 'ops', deviceId: '3f9a1c2b7d4e5f60', deviceName: 'Mac', keyCheck: null, collectionsVersion: 1 });
+    expect(st.undecryptable).toEqual({});
+    // 这一项加之前写的同步状态
+    const old = JSON.parse(JSON.stringify(st)) as Record<string, unknown>;
+    delete old.undecryptable;
+    expect(normalizeState(old)).toMatchObject({ version: 2, undecryptable: {} });
+
+    const good = { hlc: formatHlc(5, 0, DEV_A), seq: 12 };
+    const back = normalizeState({
+      ...st,
+      undecryptable: { 'server/srv_1': good, 'no-slash': good, 'server/bad-hlc': { hlc: 'x', seq: 1 }, 'server/bad-seq': { hlc: good.hlc, seq: -1 }, 'secret/s': null },
+    });
+    expect(back !== 'future' && back?.undecryptable).toEqual({ 'server/srv_1': good });
+    expect(normalizeState({ ...st, undecryptable: [good] })).toMatchObject({ undecryptable: {} });
+  });
 });

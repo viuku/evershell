@@ -8,6 +8,8 @@ import type { Ledger, LedgerEntry } from './ledger';
 // - 1：服务器指纹（known-host）的记录 id 是那一行不带钥匙的 SHA-256 前 16 位，能反查出服务器地址。
 // - 2（2026-11-23）：指纹的记录 id 改成带钥匙的（SyncPlatform.knownHostIds）。从 1 升上来时游标归零、
 //   记下 knownHostsRekey，下一轮扫描时把账本里的指纹账目挪到新 id（docs/specs/sync.md「老 id 怎么迁移」）。
+//   2026-11-24 加了可选的 undecryptable，不升版本：没有这一项的当成空的；旧版本读到会忽略，写回时丢掉，
+//   等于回到以前只记在内存里的样子，不会出错。
 
 export const STATE_KEY = 'evershell.sync.v1';
 /** 第 1 版升第 2 版前原样备份在这里，只备份一次 */
@@ -15,6 +17,12 @@ export const STATE_BACKUP_V1_KEY = 'evershell.sync.v1.before-v2';
 export const STATE_VERSION = 2;
 /** 登录令牌存在保险箱的这个条目里；sync. 开头的条目本身不同步 */
 export const SESSION_SECRET = 'sync.session';
+
+/** 一条解不开的远端记录：它的时间戳和服务器序号 */
+export interface UndecryptableRecord {
+  hlc: string;
+  seq: number;
+}
 
 /** 「清空」的水位线：这之前（含）的历史、最近连接都算清空了。meta 集合的 history-cleared / recents-cleared 两条记录的内容 */
 export interface Marks {
@@ -47,6 +55,12 @@ export interface SyncStateData {
   maxSeen: string | null;
   /** 从第 1 版升上来、账本里的指纹账目还是老 id：下一轮扫描时挪到新 id，做完清掉 */
   knownHostsRekey: boolean;
+  /**
+   * 解不开的远端记录（数据坏了、被篡改，或更新版本写的），待上传键 → 时间戳和序号。有就一直显示「部分数据无法解密」，
+   * 重启后也是；收到这一条能解开的新版本、本机的版本推上去盖过了它、或它已经从服务器上没了，就去掉。
+   * 单击「重试」时从其中最小的序号起重拉一遍再试
+   */
+  undecryptable: Record<string, UndecryptableRecord>;
 }
 
 /** 'future' 表示是更新版本的 EverShell 写的，看不懂，也不能覆盖 */
@@ -73,6 +87,18 @@ function normalizeLedger(raw: unknown): Ledger {
       if (Array.isArray(e) && isHlc(e[0]) && (typeof e[1] === 'string' || e[1] === null)) entries[id] = [e[0], e[1]];
     }
     out[collection] = entries;
+  }
+  return out;
+}
+
+function normalizeUndecryptable(raw: unknown): Record<string, UndecryptableRecord> {
+  const out: Record<string, UndecryptableRecord> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.includes('/') || !v || typeof v !== 'object') continue;
+    const r = v as Record<string, unknown>;
+    const seq = num(r.seq);
+    if (isHlc(r.hlc) && seq !== null && seq >= 0) out[key] = { hlc: r.hlc, seq };
   }
   return out;
 }
@@ -116,6 +142,7 @@ export function normalizeState(raw: unknown): LoadedState {
     vaultReset: r.vaultReset === true,
     maxSeen: isHlc(r.maxSeen) ? r.maxSeen : null,
     knownHostsRekey: fromV1 || r.knownHostsRekey === true,
+    undecryptable: normalizeUndecryptable(r.undecryptable),
   };
 }
 
@@ -151,6 +178,7 @@ export function newState(opts: {
     vaultReset: false,
     maxSeen: null,
     knownHostsRekey: false,
+    undecryptable: {},
   };
 }
 

@@ -69,6 +69,7 @@ pub fn run() {
             commands::key_inspect,
             commands::secret_get,
             commands::secret_set,
+            commands::secret_set_if,
             commands::secret_remove,
             sync::sync_device_name,
             sync::sync_derive,

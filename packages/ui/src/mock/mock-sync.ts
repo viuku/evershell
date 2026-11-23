@@ -101,6 +101,11 @@ export function memoryVault(initial: Record<string, string> = {}): MockVault & {
     get: async (id) => map.get(id) ?? null,
     set: async (id, v) => void map.set(id, v),
     remove: async (id) => void map.delete(id),
+    setIf: async (id, expected, v) => {
+      if ((map.get(id) ?? null) !== expected) return false;
+      map.set(id, v);
+      return true;
+    },
   };
 }
 
@@ -292,6 +297,14 @@ function err(status: number, error: string, message = error): Reply {
   return { status, body: { error, message } };
 }
 
+/** 设备名称和真服务器一样查（services/sync/src/app.ts 的 parseText）：去掉首尾空白后 1～64 个字符、不含控制字符 */
+function validDeviceName(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  const len = [...s].length;
+  return len >= 1 && len <= 64 && !/\p{Cc}/u.test(s);
+}
+
 export class MockSyncServer {
   readonly accounts = new Map<string, Account>();
   readonly sessions = new Map<string, Session>();
@@ -381,7 +394,7 @@ export class MockSyncServer {
       };
     }
     if (method === 'PATCH' && path === '/v1/device') {
-      if (typeof b.name !== 'string' || !b.name.trim()) return err(400, 'invalid');
+      if (!validDeviceName(b.name)) return err(400, 'invalid');
       for (const s of this.sessions.values()) if (s.account === acc.name && s.deviceId === session.deviceId) s.deviceName = b.name;
       return { status: 204 };
     }
@@ -437,6 +450,7 @@ export class MockSyncServer {
     if (typeof name !== 'string' || !name || typeof b.authKey !== 'string' || typeof b.salt !== 'string' || typeof b.wrappedKey !== 'string' || !b.kdf || !device) {
       return err(400, 'invalid');
     }
+    if (!validDeviceName(device.name)) return err(400, 'invalid');
     if (this.accounts.has(name)) return err(409, 'account_exists');
     this.accounts.set(name, { name, authKey: b.authKey, salt: b.salt, kdf: b.kdf as KdfParams, wrappedKey: b.wrappedKey, seq: 0, records: new Map() });
     return { status: 201, body: { token: this.newSession(name, device) } };
@@ -449,6 +463,7 @@ export class MockSyncServer {
     if (recent.length >= 10) return err(429, 'too_many_attempts');
     const acc = this.accounts.get(name);
     const device = b.device as Record<string, unknown> | undefined;
+    if (device && !validDeviceName(device.name)) return err(400, 'invalid');
     if (!acc || b.authKey !== acc.authKey || !device) {
       this.failures.set(name, [...recent, now]);
       return err(401, 'bad_credentials');

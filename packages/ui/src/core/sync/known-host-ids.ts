@@ -35,8 +35,8 @@ export async function aliasLegacyKnownHosts(
   account: string,
   records: PulledRecord[],
   localLines: string[],
-): Promise<{ aliased: AliasedKnownHost[]; bad: number }> {
-  if (!records.length) return { aliased: [], bad: 0 };
+): Promise<{ aliased: AliasedKnownHost[]; bad: PulledRecord[] }> {
+  if (!records.length) return { aliased: [], bad: [] };
   const opened = await platform.open(
     records.map((r) => ({ aad: { account, collection: 'known-host', id: r.id, hlc: r.hlc, deleted: r.deleted }, data: r.data })),
   );
@@ -47,13 +47,13 @@ export async function aliasLegacyKnownHosts(
       if (!localByLegacy.has(id)) localByLegacy.set(id, line);
     }
   }
-  let bad = 0;
+  const bad: PulledRecord[] = [];
   const picked: { r: PulledRecord; line: string }[] = [];
   for (let i = 0; i < records.length; i++) {
     const r = records[i]!;
     const plain = opened[i];
     if (typeof plain !== 'string') {
-      bad++;
+      bad.push(r);
       continue;
     }
     if (r.deleted) {
@@ -65,12 +65,12 @@ export async function aliasLegacyKnownHosts(
     try {
       raw = JSON.parse(plain);
     } catch {
-      bad++;
+      bad.push(r);
       continue;
     }
     const v = parseKnownHost(raw);
     if (!v || (await legacyKnownHostId(v.line)) !== r.id) {
-      bad++;
+      bad.push(r);
       continue;
     }
     picked.push({ r, line: v.line });

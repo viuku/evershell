@@ -281,6 +281,11 @@ export interface SecretStore {
   get(id: string): Promise<string | null>;
   set(id: string, secret: string): Promise<void>;
   remove(id: string): Promise<void>;
+  /**
+   * 现在存的和 expected 一样（null 表示没有这一条）才写，返回写了没有；比较和写入不会被别的写入插进来。
+   * 几个窗口各自读改写同一条（服务器指纹）时用它，后写的不会把先写的盖掉。平台给不了就不实现，调用方退回 set
+   */
+  setIf?(id: string, expected: string | null, secret: string): Promise<boolean>;
 }
 
 /** 同步密码派生用的参数，随账号存在同步服务器上 */

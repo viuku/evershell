@@ -21,6 +21,7 @@ export type { SyncCounts, SyncDevice, SyncState, SyncStatus, EnableResult } from
 export { SyncError } from './model';
 export type { CloudCategory, CloudCategoryKey, CloudCompare, CloudData, CloudItem, OverwriteCounts } from './cloud';
 export { describeOverwrite, hasDifference } from './cloud';
+export { DEVICE_NAME_MAX } from './account';
 
 export const syncStatus = new Store<SyncStatus>({
   state: 'off',
@@ -221,9 +222,9 @@ export async function changePassword(password: string): Promise<void> {
   return account.changePassword(requireEngine(), password);
 }
 
-/** 立即同步一轮；正在同步时等这一轮结束 */
+/** 立即同步一轮（同步窗口的「立即同步」「重试」）；正在同步时等这一轮结束。有解不开的记录时，把它们从服务器上重拉一遍再试 */
 export async function syncNow(): Promise<void> {
-  return engine?.syncNow();
+  return engine?.syncNow({ retryUndecryptable: true });
 }
 
 export async function listDevices(): Promise<SyncDevice[]> {

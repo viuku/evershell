@@ -252,6 +252,8 @@ const SERVER_CODES = new Set([
   'unauthorized',
   'quota_exceeded',
   'clock_skew',
+  // 部署配置有误（没设 PEPPER 等），每个接口都回 500。服务器的 message 里写了哪一项，但不拿来给用户看
+  'misconfigured',
 ]);
 
 /** 本身就是整句、原样给用户看的错误代码（表单检查、平台不支持、状态不对） */
@@ -288,6 +290,8 @@ export function reasonFor(code: string): string {
       return '本机时间与服务器相差过大，请校准系统时间';
     case 'bad_request':
       return '服务器拒绝处理该请求';
+    case 'misconfigured':
+      return '同步服务的部署配置有误，请对照部署文档检查 PEPPER 等设置';
     case 'bad_kdf':
       return '密钥参数不在允许范围内，同步服务器可能已被篡改';
     case 'decrypt':

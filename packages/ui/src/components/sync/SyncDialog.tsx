@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useStore } from '../../core/store';
 import {
+  DEVICE_NAME_MAX,
   changePassword,
   describeEnableResult,
   listDevices,
@@ -389,6 +390,7 @@ function PanelView({
               id="sync-device-name"
               className="field sync-info__name"
               value={name}
+              maxLength={DEVICE_NAME_MAX}
               onChange={(e) => setName(e.target.value)}
               onBlur={saveName}
               onKeyDown={(e) => {
