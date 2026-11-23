@@ -1,5 +1,5 @@
 -- 同步服务的表结构，说明见 docs/specs/sync.md「存储」（settings 表见 docs/specs/sync-admin.md「存储」）。
--- Node 版每次启动都执行一遍（所以全是 IF NOT EXISTS）；D1 走 migrations/ 里的迁移文件，
+-- Node 版每次启动都执行一遍（所以全是 IF NOT EXISTS / IF EXISTS，重复执行没事）；D1 走 migrations/ 里的迁移文件，
 -- 两边要保持一致：改表结构时这里改，同时在 migrations/ 加一个新的迁移文件。
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -47,3 +47,15 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- 0003：login_failures 换成 auth_failures（上面先建再删，和 D1 依次执行迁移的结果一致）
+DROP TABLE IF EXISTS login_failures;
+
+CREATE TABLE IF NOT EXISTS auth_failures (
+  scope TEXT NOT NULL,
+  network TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS auth_failures_scope ON auth_failures (scope, at);
+CREATE INDEX IF NOT EXISTS auth_failures_network ON auth_failures (network, at);

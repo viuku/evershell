@@ -1,5 +1,5 @@
 // 管理后台的「下载备份」：把 accounts、sessions、records、settings 四张表写成 SQL 文本
-// （docs/specs/sync-admin.md「备份」）。login_failures 不备份。
+// （docs/specs/sync-admin.md「备份」）。失败限流的记录 auth_failures 不备份。
 //
 // records 按主键分页读，每页 200 行，一次最多 40 页：D1 免费版每个请求最多 50 次查询。
 // 再大就请用命令行导出（docs/handbook/sync-service.md「备份和恢复」）。
@@ -8,7 +8,7 @@ import { CONTROL, enc, SERVICE_VERSION, toHex } from './common.ts';
 import type { DumpRow, RecordKey, Store } from './store.ts';
 
 /** 表结构版本：最新那个迁移文件的编号，改表结构时跟着改（测试会核对） */
-export const SCHEMA_VERSION = '0002';
+export const SCHEMA_VERSION = '0003';
 
 export const BACKUP_PAGE = 200;
 export const BACKUP_MAX_PAGES = 40;

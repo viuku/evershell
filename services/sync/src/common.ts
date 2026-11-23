@@ -6,10 +6,6 @@ import type { Context } from 'hono';
 /** GET /v1/info 返回的服务版本，备份文件头里也写它 */
 export const SERVICE_VERSION = 1;
 
-// 登录失败限流：同一账号 15 分钟内失败 10 次。/v1 的登录、清空云端数据和后台登录（账号记作 ADMIN）共用
-export const LOGIN_WINDOW = 15 * 60_000;
-export const LOGIN_MAX_FAILURES = 10;
-
 export const MSG_UNAUTHORIZED = '登录已失效，请重新登录';
 export const MSG_TOO_MANY_ATTEMPTS = '登录失败次数过多，请 15 分钟后重试';
 

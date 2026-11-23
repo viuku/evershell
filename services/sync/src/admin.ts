@@ -17,8 +17,6 @@ import {
   hmac,
   hmacWith,
   invalid,
-  LOGIN_MAX_FAILURES,
-  LOGIN_WINDOW,
   MSG_TOO_MANY_ATTEMPTS,
   MSG_UNAUTHORIZED,
   readJson,
@@ -26,13 +24,12 @@ import {
   sameText,
   toHex,
 } from './common.ts';
+import { checkFailures, networkOf, recordFailure, SCOPE_ADMIN } from './limit.ts';
 import { INVITE_MAX, loadSettings, QUOTA_MB_MAX, saveSettings, type Registration } from './settings.ts';
 
 export const ADMIN_COOKIE = '__Host-es_admin';
 export const ADMIN_TTL = 12 * 60 * 60 * 1000;
 export const ADMIN_PASSWORD_MIN = 12;
-/** login_failures 里后台登录的账号名。普通账号一律转小写，撞不上 */
-export const ADMIN_ACCOUNT = 'ADMIN';
 
 const MAX_BODY = 64 * 1024;
 
@@ -154,14 +151,14 @@ export function registerAdmin(app: Hono<AppEnv>, now: (c: Context<AppEnv>) => nu
     const state = adminState(config);
     if (!state.ok) return fail(403, 'admin_disabled', state.reason === 'short' ? MSG.tooShort : MSG.disabled);
     const t = now(c);
-    if ((await store.countLoginFailures(ADMIN_ACCOUNT, t - LOGIN_WINDOW)) >= LOGIN_MAX_FAILURES) {
-      fail(429, 'too_many_attempts', MSG_TOO_MANY_ATTEMPTS);
-    }
+    // 和 /v1 的登录同一套限流（docs/specs/sync.md「限流」），对象记成 ADMIN
+    const network = networkOf(c.var.deps.clientIp?.(c));
+    await checkFailures(store, SCOPE_ADMIN, network, t, MSG_TOO_MANY_ATTEMPTS);
     if (!(await sameSecret(body.password as string, state.password))) {
-      await store.addLoginFailure(ADMIN_ACCOUNT, t, t - LOGIN_WINDOW);
+      await recordFailure(store, SCOPE_ADMIN, network, t);
       return fail(401, 'bad_password', MSG.badPassword);
     }
-    await store.clearLoginFailures(ADMIN_ACCOUNT);
+    await store.clearFailures({ scope: SCOPE_ADMIN, network });
     const expires = t + ADMIN_TTL;
     const sig = await signature(config.pepper, state.password, expires);
     c.header('set-cookie', cookie(`${expires}.${sig}`, ADMIN_TTL / 1000));

@@ -18,8 +18,6 @@ import {
   invalid,
   isBase64,
   isObject,
-  LOGIN_MAX_FAILURES,
-  LOGIN_WINDOW,
   MSG_TOO_MANY_ATTEMPTS,
   MSG_UNAUTHORIZED,
   newToken,
@@ -31,6 +29,7 @@ import {
   toBase64,
   toHex,
 } from './common.ts';
+import { checkFailures, networkOf, recordFailure, SCOPE_INVITE } from './limit.ts';
 import { loadQuotaBytes, loadRegistration, loadSettings } from './settings.ts';
 import type { DeviceInfo, PushRecord, SessionRow, Store } from './store.ts';
 
@@ -54,6 +53,11 @@ export interface Deps {
   config: Config;
   /** 入口文件传进来：后台的概况、备份说明按它显示。不传当成 node */
   runtime?: Runtime;
+  /**
+   * 取请求方的 IP，限流按它分网络计数（docs/specs/sync.md「限流」）。Workers 用 limit.ts 的 cloudflareClientIp，
+   * Node 由 node.ts 从连接上取。不传时所有请求算同一个网络
+   */
+  clientIp?: (c: Context) => string | undefined;
   /** 测试里用来拨时间 */
   now?: () => number;
   /** 一次拉取最多返回多少字节的记录数据，测试里调小 */
@@ -94,6 +98,7 @@ const MSG = {
   unauthorized: MSG_UNAUTHORIZED,
   badCredentials: '账号或同步密码不正确',
   tooManyAttempts: MSG_TOO_MANY_ATTEMPTS,
+  tooManyInvites: '尝试次数过多，请 15 分钟后重试',
   accountExists: '该账号已存在',
   badInvite: '邀请码不正确',
   registrationClosed: '该服务器未开放注册',
@@ -158,6 +163,7 @@ export function createApp<E extends object = object>(resolve: (env: E) => Resolv
   app.use('/v1/*', bodyLimit({ maxSize: MAX_BODY, onError: (c) => c.json({ error: 'invalid', message: MSG.tooLarge }, 413) }));
 
   const now = (c: C) => c.var.deps.now?.() ?? Date.now();
+  const network = (c: C) => networkOf(c.var.deps.clientIp?.(c));
 
   const auth: MiddlewareHandler<AppEnv> = async (c, next) => {
     const m = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(c.req.header('authorization') ?? '');
@@ -200,19 +206,24 @@ export function createApp<E extends object = object>(resolve: (env: E) => Resolv
     const kdf = parseKdf(body.kdf);
     const wrappedKey = parseWrappedKey(body.wrappedKey);
     const device = parseDevice(body.device);
+    const t = now(c);
+    const net = network(c);
     // 先查邀请码再查账号是否存在，没有邀请码的人试探不出哪些账号已注册。
-    // 要邀请码却没有可用的邀请码（库里的解不开）时谁都注册不了
+    // 要邀请码却没有可用的邀请码（库里的解不开）时谁都注册不了；开放注册没有可猜的，不限流
     if (settings.registration === 'invite') {
+      await checkFailures(store, SCOPE_INVITE, net, t, MSG.tooManyInvites);
       const invite = typeof body.invite === 'string' ? body.invite : '';
       const ok = await sameSecret(invite, settings.inviteCode);
-      if (!ok || settings.inviteCode === '') fail(403, 'bad_invite', MSG.badInvite);
+      if (!ok || settings.inviteCode === '') {
+        await recordFailure(store, SCOPE_INVITE, net, t);
+        fail(403, 'bad_invite', MSG.badInvite);
+      }
     }
-    const t = now(c);
     const verifier = toHex(await hmac(config.pepper, authKey));
     const id = await store.createAccount({ name: account, verifier, salt, kdf: JSON.stringify(kdf), wrappedKey, createdAt: t });
     if (id === null) return fail(409, 'account_exists', MSG.accountExists);
     const token = newToken();
-    await store.createSession(id, account, await sha256Hex(token), device, t);
+    await store.createSession(id, await sha256Hex(token), device, t, { scope: SCOPE_INVITE, network: net });
     return c.json({ token }, 201);
   });
 
@@ -223,18 +234,17 @@ export function createApp<E extends object = object>(resolve: (env: E) => Resolv
     const authKey = parseAuthKey(body.authKey);
     const device = parseDevice(body.device);
     const t = now(c);
+    const net = network(c);
     // 账号存不存在都计数，限流本身不泄露账号是否存在
-    if ((await store.countLoginFailures(account, t - LOGIN_WINDOW)) >= LOGIN_MAX_FAILURES) {
-      fail(429, 'too_many_attempts', MSG.tooManyAttempts);
-    }
+    await checkFailures(store, account, net, t, MSG.tooManyAttempts);
     const found = await store.findAccount(account);
     const verifier = toHex(await hmac(config.pepper, authKey));
     if (!found || !sameText(verifier, found.verifier)) {
-      await store.addLoginFailure(account, t, t - LOGIN_WINDOW);
+      await recordFailure(store, account, net, t);
       return fail(401, 'bad_credentials', MSG.badCredentials);
     }
     const token = newToken();
-    await store.createSession(found.id, account, await sha256Hex(token), device, t);
+    await store.createSession(found.id, await sha256Hex(token), device, t, { scope: account, network: net });
     return c.json({ token, wrappedKey: found.wrappedKey });
   });
 
@@ -266,13 +276,13 @@ export function createApp<E extends object = object>(resolve: (env: E) => Resolv
     const authKey = parseAuthKey((await readJson(c)).authKey);
     const session = c.var.session;
     const t = now(c);
-    if ((await store.countLoginFailures(session.account, t - LOGIN_WINDOW)) >= LOGIN_MAX_FAILURES) {
-      fail(429, 'too_many_attempts', MSG.tooManyAttempts);
-    }
+    const net = network(c);
+    // 和登录一起算：记在账号名下
+    await checkFailures(store, session.account, net, t, MSG.tooManyAttempts);
     const found = await store.findAccount(session.account);
     const verifier = toHex(await hmac(config.pepper, authKey));
     if (!found || found.id !== session.accountId || !sameText(verifier, found.verifier)) {
-      await store.addLoginFailure(session.account, t, t - LOGIN_WINDOW);
+      await recordFailure(store, session.account, net, t);
       return fail(403, 'bad_credentials', MSG.badSyncPassword);
     }
     // 序号归零是故意的：其他设备重新登录后发现服务器序号比游标小，会把本机账本全部重新上传

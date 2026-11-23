@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS settings (
 **登录和会话**：
 
 - 管理密码比对用常数时间（两边先 SHA-256 再比，同 `sameSecret`）。
-- 失败计数复用 `login_failures`，账号一栏写 `ADMIN`（大写；普通账号一律转小写，撞不上），同样 15 分钟 10 次。
+- 失败限流和 `/v1` 的登录是同一套（[sync.md「限流」](sync.md#限流)，2026-11-23 起按网络分开计数），对象记作 `ADMIN`（大写；普通账号一律转小写，撞不上）。
 - 登录 Cookie：`__Host-es_admin=<到期毫秒>.<签名>; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=43200`（12 小时）。签名 = HMAC-SHA256(K, `admin\0<到期毫秒>`) 的十六进制，K = HMAC-SHA256(PEPPER, `evershell/sync/v1/admin\0` + ADMIN_PASSWORD)。不存库，所以没有写入开销；换了管理密码 K 跟着变，旧 Cookie 全部失效。退出只是清掉 Cookie（12 小时内被偷走的 Cookie 仍能用，这是不存库的代价，后台能做的事见“安全”）。
 - **防跨站请求**：Cookie 是 `SameSite=Strict`；除了 `GET` 以外的后台接口还要求请求头 `x-evershell-admin: 1`，没有就回 403 `forbidden`。别的网站带不上自定义头（要预检，而后台不回 CORS 头）。
 - **页面的安全头**：`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`，`X-Content-Type-Options: nosniff`，`Referrer-Policy: no-referrer`；接口和页面都 `Cache-Control: no-store`。
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS settings (
 
 ### 备份
 
-- 内容：`accounts`、`sessions`、`records`、`settings` 四张表的全部行，写成 `INSERT INTO … VALUES (…);`，开头几行注释写生成时间、服务版本、表结构版本（迁移文件编号）和恢复方法。`login_failures` 不备份。
+- 内容：`accounts`、`sessions`、`records`、`settings` 四张表的全部行，写成 `INSERT INTO … VALUES (…);`，开头几行注释写生成时间、服务版本、表结构版本（迁移文件编号）和恢复方法。失败限流的记录（`auth_failures`）不备份。
 - `records` 按主键分页读，每页 200 行；一次最多 40 页（D1 免费版每个请求最多 50 次查询），超过回 413 `backup_too_large`「数据过多，无法在网页中生成备份，请使用命令行导出（见部署文档）」。所有者现在几百条，远远够用。
 - 文件名由页面按本机时间起：`evershell-sync-20261123-1432.sql`（页面用 `fetch` 拿到内容后自己存）。
 - **恢复**（写进同步服务分册）：同一个部署（PEPPER 没变）上，先清空四张表，再 `wrangler d1 execute evershell-sync --remote --file=backup.sql`；自建用 `sqlite3 sync.db < backup.sql`。之后客户端发现序号倒退，会自动从头拉一遍再补传（sync.md）。
@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS settings (
 
 `POST /v1/account/clear`，带令牌，请求 `{ authKey }`：
 
-- 先按登录的规则限流（同一账号 15 分钟失败 10 次回 429），再核对登录凭据，不对回 403 `bad_credentials`「同步密码不正确」并记一次失败。用 403 而不是 401：客户端把 401 当成“令牌失效、需重新登录”。
+- 先按登录的规则限流（[sync.md「限流」](sync.md#限流)，失败记在账号名下、和登录一起算），再核对登录凭据，不对回 403 `bad_credentials`「同步密码不正确」并记一次失败。用 403 而不是 401：客户端把 401 当成“令牌失效、需重新登录”。
 - 对了：一个事务里删掉这个账号的全部 `records`、全部 `sessions`（包括当前这个），`accounts` 的 `seq`、`used_bytes` 归零。返回 204。
 - 序号归零是故意的：其他设备重新登录后发现服务器序号比自己的游标小，会当成“服务器恢复过备份”，把本机账本里的全部重新上传（sync.md「服务器恢复过备份」）。
 

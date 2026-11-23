@@ -105,7 +105,7 @@ export function sqlStore(db: SqlDriver): Store {
       return row ? num(row.id) : null;
     },
 
-    async createSession(accountId, account, tokenHash, device, now) {
+    async createSession(accountId, tokenHash, device, now, succeeded) {
       await db.batch([
         q('DELETE FROM sessions WHERE account_id = ?1 AND device_id = ?2', accountId, device.id),
         q(
@@ -118,7 +118,7 @@ export function sqlStore(db: SqlDriver): Store {
           device.platform,
           now,
         ),
-        q('DELETE FROM login_failures WHERE account = ?1', account),
+        q('DELETE FROM auth_failures WHERE scope = ?1 AND network = ?2', succeeded.scope, succeeded.network),
       ]);
     },
 
@@ -177,18 +177,30 @@ export function sqlStore(db: SqlDriver): Store {
       );
     },
 
-    async countLoginFailures(account, since) {
+    async countFailures(scope, network, since) {
+      // 一条查询数出三个次数；OR 的两边各走 (scope, at)、(network, at) 索引
       const [row] = await db.all(
-        q('SELECT COUNT(*) AS n FROM login_failures WHERE account = ?1 AND at > ?2', account, since),
+        q(
+          `SELECT COALESCE(SUM(scope = ?1 AND network = ?2), 0) AS pair_n,
+             COALESCE(SUM(network = ?2), 0) AS network_n, COALESCE(SUM(scope = ?1), 0) AS scope_n
+           FROM auth_failures WHERE (scope = ?1 AND at > ?3) OR (network = ?2 AND at > ?3)`,
+          scope,
+          network,
+          since,
+        ),
       );
-      return num(row?.n);
+      return { pair: num(row?.pair_n), network: num(row?.network_n), scope: num(row?.scope_n) };
     },
 
-    async addLoginFailure(account, at, before) {
+    async addFailure(scope, network, at, before) {
       await db.batch([
-        q('DELETE FROM login_failures WHERE at <= ?1', before),
-        q('INSERT INTO login_failures (account, at) VALUES (?1, ?2)', account, at),
+        q('DELETE FROM auth_failures WHERE at <= ?1', before),
+        q('INSERT INTO auth_failures (scope, network, at) VALUES (?1, ?2, ?3)', scope, network, at),
       ]);
+    },
+
+    async clearFailures(key) {
+      await db.all(q('DELETE FROM auth_failures WHERE scope = ?1 AND network = ?2', key.scope, key.network));
     },
 
     async changePassword(accountId, s, keepTokenHash) {
@@ -370,13 +382,9 @@ export function sqlStore(db: SqlDriver): Store {
       await db.batch([
         q('DELETE FROM records WHERE account_id = ?1', accountId),
         q('DELETE FROM sessions WHERE account_id = ?1', accountId),
-        q('DELETE FROM login_failures WHERE account = (SELECT name FROM accounts WHERE id = ?1)', accountId),
+        q('DELETE FROM auth_failures WHERE scope = (SELECT name FROM accounts WHERE id = ?1)', accountId),
         q('DELETE FROM accounts WHERE id = ?1', accountId),
       ]);
-    },
-
-    async clearLoginFailures(account) {
-      await db.all(q('DELETE FROM login_failures WHERE account = ?1', account));
     },
 
     async exportTables() {

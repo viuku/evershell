@@ -97,7 +97,7 @@
 
 ## 守则的自动检查
 
-`scripts/check-guards.sh`（`check.sh ui`、`core` 和 `sync` 会跑）把能机械判断的规矩变成检查：`packages/ui` 不准 import Tauri、不准直接读写浏览器存储、组件里不准写死 ⌘；内核里不准直接起 tokio 或系统线程、不准直接用 `std::time::Instant` 或 `tokio::time`；同步服务管理后台的页面（`services/sync/src/admin/`）不准出现 `innerHTML`；依赖里不准出现 aws-lc。
+`scripts/check-guards.sh`（`check.sh ui`、`core` 和 `sync` 会跑）把能机械判断的规矩变成检查：`packages/ui` 不准 import Tauri、不准直接读写浏览器存储、组件里不准写死 ⌘；内核里不准直接起 tokio 或系统线程、不准直接用 `std::time::Instant` 或 `tokio::time`；同步服务管理后台的页面（`services/sync/src/admin/`）不准出现 `innerHTML`；同步服务只在 `limit.ts`、`node.ts` 里读取客户端 IP 的请求头；依赖里不准出现 aws-lc。
 
 AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩能用 grep 判断的，都加进这个脚本**，照脚本里的样子写一条，违反时提示怎么改（调研附录 A 第 3.3 节，参照 Clash Verge Rev 的做法）。
 

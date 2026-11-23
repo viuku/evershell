@@ -145,8 +145,8 @@ UPDATE accounts SET used_bytes = (SELECT COALESCE(SUM(size), 0) FROM records WHE
 |---|---|---|
 | `GET /info` | | `{ service: "evershell-sync", version: 1, registration: "invite" \| "open" \| "closed" }` |
 | `POST /prelogin` | `{ account }` | `{ salt, kdf }`。账号不存在也返回：盐用 HMAC-SHA256(PEPPER, "salt:" + 账号) 前 16 字节，参数用默认值，免得被拿来试探哪些账号存在 |
-| `POST /register` | `{ account, invite?, authKey, salt, kdf, wrappedKey, device: { id, name, platform } }` | 201 `{ token }`。错误：`account_exists` 409、`bad_invite` / `registration_closed` 403、`invalid` 400 |
-| `POST /login` | `{ account, authKey, device }` | `{ token, wrappedKey }`。错误：`bad_credentials` 401、`too_many_attempts` 429（同一账号 15 分钟内失败 10 次） |
+| `POST /register` | `{ account, invite?, authKey, salt, kdf, wrappedKey, device: { id, name, platform } }` | 201 `{ token }`。错误：`account_exists` 409、`bad_invite` / `registration_closed` 403、`too_many_attempts` 429（邀请码错太多次，见下面「限流」）、`invalid` 400 |
+| `POST /login` | `{ account, authKey, device }` | `{ token, wrappedKey }`。错误：`bad_credentials` 401、`too_many_attempts` 429（见下面「限流」） |
 | `POST /logout` | | 204，吊销这个令牌 |
 | `GET /account` | | `{ account, usage: { bytes, records }, quota: { bytes }, devices: [{ id, name, platform, lastSeenAt, current }] }` |
 | `PATCH /device` | `{ name }` | 204，改本机名称 |
@@ -160,6 +160,46 @@ UPDATE accounts SET used_bytes = (SELECT COALESCE(SUM(size), 0) FROM records WHE
 
 **限制**：`collection` 是 `[a-z][a-z-]{0,31}`；`id` 1～200 个可见 ASCII 字符；`hlc` 符合上面的格式；`data` 是 base64，每条最多 64 KiB；每次最多 500 条；请求体最多 4 MiB；超过账号空间返回 `quota_exceeded`。设备名称（注册、登录的 `device.name`，`PATCH /device` 的 `name`）去掉首尾空白后 1～64 个字符（按 Unicode 字符数），不含控制字符；客户端改名前先查（输入框也限 64 个字符），系统给的电脑名称超长时截短再发。
 
+### 限流
+
+> 2026-11-23 所有者定。原来只按账号计数（同一账号 15 分钟失败 10 次就锁），知道账号名的人在任何地方输错 10 次，就能让所有者 15 分钟登不上，每 15 分钟再来 10 次就能一直锁着；注册时邀请码猜错不计数，可以一直猜。
+
+**按什么计数**：
+
+- **网络**：请求来自的 IP 地址；IPv6 按 /64 前缀算（一户宽带、一台 VPS 通常分到一整段 /64，按单个地址算等于不限）。拿法见下面“怎么拿到 IP”。
+- **对象**：登录记账号名（去空白转小写后的）；注册的邀请码记成 `INVITE`；管理后台登录记成 `ADMIN`（[sync-admin.md](sync-admin.md)）。普通账号一律小写，和这两个撞不上。
+
+**规则**：都看最近 15 分钟内的失败次数。
+
+| 条件 | 上限 | 到了以后 |
+|---|---|---|
+| 同一网络、同一对象 | 10 次 | 这个网络暂时不能再试这个对象 |
+| 同一网络、所有对象加起来 | 30 次 | 这个网络暂时不能登录、用邀请码注册、登录后台 |
+| 同一对象、所有网络加起来 | 100 次 | 这个对象对所有人暂停：账号不能登录 / 不能用邀请码注册 / 后台不能登录 |
+
+- 到了上限回 429 `too_many_attempts`，凭据或邀请码对了也一样，不然锁着的时候还能拿来验证猜没猜对。客户端已经把这个代码显示成「尝试次数过多，请 15 分钟后重试」，不用改。
+- 算失败的：登录凭据不对或账号不存在、邀请码不对、后台密码不对、清空云端数据时同步密码不对（记在账号名下，和登录一起算）。被拒的（429）不再记，锁着的时候不写库。
+- 登录成功只清掉“这个网络、这个账号”的失败记录，别的网络的留着：不然所有者一登录，攻击者的计数就清零了。
+- **已经登录的设备不受影响**。限流只管拿密码换令牌的几个接口（登录、注册、后台登录、清空云端数据）；带令牌的同步、改密码、退出、改设备名照常。账号被锁着时，所有者已经登录的设备照常同步，只是新设备暂时登不上。
+- 第三条（100 次）是兜底，只有很多个网络一起来猜才会碰到。NIST SP 800-63B 要求同一账号连续失败不能超过 100 次。
+- 第二条（30 次）挡同一个网络换着账号名猜。开放注册时没有邀请码可猜，注册不受限流影响。
+- 顺带的好处：一个网络一天最多失败 2880 次，连索引算上写入两万行左右，单个攻击者用不完 D1 免费版每天 10 万行的写入额度（原来换着账号名可以一直写）。
+
+**怎么拿到 IP**：
+
+- **Cloudflare**：`CF-Connecting-IP` 请求头，由 Cloudflare 的边缘节点填写。[官方文档](https://developers.cloudflare.com/fundamentals/reference/http-headers/)没有明说客户端自己带的这个头会不会被覆盖（2026-11-23 查过），本机的 `wrangler dev --local` 会原样透传。所以第一次部署后要实测一次，做法见 [同步服务分册](../handbook/sync-service.md#限流)；万一能伪造，按网络算的两条就挡不住，按对象算的 100 次照样管用。
+- **自建（Node）**：连接的对端地址。对端是本机或内网地址（`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`::1`、`fc00::/7`、`fe80::/10`）时，说明前面有反向代理，改用 `X-Forwarded-For` 最右边那个地址（代理自己加的；客户端伪造的在它左边）。对端是公网地址时不看这个头。`::ffff:` 开头的 IPv4 映射地址按 IPv4 算。
+- 所以自建时 8790 端口只给反向代理用（`-p 127.0.0.1:8790:8790`），不要直接暴露到公网：能直连的内网机器可以伪造 `X-Forwarded-For`，绕过按网络算的两条（按对象算的 100 次照样管用）。
+- 拿不到时（测试里）记成空串，算同一个网络。
+
+**存储**：新表 `auth_failures`（`scope` 对象、`network` 网络、`at` 时间），按 `(scope, at)`、`(network, at)` 建索引，一条查询数出三个次数；记失败时顺带删掉 15 分钟以前的。旧表 `login_failures` 删掉，里面只有 15 分钟内的失败记录，丢了无所谓。D1 走新迁移 `0003_auth_failures.sql`；Node 版每次启动执行 `schema.sql`，里面的 `DROP TABLE IF EXISTS login_failures` 重复执行也没事。部署时先执行迁移再立即部署：两步之间的几秒里，旧代码找不到旧表，登录和注册会报错，已经登录的设备照常同步。
+
+**还挡不住的**：
+
+- Cloudflare 免费版每天 10 万次请求，被拒的请求也算。有人一直刷，当天额度会被用完，所有设备显示「离线」，北京时间 8 点后恢复（本机数据不受影响）。要挡得用 Cloudflare 的 WAF 限速规则（要绑自己的域名），开放给别人用之前再定。
+- 开放注册（`INVITE_CODE` 是空串）时注册本身不限次数。
+- 限流只能让人猜得慢：邀请码按 100 次 / 15 分钟算，一天最多能猜 9600 次。邀请码要用随机的长串（比如 `openssl rand -base64 12`），别用单词、生日。
+
 ### 存储
 
 ```sql
@@ -172,7 +212,9 @@ CREATE TABLE records (account_id INTEGER NOT NULL, collection TEXT NOT NULL, id 
   hlc TEXT NOT NULL, deleted INTEGER NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL, seq INTEGER NOT NULL,
   PRIMARY KEY (account_id, collection, id));
 CREATE INDEX records_seq ON records (account_id, seq);
-CREATE TABLE login_failures (account TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE auth_failures (scope TEXT NOT NULL, network TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX auth_failures_scope ON auth_failures (scope, at);
+CREATE INDEX auth_failures_network ON auth_failures (network, at);
 ```
 
 - **登录凭据不存原样**：存 HMAC-SHA256(PEPPER, 登录凭据)，比较用常数时间。不再做慢哈希：登录凭据本身是 Argon2id 派生出来的 256 位随机值，没法爆破；要爆破只能从同步密码下手，那和直接爆破包裹好的钥匙代价一样。Cloudflare 免费版每个请求只有 10 ms CPU，也做不了慢哈希。
@@ -321,7 +363,7 @@ export interface SyncPlatform {
 
 - `crates/vault`：派生用固定参数（小内存）和固定盐得到固定结果；包裹 / 解包；记录加解密；附加数据任何一项不同都解不开；KDF 参数越界报错（含低于默认值）；指纹 id 用固定钥匙得到固定结果（Node 独立算过），换钥匙就变、和摘要钥匙分开。
 - 桌面端 Rust：`adopt_key` 后旧条目都能用新钥匙读出、钥匙串换了新钥匙；写文件失败时什么都不变；摘要不含 `known_hosts` 和 `sync.`；`seal_entry` / `open_entry` 往返。
-- 同步服务（vitest，`node:sqlite` 内存库，直接调 Hono 的 `app.request`）：注册、登录、`prelogin` 对不存在的账号返回稳定的假盐；邀请码三种配置；登录失败限流；推送的“后写的赢”和 `stale`；拉取分页；令牌吊销（退出、移除设备、改密码）；空间限制；时钟太快被拒；CORS 预检；`history` 只留 1000 条。D1 那一套用 `wrangler dev --local` 手动跑一遍。
+- 同步服务（vitest，`node:sqlite` 内存库，直接调 Hono 的 `app.request`）：注册、登录、`prelogin` 对不存在的账号返回稳定的假盐；邀请码三种配置；限流的三条规则（登录、邀请码分别测；别的网络不受影响；锁着时凭据对了也不放行、已登录的设备照常同步；成功只清本网络的；过了 15 分钟恢复）和取 IP（`CF-Connecting-IP`、IPv6 按 /64、Node 只在对端是内网时信 `X-Forwarded-For`）；推送的“后写的赢”和 `stale`；拉取分页；令牌吊销（退出、移除设备、改密码）；空间限制；时钟太快被拒；CORS 预检；`history` 只留 1000 条。D1 那一套用 `wrangler dev --local` 手动跑一遍。
 - 同步引擎（vitest）：HLC；发现新增、修改、删除；指纹 id 不是不带钥匙的哈希；第 1 版同步状态的迁移（账目挪到新 id、时间戳不变、游标归零、备份）；混用期间老版本上传的老 id 记录被换算收下（增、删都算），升级后别的设备早先的删除不被撤销；读到第 2 版的旧版本不同步；历史挤出去不发墓碑；水位线；第一次合并的去重和改引用；同 id 冲突；两个模拟客户端连同一个内存里的服务器（Hono 的 `app.request` 当 `fetch`）来回改、删、离线后再合并，最后两边一致；服务器回滚旧版本被拒收；401、断网、5xx 的状态；可靠性（`reliability.test.ts`）：拉取解密、首次合并期间本机改的不被盖掉，令牌、known_hosts 读不出来时退避重试而不是重新登录或删指纹，两个窗口同时写 known_hosts，推送失败照样拉取并给出用量，过大的、解不开的重启后仍报（解不开的：重试时重拉、收到新版本或覆盖云端后消失、服务器上没了也消失），`misconfigured` 和设备名称超长的提示。
 - 桌面端 Rust 另测 `set_if`：没有这条、内容对不上时不写，对上了才写。
 - 界面：`?mock` 深色、浅色各看一遍开启、面板、修改密码、退出、移除设备。
