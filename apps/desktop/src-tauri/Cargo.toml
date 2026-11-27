@@ -19,7 +19,8 @@ tauri-build = { version = "2.7", features = [] }
 ssh-core = { path = "../../../crates/ssh-core" }
 vault = { path = "../../../crates/vault" }
 tauri = { version = "2.12", features = [] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "fs", "time"] }
+# net、io-util：AI 接入的本机套接字（src/ai_channel.rs）
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "fs", "time", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = { workspace = true }
@@ -42,4 +43,4 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

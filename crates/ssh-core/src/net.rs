@@ -2,7 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -17,6 +17,8 @@ struct Switch {
     state: AtomicU8,
     /// 读、写两头正在等的任务，开关拨下时叫醒它们
     wakers: Mutex<[Option<Waker>; 2]>,
+    /// 一共从对方读到多少字节。握手失败时据此分清是还没收到 SSH 标识，还是已经在协商加密方式
+    received: AtomicU64,
 }
 
 /// 包一层的字节流。握手和认证期间 [`KillOnDrop`] 被丢弃（超时、取消、出错）时，读写一律报错。
@@ -37,6 +39,11 @@ pub(crate) fn abortable<S>(inner: S) -> (Abortable<S>, KillOnDrop) {
 }
 
 impl KillOnDrop {
+    /// 到现在为止从对方读到的字节数
+    pub(crate) fn received(&self) -> u64 {
+        self.0.received.load(Ordering::Acquire)
+    }
+
     pub(crate) fn disarm(self) {
         if self.0.state.compare_exchange(ARMED, DISARMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             *self.0.wakers.lock().unwrap() = [None, None];
@@ -81,7 +88,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for Abortable<S> {
         if let Some(e) = self.killed(cx, 0) {
             return Poll::Ready(Err(e));
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let got = buf.filled().len().saturating_sub(before);
+        if got > 0 {
+            self.switch.received.fetch_add(got as u64, Ordering::AcqRel);
+        }
+        r
     }
 }
 
@@ -161,11 +174,21 @@ mod tcp {
         if addrs.is_empty() {
             return Err(Error::Connect(format!("无法解析主机名「{shown}」，请检查地址是否正确")));
         }
-        let stream = race(interleave(addrs)).await?;
+        let stream = race(interleave(addrs)).await.map_err(network_step)?;
         // 终端按键是小包，关掉 Nagle 才不会有输入延迟
-        stream.set_nodelay(true)?;
+        stream.set_nodelay(true).map_err(|e| network_step(Error::Io(e)))?;
         Ok(stream)
     }
+
+    /// TCP 这一步的错误前面加上「无法建立网络连接：」，和后面握手、认证两步的报错分开。
+    /// 不常见的系统错误 [`crate::text`] 写成「网络错误：原文」，这里去掉重复的「网络错误」
+    fn network_step(e: Error) -> Error {
+        let text = e.to_string();
+        let text = text.strip_prefix("网络错误：").unwrap_or(&text);
+        Error::Connect(format!("{NETWORK_STEP}{text}"))
+    }
+
+    const NETWORK_STEP: &str = "无法建立网络连接：";
 
     /// 按系统给的顺序，IPv6 和 IPv4 交替排
     fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -227,7 +250,7 @@ mod tcp {
                 TCP_TIMEOUT.as_secs()
             )),
             Some(e) => Error::Io(e),
-            None => Error::Connect("无法连接服务器".into()),
+            None => Error::Connect("未找到可连接的地址".into()),
         })
     }
 
@@ -256,7 +279,8 @@ mod tcp {
             let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
             let err = connect_tcp("127.0.0.1", dead.port()).await.err().unwrap();
-            assert!(err.to_string().starts_with("服务器拒绝连接"), "{err}");
+            assert!(matches!(err, Error::Connect(_)), "{err}");
+            assert!(err.to_string().starts_with("无法建立网络连接：服务器拒绝连接，该端口可能未开放 SSH 服务"), "{err}");
 
             let started = crate::now();
             let stream = race(vec![dead, live]).await.unwrap();

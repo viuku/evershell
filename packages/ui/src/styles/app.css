@@ -187,6 +187,9 @@
 }
 
 .tab-chip__btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   max-width: 160px;
   height: 20px;
   padding: 0 8px;
@@ -196,8 +199,13 @@
   color: var(--group-fg);
   font-weight: 600;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tab-chip__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tab-chip__btn:hover {

@@ -10,6 +10,8 @@ import './styles/newtab.css';
 import './styles/manager.css';
 import './styles/monitor.css';
 import './styles/sync.css';
+import './styles/ai.css';
+import { AiAccessDialog } from './components/ai/AiAccessDialog';
 import { DialogsProvider, useDialogs } from './components/common/Dialogs';
 import { TooltipLayer } from './components/common/Tooltip';
 import type { MenuItem } from './components/common/Menu';
@@ -24,6 +26,7 @@ import { MonitorSidebar } from './components/sidebar/MonitorSidebar';
 import { StatusBar } from './components/StatusBar';
 import { SyncDialog } from './components/sync/SyncDialog';
 import { TabBar } from './components/TabBar';
+import { createAiChannel } from './core/ai-channel';
 import { askServerPassword, describeTarget, resolveAuth } from './core/connect';
 import { KeyLibrary, migrateServerKeys } from './core/key-library';
 import {
@@ -38,6 +41,7 @@ import {
 import { exportConnections } from './core/importers/export';
 import { parentPath } from './core/paths';
 import { ManagerLink } from './core/manager-link';
+import { AiChannelAccess, AiWindowLink } from './core/ai-link';
 import { closeTopModal, hasOpenModal, onModalsClosed } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
@@ -189,6 +193,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   /** 搜索框开在哪个标签上；seq 每按一次快捷键加一，用来重新选中输入框 */
   const [find, setFind] = useState<{ id: string; seq: number } | null>(null);
   const [editing, setEditing] = useState<ServerRecord | null>(null);
+  const [aiOpen, setAiOpen] = useState(false);
   const hosts = useStore(hostsStore);
   const savedServer = getServer(hosts, session?.serverId);
   const editableServer = savedServer && !savedServer.deletedAt ? savedServer : null;
@@ -288,6 +293,29 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   );
   // 断线后在终端里按回车键：和点命令栏的闪电一样走上面的重连
   useEffect(() => manager.setReconnectRequest(reconnect), [manager, reconnect]);
+
+  // AI 接入（docs/specs/ai-channel.md）：只在主窗口建控制器；平台不支持（网页端）时为 null，界面不显示任何入口。
+  // 认证信息和手动连接一样凑（resolveAuth）：没存密码、没选私钥照常弹框问坐在电脑前的人
+  const ai = useMemo(
+    () => createAiChannel(backend, manager, (server) => resolveAuth(server, backend.secrets, dialogs, keyLibrary)),
+    [backend, manager, dialogs, keyLibrary],
+  );
+  useEffect(() => ai?.start(), [ai]);
+  useEffect(() => ai?.setConfirmPrompt((request, signal) => dialogs.aiConfirm(request, signal)), [ai, dialogs]);
+  const stopAi = useMemo(() => (ai ? (sessionId: string) => ai.stopAi(sessionId) : undefined), [ai]);
+  // 「AI 接入」的界面：桌面端是独立窗口，开关、勾选发消息回来由这里的控制器做（core/ai-link.ts）；网页端是弹窗
+  const aiAccess = useMemo(() => (ai ? new AiChannelAccess(ai) : null), [ai]);
+  useEffect(() => aiAccess?.start(), [aiAccess]);
+  const aiWindow = useMemo(
+    () => (aiAccess && backend.aiWindow ? new AiWindowLink(backend.aiWindow, aiAccess) : null),
+    [aiAccess, backend],
+  );
+  useEffect(() => aiWindow?.start(), [aiWindow]);
+  const openAiAccess = useCallback(() => {
+    // 独立窗口开不出来时退回主窗口里的弹窗
+    if (aiWindow) void aiWindow.open(contentColor()).catch(() => setAiOpen(true));
+    else setAiOpen(true);
+  }, [aiWindow]);
 
   const openFind = useCallback((id: string) => setFind((f) => ({ id, seq: (f?.seq ?? 0) + 1 })), []);
 
@@ -434,6 +462,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       },
     },
     { label: '云同步…', onSelect: openSync },
+    ...(ai ? [{ label: 'AI 接入…', onSelect: openAiAccess } as MenuItem] : []),
     { type: 'separator' },
     { type: 'label', label: '外观' },
     { label: '跟随系统', checked: mode === 'system', onSelect: () => appearanceMode.set('system') },
@@ -450,6 +479,9 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     '--tab-on-fg': resolved.isLight ? '#1D1D1F' : '#ECECEE',
     '--tab-on-dim': resolved.isLight ? '#5C5C63' : '#A3A3AA',
     '--tab-on-edge': tabNeedsEdge(resolved.bg, scheme) ? 'var(--strip-sep)' : undefined,
+    // 选中标签上的「AI」徽标同理按终端底色取 base.css 里浅色 / 深色的那组 --group-0（styles/ai.css）
+    '--tab-on-ai': resolved.isLight ? '#8944ab' : '#bf5af2',
+    '--tab-on-ai-fg': resolved.isLight ? '#ffffff' : '#1c1c1e',
   } as CSSProperties;
 
   return (
@@ -478,6 +510,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               const s = tabs.find((t) => !t.info && t.session?.id === id)?.session;
               if (s) void reconnect(s, true);
             }}
+            onStopAi={stopAi}
             onToggleGroup={(id) => manager.toggleGroup(id)}
             onNewTab={() => manager.openNewTab()}
             onOpenManager={() => openManager()}
@@ -512,7 +545,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           ) : (
             <NewTabPage onConnect={(s) => void connectServer(s)} onOpenManager={() => openManager()} />
           )}
-          <StatusBar session={session} monitor={monitor} />
+          <StatusBar session={session} monitor={monitor} onStopAi={stopAi} />
         </div>
         {managerOpen && (
           <ConnectionManager
@@ -529,6 +562,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           <EditConnectionDialog backend={backend} target={{ mode: 'edit', server: editing }} onClose={() => setEditing(null)} onSaved={() => {}} />
         )}
         {syncOpen && <SyncDialog onClose={() => setSyncOpen(false)} />}
+        {aiOpen && aiAccess && <AiAccessDialog access={aiAccess} onClose={() => setAiOpen(false)} />}
         {floatingEditor && editorPorts && (
           <Suspense fallback={null}>
             <FloatingEditor port={editorPorts[1]} onClosed={() => setFloatingEditor(false)} />

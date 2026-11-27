@@ -175,6 +175,7 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 - `packages/ui/src/styles/base.css` 里深色变量出现两次：`.ap-dark`（应用里手动选深色）和 `@media (prefers-color-scheme: dark)` 里的 `.ap-auto`（跟随系统）。改深色要两处一起改；浅色只有 `.ap-light, .ap-auto` 一处。
 - **选中标签的文字颜色写死在 `packages/ui/src/App.tsx`**：`--tab-on-fg`、`--tab-on-dim` 直接写了 `--text`、`--muted` 的颜色值，`app.css` 用它们画选中标签。只改 base.css，选中标签上的字不会变。而且它们是**按终端底色的深浅**取值，不是按界面深浅，所以“只改深色”也会改到“浅色界面 + 深色终端预设”时选中标签上的字。
+- **选中标签上「AI」徽标的颜色也写死在 `packages/ui/src/App.tsx`**（2026-11-27）：`--tab-on-ai`、`--tab-on-ai-fg` 直接写了 base.css 里 `--group-0`、`--group-0-fg` 浅色、深色两组的值，同样按终端底色的深浅取。改 `--group-0` 时这里一起改。
 - **标签栏底色 `--strip`** 要和 `packages/ui/src/core/terminal-appearance.ts` 的 `STRIP_COLORS` 同步（base.css 开头的注释写了原因）。
 - 终端本身的颜色不在 base.css，在 `terminal-appearance.ts`（预设、配色；浅色终端底色 `#EEF0F3` 和选中标签同色）。
 - 改之前先全局搜一遍颜色值，看有没有别的地方也写死了：`grep -rniI --exclude-dir={node_modules,dist,target} "a3a3aa" packages apps`（换成你要改的值）。
@@ -220,6 +221,13 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 ### 开着代理软件时，测试里造不出“域名解析失败”（2026-11-24）
 
 所有者的 Mac 上开着 fake-ip 模式的代理，`nonexistent.invalid` 这种不存在的域名也能解析出地址、连得上。测连接报错的测试别依赖域名解析失败；“拒绝连接”用刚放掉的本机端口造。
+
+### 新版 OpenSSH 会拒绝“连上却不登录”的来源，连着跑检查时测试偶发失败（2026-11-27）
+
+- **症状**：`scripts/check.sh desktop` 偶尔挂一条，每次挂的不一样，报「探指纹时应得到首次连接，实际……协商加密方式时连接被服务器重置（或关闭）」。单独跑那条又是好的；短时间里连着跑几遍检查时最容易出现。
+- **原因**：OpenSSH 9.8 起有 `PerSourcePenalties`：同一个来源地址“连上了却没尝试登录就断开”，每次记一笔，攒够了这个地址的新连接直接被拒。`apps/desktop/src-tauri/tests/session.rs` 每条测试都先探一次指纹（连上、拿到主机密钥就断开），正好是这种连接。sshd 的日志里能看到 `drop connection … penalty: connections without attempting authentication`（`grep -c "drop connection" target/test-sshd/sshd_plain.log`）。
+- **处理**：`scripts/test-sshd.sh` 生成的配置里加了 `PerSourcePenalties no`（老版本不认这个选项，脚本先试一下，不认就不加），顺手把 `MaxStartups` 调到 200。改了配置要 `scripts/test-sshd.sh stop` 再 `start` 才生效。
+- **对产品的提醒**：所有者的服务器如果是新版 OpenSSH，EverShell 连上后在主机密钥确认框里点「取消」、或者短时间里反复连接又不登录，同样会被记一笔。真被拒时报的就是「服务器在发送 SSH 标识前关闭了连接」或「协商加密方式时连接被服务器重置」，等一会儿（默认按次累加，上限几分钟到几小时）再连。
 
 ### 本机测试服务器是 macOS
 

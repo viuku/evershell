@@ -1271,7 +1271,7 @@ async fn silent_server_times_out() {
     let started = Instant::now();
     let err = Connection::connect(stream, "tester", Auth::Password("x".into()), &quick_handshake()).await.err().unwrap();
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-    assert!(err.to_string().ends_with("秒内未完成 SSH 握手，对方可能不是 SSH 服务，或网络不稳定"), "{err}");
+    assert!(err.to_string().ends_with("秒内未发送 SSH 标识，对方可能不是 SSH 服务，或网络不稳定"), "{err}");
     tokio::time::timeout(Duration::from_secs(2), closed).await.expect("超时后连接应已关掉").unwrap();
 }
 
@@ -1281,7 +1281,7 @@ async fn stalled_key_exchange_leaves_nothing_behind() {
     let (port, closed) = start_silent(b"SSH-2.0-Stall_1.0\r\n").await;
     let stream = connect_tcp("127.0.0.1", port).await.unwrap();
     let err = Connection::connect(stream, "tester", Auth::Password("x".into()), &quick_handshake()).await.err().unwrap();
-    assert!(err.to_string().contains("未完成 SSH 握手"), "{err}");
+    assert!(err.to_string().ends_with("秒内未完成加密方式的协商，网络可能不稳定"), "{err}");
     tokio::time::timeout(Duration::from_secs(2), closed).await.expect("后台的会话任务应已结束、关掉连接").unwrap();
 }
 
@@ -1294,4 +1294,121 @@ async fn dropped_connect_leaves_nothing_behind() {
     let connecting = Connection::connect(stream, "tester", Auth::Password("x".into()), &cfg);
     assert!(tokio::time::timeout(Duration::from_millis(300), connecting).await.is_err());
     tokio::time::timeout(Duration::from_secs(2), closed).await.expect("取消后连接应已关掉").unwrap();
+}
+
+// ---------- 报错写明断在哪一步 ----------
+
+/// 服务端怎么断开
+#[derive(Clone, Copy)]
+enum Hangup {
+    /// 正常关闭（发 FIN），之后把客户端发来的读完，免得系统因为有没读的数据改发 RST
+    Close,
+    /// 读到客户端的版本行后直接重置（SO_LINGER 0）
+    Reset,
+}
+
+/// 接受连接，`hello` 不为空时先发这一行，然后按 `how` 断开
+async fn start_hangup(hello: &'static [u8], how: Hangup) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(hello).await.unwrap();
+        let mut buf = [0u8; 4096];
+        match how {
+            Hangup::Close => {
+                sock.shutdown().await.unwrap();
+                while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            }
+            Hangup::Reset => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf)).await;
+                #[allow(deprecated)]
+                sock.set_linger(Some(Duration::ZERO)).unwrap();
+                drop(sock);
+            }
+        }
+    });
+    port
+}
+
+async fn connect_to(port: u16) -> ssh_core::Result<Connection> {
+    let stream = connect_tcp("127.0.0.1", port).await?;
+    Connection::connect(stream, "tester", Auth::Password("secret".into()), &accept_any()).await
+}
+
+/// 没发 SSH 标识就断开：说明还没到认证，与密码无关
+#[tokio::test]
+async fn closed_before_banner_says_so() {
+    let err = connect_to(start_hangup(b"", Hangup::Close).await).await.err().unwrap();
+    assert!(matches!(err, Error::Connect(_)), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "服务器在发送 SSH 标识前关闭了连接。此时尚未进行认证，与密码或私钥无关；\
+         可能是服务器限制了连接来源或连接数，或该端口不是 SSH 服务"
+    );
+    let err = connect_to(start_hangup(b"", Hangup::Reset).await).await.err().unwrap();
+    assert!(
+        err.to_string().starts_with("服务器在发送 SSH 标识前重置了连接。此时尚未进行认证，与密码或私钥无关；"),
+        "{err}"
+    );
+}
+
+/// 发了版本行再断开：断在协商加密方式
+#[tokio::test]
+async fn closed_during_key_exchange_says_so() {
+    let err = connect_to(start_hangup(b"SSH-2.0-Bye_1.0\r\n", Hangup::Close).await).await.err().unwrap();
+    assert!(matches!(err, Error::Connect(_)), "{err}");
+    assert_eq!(err.to_string(), "协商加密方式时连接被服务器关闭。此时尚未进行认证，与密码或私钥无关");
+    // 这时客户端正在写密钥交换的报文，系统报的是写不进去（EPIPE）而不是被重置，所以只认步骤
+    let err = connect_to(start_hangup(b"SSH-2.0-Bye_1.0\r\n", Hangup::Reset).await).await.err().unwrap();
+    assert!(err.to_string().starts_with("协商加密方式时连接被服务器"), "{err}");
+    assert!(err.to_string().ends_with("此时尚未进行认证，与密码或私钥无关"), "{err}");
+}
+
+/// 收到密码就断开的服务端（像超过尝试次数、被安全策略拒绝时那样）
+#[derive(Clone)]
+struct HangupOnAuth;
+
+impl server::Server for HangupOnAuth {
+    type Handler = Self;
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+        self.clone()
+    }
+}
+
+impl server::Handler for HangupOnAuth {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+        Ok(server::Auth::reject())
+    }
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+        Err(russh::Error::HUP)
+    }
+}
+
+#[tokio::test]
+async fn closed_during_auth_says_so() {
+    let config = Arc::new(server::Config {
+        keys: vec![keys().host.clone()],
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { HangupOnAuth.run_on_socket(config, &listener).await });
+    let err = connect_to(port).await.err().unwrap();
+    assert!(matches!(err, Error::Connect(_)), "{err}");
+    assert_eq!(err.to_string(), "认证过程中连接被服务器关闭，可能是尝试次数过多，或被服务器的安全策略拒绝");
+}
+
+/// 没人监听的端口：断在建立网络连接这一步
+#[tokio::test]
+async fn refused_port_is_the_network_step() {
+    // 本机的 1 号端口没人监听；刚放掉的随机端口可能被并行的测试拿去
+    let err = connect_tcp("127.0.0.1", 1).await.err().unwrap();
+    assert!(matches!(err, Error::Connect(_)), "{err}");
+    assert_eq!(err.to_string(), "无法建立网络连接：服务器拒绝连接，该端口可能未开放 SSH 服务，或被防火墙拦截");
 }

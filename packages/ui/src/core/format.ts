@@ -82,6 +82,16 @@ export function formatRelative(ts: number, now = Date.now()): string {
   return `${Math.floor(days / 365)} 年前`;
 }
 
+/** 多久以前，只分到天（交给 AI 的文字用，不写「昨天」「周前」）：刚刚、5 分钟前、3 小时前、12 天前，向下取整 */
+export function formatAgo(ts: number, now = Date.now()): string {
+  const diff = Math.max(0, now - ts);
+  const min = 60_000;
+  if (diff < min) return '刚刚';
+  if (diff < 60 * min) return `${Math.floor(diff / min)} 分钟前`;
+  if (diff < 24 * 60 * min) return `${Math.floor(diff / (60 * min))} 小时前`;
+  return `${Math.floor(diff / (24 * 60 * min))} 天前`;
+}
+
 /** 剩余时间：先取整到秒（向上，不会剩 0.4 秒时写 0 秒）再拆分，免得出现「1 分 60 秒」 */
 export function formatEta(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return '';

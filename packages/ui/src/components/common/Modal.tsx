@@ -77,8 +77,10 @@ export function Modal({ title, onClose, children, width = 470, height, tone = 'w
     const el = ref.current;
     if (!el) return;
     const previous = document.activeElement as HTMLElement | null;
-    // 优先聚焦第一个可输入控件
-    const first = el.querySelector<HTMLElement>('input:not([type=checkbox]), select, textarea, [data-autofocus]');
+    // 优先聚焦第一个可输入控件；只读的不算（比如「AI 接入」里只用来看和复制的提示词框），不然一打开就亮着一圈焦点框
+    const first = el.querySelector<HTMLElement>(
+      'input:not([type=checkbox]):not([readonly]), select, textarea:not([readonly]), [data-autofocus]',
+    );
     (first ?? el).focus();
     const release = pushModal(() => closeRef.current());
     return () => {

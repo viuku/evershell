@@ -1,7 +1,23 @@
 import { joinPath, normalizePath } from '../core/paths';
 import type { MockFs } from './mock-fs';
 
-// 一个只认几条命令的假 shell：回显、提示符、cd 时发 OSC 7，够在界面上走通流程
+// 一个只认几条命令的假 shell：回显、提示符、cd 时发 OSC 7，够在界面上走通流程。
+// AI 标签页的标记（core/ai-shell.ts）：认得探测行和安装行，flavor 决定怎么答——
+// bash：探测回 /bin/bash，装上钩子后每次提示符前发 P、执行前发 C；fish：探测回 fish，命令后面跟着的逐条标记照办；
+// nohook：探测行当普通命令（找不到 printf），走按安静判断
+
+/** 主机名里含 fish 的走逐条标记，含 nohook 的不回应探测 */
+export type FakeShellFlavor = 'bash' | 'fish' | 'nohook';
+
+export function fakeShellFlavor(host: string): FakeShellFlavor {
+  if (/nohook/i.test(host)) return 'nohook';
+  if (/fish/i.test(host)) return 'fish';
+  return 'bash';
+}
+
+const PROBE = /^\s*printf '\\033\]7797;([0-9a-f]{16});S;%s\\007' "\$SHELL"\s*$/;
+const INSTALL = /__es_p\(\).*7797;([0-9a-f]{16});P;/;
+const MARKER_TAIL = /(?:^|;\s*|\s+)printf '\\033\]7797;([0-9a-f]{16});D;%s\\007' (?:"\$\?"|\$status)\s*$/;
 
 const ESC = '\x1b';
 const C = {
@@ -30,7 +46,12 @@ export class FakeShell {
   /** 命令跑着时打进来的字 */
   private ahead = '';
   private closed = false;
-  private readonly pending: string[] = [];
+  /** 装上钩子后的口令 */
+  private hook: string | null = null;
+  /** 上一条命令的退出码 */
+  private code = 0;
+  /** 正在跑的 sleep：Ctrl-C 提前结束 */
+  private interrupt: (() => void) | null = null;
 
   constructor(
     private readonly fs: MockFs,
@@ -39,6 +60,7 @@ export class FakeShell {
     private readonly home: string,
     private readonly out: (data: Uint8Array) => void,
     private readonly exit: (code: number) => void,
+    private readonly flavor: FakeShellFlavor = 'bash',
   ) {
     this.cwd = home;
   }
@@ -72,6 +94,7 @@ export class FakeShell {
 
   private prompt(): void {
     const sym = this.user === 'root' ? '#' : '$';
+    if (this.hook) this.write(`${ESC}]7797;${this.hook};P;${this.code}\x07`);
     // OSC 7 告诉界面当前目录，OSC 0 设置标题
     this.write(`${ESC}]7;file://${this.hostname}${this.cwd}\x07`);
     this.write(`${ESC}]0;${this.user}@${this.hostname}: ${this.cwdDisplay()}\x07`);
@@ -94,6 +117,7 @@ export class FakeShell {
       if (ch === '\x03') {
         this.write('^C\r\n');
         this.ahead = '';
+        this.interrupt?.();
       } else this.ahead += ch;
       return;
     }
@@ -139,27 +163,80 @@ export class FakeShell {
   }
 
   private async run(line: string): Promise<void> {
-    const trimmed = line.trim();
+    let trimmed = line.trim();
+    // AI 标签页的探测行、安装行、逐条标记
+    const probe = PROBE.exec(trimmed);
+    if (probe && this.flavor !== 'nohook') {
+      this.busy = true;
+      this.write(`${ESC}]7797;${probe[1]};S;${this.flavor === 'fish' ? '/usr/bin/fish' : '/bin/bash'}\x07`);
+      this.ready();
+      return;
+    }
+    const install = INSTALL.exec(trimmed);
+    if (install && this.flavor === 'bash') {
+      this.hook = install[1] ?? null;
+      this.code = 0;
+      this.ready();
+      return;
+    }
+    const tail = this.flavor === 'fish' ? MARKER_TAIL.exec(trimmed) : null;
+    if (tail) trimmed = trimmed.slice(0, tail.index).trim();
     if (!trimmed) {
-      this.prompt();
+      this.busy = true;
+      if (tail) this.write(`${ESC}]7797;${tail[1]};D;${this.code}\x07`);
+      this.ready();
       return;
     }
     this.busy = true;
+    if (this.hook) this.write(`${ESC}]7797;${this.hook};C\x07`);
     await delay(40 + Math.random() * 80);
     const [cmd = '', ...args] = tokenize(trimmed);
+    this.code = 0;
     try {
-      const output = this.exec(cmd, args, trimmed);
+      if (cmd === 'sleep') await this.sleep(Number(args[0]) || 1);
+      const output = cmd === 'sleep' ? '' : this.exec(cmd, args, trimmed);
       if (output === null) return; // exit
       if (output) this.write(output.replace(/\n/g, '\r\n'));
     } catch (err) {
+      this.code = 1;
       this.write(`${err instanceof Error ? err.message : String(err)}\r\n`);
     }
-    this.busy = false;
-    if (this.closed) return;
+    if (tail) this.write(`${ESC}]7797;${tail[1]};D;${this.code}\x07`);
+    if (this.closed) {
+      this.busy = false;
+      return;
+    }
+    this.ready();
+  }
+
+  /**
+   * 出提示符，再处理攒着的输入。输出是同步送到界面的，界面收到标记可能马上回一行输入（AI 标签页装钩子时就是）；
+   * 提示符写完之前到的输入都先攒着，不然会比提示符先处理，顺序和真 shell 不一样
+   */
+  private ready(): void {
+    this.busy = true;
     this.prompt();
+    this.busy = false;
     const queued = this.ahead;
     this.ahead = '';
     for (const c of queued) this.key(c);
+  }
+
+  /** sleep：Ctrl-C 提前结束，退出码 130 */
+  private sleep(secs: number): Promise<void> {
+    return new Promise((r) => {
+      const timer = setTimeout(done, Math.min(secs, 600) * 1000);
+      const self = this;
+      function done() {
+        clearTimeout(timer);
+        self.interrupt = null;
+        r();
+      }
+      this.interrupt = () => {
+        this.code = 130;
+        done();
+      };
+    });
   }
 
   private resolve(p: string): string {
@@ -171,7 +248,19 @@ export class FakeShell {
   private exec(cmd: string, args: string[], raw: string): string | null {
     switch (cmd) {
       case 'help':
-        return `可用命令：ls、cd、pwd、cat、echo、mkdir、touch、rm、df、free、uptime、uname、whoami、hostname、date、clear、exit\n`;
+        return `可用命令：ls、cd、pwd、cat、echo、mkdir、touch、rm、df、free、uptime、uname、whoami、hostname、date、seq、sleep、true、false、clear、exit\n`;
+      case 'true':
+        return '';
+      case 'false':
+        this.code = 1;
+        return '';
+      case 'seq': {
+        const [a, b] = args.length > 1 ? [Number(args[0]), Number(args[1])] : [1, Number(args[0])];
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return '';
+        const out: string[] = [];
+        for (let i = a; i <= Math.min(b, a + 20000); i++) out.push(String(i));
+        return out.length ? `${out.join('\n')}\n` : '';
+      }
       case 'pwd':
         return `${this.cwd}\n`;
       case 'cd': {
@@ -240,6 +329,7 @@ export class FakeShell {
         return null;
       default:
         if (raw.includes('|') || raw.includes('&&')) return `${C.dim}（Mock shell 不支持管道和组合命令）${C.reset}\n`;
+        this.code = 127;
         return `bash: ${cmd}: command not found\n`;
     }
   }

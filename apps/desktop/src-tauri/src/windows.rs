@@ -1,10 +1,12 @@
-//! 主窗口以外的独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md）。
+//! 主窗口以外的独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md）、
+//! AI 接入（docs/specs/ai-channel.md）。
 //!
-//! 各自同一时刻只有一个。文件读写、连接都在主窗口做，独立窗口和主窗口用 `editor-msg`、`manager-msg`
-//! 事件收发消息；这里只管开窗口，以及关窗口时别把编辑器里没保存的修改丢了。
+//! 各自同一时刻只有一个。文件读写、连接、AI 接入的控制器都在主窗口，独立窗口和主窗口用 `editor-msg`、`manager-msg`、
+//! `ai-msg` 事件收发消息；这里只管开窗口，以及关窗口时别把编辑器里没保存的修改丢了。
 //!
 //! 连接管理器在启动后就悄悄建好、藏着（`manager_window_preload`），点开时只是亮出来，关闭也只是藏起来：
 //! 新建一个窗口要启动一个网页、把界面代码加载一遍，要等一会儿，所有者嫌慢（2026-10-23）。
+//! AI 接入窗口不常开，不值得常驻一个网页进程：不预先建，关掉就销毁。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,9 +16,11 @@ use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, State, WebviewUrl, Web
 pub const MAIN: &str = "main";
 pub const EDITOR: &str = "editor";
 pub const MANAGER: &str = "manager";
-/// 独立窗口和主窗口之间的消息，内容由前端定（packages/ui/src/core/remote-edit.ts、manager-link.ts）
+pub const AI: &str = "ai";
+/// 独立窗口和主窗口之间的消息，内容由前端定（packages/ui/src/core/remote-edit.ts、manager-link.ts、ai-link.ts）
 const EDITOR_MSG: &str = "editor-msg";
 const MANAGER_MSG: &str = "manager-msg";
+const AI_MSG: &str = "ai-msg";
 /// 要关主窗口时，编辑窗口里还有没保存的：让它问一下
 const QUIT_EVENT: &str = "editor-quit-requested";
 /// 点了主窗口的关闭按钮：让主窗口先问“确定关闭窗口吗”（照 FinalShell，所有者 2026-10-23 要的）
@@ -52,6 +56,7 @@ struct Spec {
 
 const EDITOR_SPEC: Spec = Spec { label: EDITOR, title: "编辑器", size: (980.0, 680.0), min: (520.0, 360.0) };
 const MANAGER_SPEC: Spec = Spec { label: MANAGER, title: "连接管理器", size: (940.0, 640.0), min: (640.0, 400.0) };
+const AI_SPEC: Spec = Spec { label: AI, title: "AI 接入", size: (600.0, 680.0), min: (520.0, 480.0) };
 
 fn reveal(w: &WebviewWindow) {
     let _ = w.show();
@@ -87,7 +92,7 @@ fn open_window(app: &AppHandle, spec: &Spec, background: Option<String>, visible
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(14.0, 21.0));
-    builder.build().map_err(|e| format!("无法打开{}窗口：{e}", spec.title))?;
+    builder.build().map_err(|e| format!("无法打开「{}」窗口：{e}", spec.title))?;
     Ok(())
 }
 
@@ -109,6 +114,12 @@ pub async fn manager_window_preload(app: AppHandle, background: Option<String>) 
     open_window(&app, &MANAGER_SPEC, background, false)
 }
 
+/// 打开「AI 接入」窗口，已经开着就切到前面。不预先建，关掉（红点、关闭快捷键）就销毁，下次打开重新建
+#[tauri::command]
+pub async fn ai_window_open(app: AppHandle, background: Option<String>) -> Result<(), String> {
+    open_window(&app, &AI_SPEC, background, true)
+}
+
 /// 连接管理器“关掉”时其实是藏起来，下次打开就不用再加载
 #[tauri::command]
 pub fn window_hide(window: WebviewWindow) {
@@ -121,12 +132,11 @@ pub fn on_manager_close_requested(window: &tauri::Window, api: &CloseRequestApi)
     let _ = window.hide();
 }
 
-/// 把主窗口切到前面（在连接管理器里点了连接，连接是在主窗口里开的）
+/// 把主窗口切到前面（在连接管理器里点了连接，连接是在主窗口里开的；AI 要所有者确认时），最小化或藏起来的也亮出来
 #[tauri::command]
 pub fn main_window_focus(app: AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN) {
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+        reveal(&w);
     }
 }
 
@@ -177,8 +187,10 @@ pub fn on_main_close_requested(app: &AppHandle, api: &CloseRequestApi) {
         }
         let _ = editor.destroy();
     }
-    if let Some(manager) = app.get_webview_window(MANAGER) {
-        let _ = manager.destroy();
+    for label in [MANAGER, AI] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.destroy();
+        }
     }
 }
 
@@ -190,6 +202,7 @@ pub fn on_window_destroyed(app: &AppHandle, label: &str) {
             EDITOR_MSG
         }
         MANAGER => MANAGER_MSG,
+        AI => AI_MSG,
         _ => return,
     };
     let _ = app.emit_to(MAIN, event, serde_json::json!({ "type": "gone" }));
@@ -197,6 +210,7 @@ pub fn on_window_destroyed(app: &AppHandle, label: &str) {
 
 /// 调试版用，给 scripts/mac-preview.sh 截图看样子（不用点界面）：
 /// - `EVERSHELL_OPEN=manager`：启动 4 秒后（主窗口已经把它预先建好了）把连接管理器亮出来，也能看出预先建好的窗口是不是一亮就有内容
+/// - `EVERSHELL_OPEN=ai`：启动 4 秒后打开「AI 接入」窗口（不预先建，现建）
 /// - `EVERSHELL_OPEN=close`：启动 4 秒后像点了主窗口的关闭按钮一样，看“确定关闭窗口吗”
 #[cfg(debug_assertions)]
 pub fn open_from_env(app: &AppHandle) {
@@ -217,6 +231,15 @@ pub fn open_from_env(app: &AppHandle) {
             tauri::async_runtime::block_on(async {
                 // 和所有者平时用的深色一样的底色
                 let _ = manager_window_open(app, Some("#1c1c1e".into())).await;
+            });
+        });
+    }
+    if std::env::var("EVERSHELL_OPEN").as_deref() == Ok(AI) {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            tauri::async_runtime::block_on(async {
+                let _ = ai_window_open(app, Some("#1c1c1e".into())).await;
             });
         });
     }

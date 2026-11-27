@@ -219,8 +219,8 @@ async fn connect_refused_reports_chinese_error() {
         options: Default::default(),
     };
     let err = manager.connect(params, |_| {}).await.err().unwrap();
-    assert!(matches!(err, Error::Ssh(ssh_core::Error::Io(_))), "{err}");
-    assert!(err.to_string().starts_with("服务器拒绝连接"), "{err}");
+    assert!(matches!(err, Error::Ssh(ssh_core::Error::Connect(_))), "{err}");
+    assert!(err.to_string().starts_with("无法建立网络连接：服务器拒绝连接"), "{err}");
 }
 
 /// 连本机测试服务器的参数，指纹记录里已经有它（先探一次拿到指纹）
@@ -488,5 +488,275 @@ async fn cancelled_download_stops_and_session_keeps_working() {
     assert_eq!(buf, data);
 
     std::fs::remove_dir_all(&dir).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 测试服务器上的临时目录（本机测试服务器以当前用户登录，远程路径就是本机路径；不碰家目录里的文件）
+fn remote_tmp(tag: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("evershell-ai-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = dir.to_str().unwrap().trim_end_matches('/').to_string();
+    (dir, s)
+}
+
+/// 「AI 接入」的文件工具在拿到连接以后的部分：读一段、写、上传目标、下载
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_file_tools_over_sftp() {
+    use evershell_desktop_lib::ai_files::{self as files, DownloadArgs, FileRequest, ReadArgs, UploadArgs, WriteArgs};
+    use serde_json::json;
+
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let id = manager.connect(params, |_| {}).await.unwrap().id;
+    let sftp = manager.connection(&id).unwrap().sftp().await.unwrap();
+    let (dir, d) = remote_tmp("files");
+    let read = |path: String, offset: u64, max_bytes: u64| ReadArgs { path, offset, max_bytes };
+
+    // 读：整个文件、一段、偏移、截断点落在多字节字符中间
+    std::fs::write(dir.join("a.txt"), "hello 世界\n").unwrap();
+    assert_eq!(files::read_file(&sftp, &read(format!("{d}/a.txt"), 0, 100)).await.unwrap(), "hello 世界\n");
+    let part = files::read_file(&sftp, &read(format!("{d}/a.txt"), 0, 7)).await.unwrap();
+    assert_eq!(part, "[文件共 13 字节，本次返回第 0–6 字节]\nhello ");
+    let part = files::read_file(&sftp, &read(format!("{d}/a.txt"), 6, 3)).await.unwrap();
+    assert_eq!(part, "[文件共 13 字节，本次返回第 6–9 字节]\n世");
+    let tail = files::read_file(&sftp, &read(format!("{d}/a.txt"), 9, 100)).await.unwrap();
+    assert_eq!(tail, "[文件共 13 字节，本次返回第 9–13 字节]\n界\n");
+    // 含 NUL、空文件、目录、不存在
+    std::fs::write(dir.join("bin"), b"ab\0cd").unwrap();
+    assert_eq!(
+        files::read_file(&sftp, &read(format!("{d}/bin"), 0, 100)).await.unwrap_err(),
+        "读取失败：该文件不是文本文件，请用 download_file 下载"
+    );
+    std::fs::write(dir.join("empty"), b"").unwrap();
+    assert_eq!(files::read_file(&sftp, &read(format!("{d}/empty"), 0, 100)).await.unwrap(), "[空文件]");
+    assert!(files::read_file(&sftp, &read(d.clone(), 0, 100)).await.unwrap_err().contains("目录"));
+    assert_eq!(files::read_file(&sftp, &read(format!("{d}/nope"), 0, 100)).await.unwrap_err(), "读取失败：文件或目录不存在");
+    // 相对路径在参数检查时就拦下；~ 换成家目录（只算路径，不在家目录里读写）
+    let err = FileRequest::parse("read_file", &json!({ "path": "a.txt" })).unwrap().err().unwrap();
+    assert_eq!(err, "读取失败：远程路径须为绝对路径，或以 ~/ 开头");
+    let home = sftp.home_dir().await.unwrap();
+    assert_eq!(files::expand_remote(&sftp, "~/x/y").await.unwrap(), format!("{}/x/y", home.trim_end_matches('/')));
+    assert_eq!(files::expand_remote(&sftp, "~").await.unwrap(), home.trim_end_matches('/'));
+    assert_eq!(files::expand_remote(&sftp, "/abs").await.unwrap(), "/abs");
+
+    // 写：新建、替换，读回；上级目录不存在
+    let write = |path: String, content: &str| WriteArgs { path, content: content.into() };
+    let msg = files::write_file(&sftp, &write(format!("{d}/w.txt"), "第一版\n")).await.unwrap();
+    assert_eq!(msg, format!("已写入 {d}/w.txt（10 B）"));
+    files::write_file(&sftp, &write(format!("{d}/w.txt"), "v2")).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("w.txt")).unwrap(), "v2");
+    assert!(files::write_file(&sftp, &write(format!("{d}/no/w.txt"), "x")).await.unwrap_err().starts_with("写入失败："));
+
+    // 上传的目标：以 / 结尾、已有的目录、完整路径
+    let up = |remote_path: String| UploadArgs { remote_path, size: 3, name: "local.txt".into() };
+    assert_eq!(files::upload_target(&sftp, &up(format!("{d}/"))).await.unwrap(), format!("{d}/local.txt"));
+    assert_eq!(files::upload_target(&sftp, &up(d.clone())).await.unwrap(), format!("{d}/local.txt"));
+    assert_eq!(files::upload_target(&sftp, &up(format!("{d}/renamed.txt"))).await.unwrap(), format!("{d}/renamed.txt"));
+    let target = files::upload_target(&sftp, &up(format!("{d}/"))).await.unwrap();
+    let msg = files::upload(&sftp, &target, "local.txt", 3, &b"abc"[..], |_| {}).await.unwrap();
+    assert_eq!(msg, format!("已上传 local.txt 到 {d}/local.txt（3 B）"));
+    assert_eq!(std::fs::read(dir.join("local.txt")).unwrap(), b"abc");
+
+    // 下载：先查大小和名字，再正好写那么多字节
+    let plan = files::download_plan(&sftp, &DownloadArgs { remote_path: format!("{d}/a.txt") }).await.unwrap();
+    assert_eq!((plan.size, plan.name.as_str()), (13, "a.txt"));
+    let mut buf = Vec::new();
+    files::download(&sftp, &plan, &mut buf, |_| {}).await.unwrap();
+    assert_eq!(buf, "hello 世界\n".as_bytes());
+    let err = files::download_plan(&sftp, &DownloadArgs { remote_path: d.clone() }).await.unwrap_err();
+    assert_eq!(err, "下载失败：只支持下载单个文件，不支持文件夹");
+    // 查过大小以后文件变长了：不多给
+    std::fs::write(dir.join("a.txt"), "hello 世界\nmore").unwrap();
+    assert!(files::download(&sftp, &plan, &mut Vec::new(), |_| {}).await.is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 走本机套接字的完整一趟（前端换成直接放行）：读、上传、下载；上传中途转接程序断开时服务器上不留临时文件、原文件不坏
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_file_tools_through_the_socket() {
+    use std::sync::Arc;
+
+    use evershell_desktop_lib::ai_channel::{AiReply, Dispatch, Sessions, SocketPath, listen_with};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn open(path: &std::path::Path, tool: &str, args: Value) -> BufReader<UnixStream> {
+        let mut s = UnixStream::connect(path).await.unwrap();
+        let line = json!({ "v": 1, "client": "test", "tool": tool, "args": args }).to_string() + "\n";
+        s.write_all(line.as_bytes()).await.unwrap();
+        BufReader::new(s)
+    }
+    async fn line(rd: &mut BufReader<UnixStream>) -> Value {
+        let mut l = String::new();
+        rd.read_line(&mut l).await.unwrap();
+        serde_json::from_str(&l).unwrap_or_else(|_| panic!("不是 JSON：{l:?}"))
+    }
+
+    let Some(params) = e2e_params().await else { return };
+    let manager = Arc::new(SessionManager::new());
+    let id = manager.connect(params, |_| {}).await.unwrap().id;
+    let (dir, d) = remote_tmp("sock");
+    let sock = SocketPath { path: format!("/tmp/es-ait-{}.sock", std::process::id()).into(), private_dir: false };
+    let grant_id = id.clone();
+    let dispatch: Dispatch = Arc::new(move |_| {
+        let id = grant_id.clone();
+        Box::pin(async move { AiReply::grant(id) })
+    });
+    let m = manager.clone();
+    let sessions: Sessions = Arc::new(move |sid: &str| m.connection(sid).ok());
+    let listening = listen_with(&sock, dispatch, sessions).await.unwrap();
+
+    // read_file：一行去一行回
+    std::fs::write(dir.join("r.txt"), "abc").unwrap();
+    let mut rd = open(&sock.path, "read_file", json!({ "server": "x", "path": format!("{d}/r.txt") })).await;
+    assert_eq!(line(&mut rd).await, json!({ "ok": true, "text": "abc" }));
+
+    // upload_file：等 go，再发数据，最后一行是结果
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 5u32).map(|i| (i % 249) as u8).collect();
+    let args = json!({ "server": "x", "remote_path": format!("{d}/"), "size": data.len(), "name": "big.bin" });
+    let mut rd = open(&sock.path, "upload_file", args).await;
+    assert_eq!(line(&mut rd).await, json!({ "ok": true, "go": true }));
+    rd.get_mut().write_all(&data).await.unwrap();
+    let done = line(&mut rd).await;
+    assert_eq!(done["text"], format!("已上传 big.bin 到 {d}/big.bin（3.0 MB）"));
+    assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), data);
+
+    // 上传到一半转接程序断开：原文件一字不差，不留 .evershell-part
+    let args = json!({ "server": "x", "remote_path": format!("{d}/big.bin"), "size": data.len(), "name": "big.bin" });
+    let mut rd = open(&sock.path, "upload_file", args).await;
+    assert_eq!(line(&mut rd).await["go"], true);
+    rd.get_mut().write_all(&vec![7u8; 1024 * 1024]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(rd);
+    let names = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    };
+    let cleaned = tokio::time::timeout(Duration::from_secs(5), async {
+        while names().iter().any(|n| n.ends_with(".evershell-part")) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(cleaned.is_ok() && !names().iter().any(|n| n.ends_with(".evershell-part")), "{:?}", names());
+    assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), data, "原文件应不动");
+
+    // download_file：go 带大小和名字，接着是字节，最后一行 {"ok":true}
+    let mut rd = open(&sock.path, "download_file", json!({ "server": "x", "remote_path": format!("{d}/big.bin") })).await;
+    let go = line(&mut rd).await;
+    assert_eq!((go["go"].as_bool(), go["size"].as_u64(), go["name"].as_str()), (Some(true), Some(data.len() as u64), Some("big.bin")));
+    let mut got = vec![0u8; data.len()];
+    rd.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, data);
+    assert_eq!(line(&mut rd).await, json!({ "ok": true }));
+
+    // 应用这头不接受本机路径
+    let mut rd = open(&sock.path, "download_file", json!({ "remote_path": "/x", "local_path": "/tmp/x" })).await;
+    assert_eq!(line(&mut rd).await["ok"], false);
+
+    listening.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 两头真正对接：转接进程处理 tools/call 的代码（mcp::handle_line_via，和 `EverShell mcp` 走同一条路）
+/// ↔ 应用的本机套接字（listen_with）↔ test-sshd。前端换成：远程路径里带 deny 的拒绝，其余放行
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_and_app_talk_to_each_other() {
+    use std::sync::Arc;
+
+    use evershell_desktop_lib::ai_channel::{AiReply, Dispatch, Sessions, SocketPath, listen_with};
+    use evershell_desktop_lib::mcp::{Server, handle_line_via};
+    use serde_json::{Value, json};
+
+    let Some(params) = e2e_params().await else { return };
+    let manager = Arc::new(SessionManager::new());
+    let id = manager.connect(params, |_| {}).await.unwrap().id;
+    let (remote, r) = remote_tmp("relay-remote");
+    let (local, _) = remote_tmp("relay-local");
+    // macOS 的临时目录路径很长，套接字路径有长度上限，放 /tmp 下
+    let sock = SocketPath { path: format!("/tmp/es-air-{}.sock", std::process::id()).into(), private_dir: false };
+    let grant_id = id.clone();
+    let dispatch: Dispatch = Arc::new(move |req| {
+        let id = grant_id.clone();
+        let deny = req.args.to_string().contains("deny");
+        Box::pin(async move { if deny { AiReply::err("该服务器不允许 AI 使用") } else { AiReply::grant(id) } })
+    });
+    let m = manager.clone();
+    let sessions: Sessions = Arc::new(move |sid: &str| m.connection(sid).ok());
+    let listening = listen_with(&sock, dispatch, sessions).await.unwrap();
+
+    // 转接进程那头是同步代码，放到阻塞线程里跑；返回 (是否出错, 文字)
+    let server = Arc::new(Server::new());
+    let path = sock.path.clone();
+    let call = move |seq: u32, tool: &str, args: Value| {
+        let (server, path) = (server.clone(), path.clone());
+        let line = json!({ "jsonrpc": "2.0", "id": seq, "method": "tools/call", "params": { "name": tool, "arguments": args } }).to_string();
+        async move {
+            let v = tokio::task::spawn_blocking(move || handle_line_via(&server, &path, &line)).await.unwrap().unwrap();
+            let text = v["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+            (v["result"]["isError"] == true, text)
+        }
+    };
+
+    // write_file → read_file 读回一致
+    let content = "第一行\nsecond line\n".repeat(100);
+    let (err, text) = call(1, "write_file", json!({ "server": "x", "path": format!("{r}/w.txt"), "content": content })).await;
+    assert!(!err, "{text}");
+    let (err, text) = call(2, "read_file", json!({ "server": "x", "path": format!("{r}/w.txt") })).await;
+    assert!(!err, "{text}");
+    assert_eq!(text, content);
+
+    // upload_file 几 MB 的本机文件 → 服务器，再 download_file 回本机另一个路径，两边字节一致
+    let data: Vec<u8> = (0..5 * 1024 * 1024 + 17u32).map(|i| (i.wrapping_mul(31) % 253) as u8).collect();
+    let src = local.join("src.bin");
+    std::fs::write(&src, &data).unwrap();
+    let (err, text) = call(3, "upload_file", json!({ "server": "x", "local_path": src, "remote_path": format!("{r}/") })).await;
+    assert!(!err, "{text}");
+    assert_eq!(text, format!("已上传 src.bin 到 {r}/src.bin（5.0 MB）"));
+    assert_eq!(std::fs::read(remote.join("src.bin")).unwrap(), data);
+    let back = local.join("back.bin");
+    let (err, text) = call(4, "download_file", json!({ "server": "x", "remote_path": format!("{r}/src.bin"), "local_path": back })).await;
+    assert!(!err, "{text}");
+    assert_eq!(text, format!("已下载到 {}（5.0 MB）", back.display()));
+    assert_eq!(std::fs::read(&back).unwrap(), data);
+
+    // 下载到本机目录：用远程文件名
+    let into = local.join("into");
+    std::fs::create_dir(&into).unwrap();
+    let (err, text) = call(5, "download_file", json!({ "server": "x", "remote_path": format!("{r}/w.txt"), "local_path": into })).await;
+    assert!(!err, "{text}");
+    assert_eq!(std::fs::read_to_string(into.join("w.txt")).unwrap(), content);
+
+    // 目标已存在、没给 overwrite：报错，本机文件不动
+    std::fs::write(&back, b"keep me").unwrap();
+    let (err, text) = call(6, "download_file", json!({ "server": "x", "remote_path": format!("{r}/src.bin"), "local_path": back })).await;
+    assert!(err);
+    assert_eq!(text, "下载失败：本机已存在同名文件，如需覆盖请将 overwrite 设为 true");
+    assert_eq!(std::fs::read(&back).unwrap(), b"keep me");
+    // 给了 overwrite：替换
+    let args = json!({ "server": "x", "remote_path": format!("{r}/src.bin"), "local_path": back, "overwrite": true });
+    let (err, text) = call(7, "download_file", args).await;
+    assert!(!err, "{text}");
+    assert_eq!(std::fs::read(&back).unwrap(), data);
+
+    // 前端拒绝：上传不发数据，答复就是那句错误，服务器上什么都没有
+    let (err, text) = call(8, "upload_file", json!({ "server": "x", "local_path": src, "remote_path": format!("{r}/deny.bin") })).await;
+    assert!(err);
+    assert_eq!(text, "该服务器不允许 AI 使用");
+    assert!(!remote.join("deny.bin").exists());
+    assert!(!std::fs::read_dir(&remote).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".evershell-part")));
+    // 本机这头也没留临时文件
+    assert!(!std::fs::read_dir(&local).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".evershell-part")));
+
+    listening.close().await;
+    std::fs::remove_dir_all(&remote).unwrap();
+    std::fs::remove_dir_all(&local).unwrap();
     manager.close(&id).unwrap();
 }
