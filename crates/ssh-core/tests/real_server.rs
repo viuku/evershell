@@ -270,6 +270,15 @@ async fn sftp_stat_and_read_file() {
     let err = sftp.stat(&format!("{dir}/nope")).await.err().unwrap();
     assert!(err.to_string().contains("不存在"), "{err}");
 
+    // 按偏移读一段（AI 的 read_file）：跨块、到文件尾就停、超过文件尾为空
+    let (part, size) = sftp.read_range(&file, 40_000, 50_000).await.unwrap();
+    assert_eq!(part, data[40_000..90_000]);
+    assert_eq!(size, Some(data.len() as u64));
+    let (tail, _) = sftp.read_range(&file, 100 * 1024, 1_000_000).await.unwrap();
+    assert_eq!(tail, data[100 * 1024..]);
+    assert!(sftp.read_range(&file, 10_000_000, 10).await.unwrap().0.is_empty());
+    assert!(sftp.read_range(&dir, 0, 10).await.err().unwrap().to_string().contains("目录"));
+
     std::fs::write(&file, b"").unwrap();
     assert!(sftp.read_file(&file, 1024, |_| {}).await.unwrap().is_empty());
 

@@ -1,4 +1,5 @@
 import { createContext, Fragment, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { AiConfirmRequest } from '../../core/ai-channel';
 import { serverTextBlock } from '../../core/keyboard-interactive';
 import { hostKeyTypes, uniqueFingerprints, type AskableHostKeyProblem, type HostKeyDecision } from '../../core/known-hosts';
 import type { KeyboardInteractiveRequest, LocalTextFile } from '../../types';
@@ -87,6 +88,8 @@ interface DialogsApi {
   hostKey(problem: AskableHostKeyProblem): Promise<HostKeyDecision>;
   /** 二次验证：服务器问几项就几个输入框，返回每项的回答；取消、signal 中止返回 null。回答不保存 */
   keyboardInteractive(opts: KeyboardInteractiveOptions): Promise<string[] | null>;
+  /** AI 接入的首次确认（docs/specs/ai-channel.md）：返回是否允许；signal 中止时弹框拿掉、算拒绝 */
+  aiConfirm(request: AiConfirmRequest, signal?: AbortSignal): Promise<boolean>;
 }
 
 type PendingBody =
@@ -97,7 +100,8 @@ type PendingBody =
   | { kind: 'key'; opts: KeyOptions; resolve(v: KeyResult | null): void }
   | { kind: 'alert'; title: string; message: string; resolve(): void }
   | { kind: 'hostKey'; problem: AskableHostKeyProblem; resolve(v: HostKeyDecision): void }
-  | { kind: 'verify'; opts: KeyboardInteractiveOptions; resolve(v: string[] | null): void };
+  | { kind: 'verify'; opts: KeyboardInteractiveOptions; resolve(v: string[] | null): void }
+  | { kind: 'aiConfirm'; request: AiConfirmRequest; resolve(v: boolean): void };
 
 /** id 是排队时发的编号，当对话框的 key：后面又排进来一个时，眼前这个不会被重建、清空已输入的内容 */
 type Pending = PendingBody & { id: number };
@@ -156,6 +160,24 @@ export function DialogsProvider({
           const id = push({ kind: 'verify', opts, resolve: settle });
           signal?.addEventListener('abort', onAbort, { once: true });
         }),
+      aiConfirm: (request, signal) =>
+        new Promise((resolve) => {
+          if (signal?.aborted) return resolve(false);
+          let settled = false;
+          const settle = (v: boolean) => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            resolve(v);
+          };
+          // 这次确认作废（总开关关了）：弹框拿掉，算拒绝
+          const onAbort = () => {
+            drop(id);
+            settle(false);
+          };
+          const id = push({ kind: 'aiConfirm', request, resolve: settle });
+          signal?.addEventListener('abort', onAbort, { once: true });
+        }),
     }),
     [push, drop],
   );
@@ -172,6 +194,7 @@ export function DialogsProvider({
       {current?.kind === 'alert' && <AlertDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'hostKey' && <HostKeyDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'verify' && <VerifyDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'aiConfirm' && <AiConfirmDialog key={current.id} pending={current} done={pop} />}
     </Ctx.Provider>
   );
 }
@@ -505,6 +528,39 @@ function VerifyDialog({ pending, done }: { pending: Extract<Pending, { kind: 've
           </button>
         </div>
       </form>
+    </Modal>
+  );
+}
+
+/**
+ * AI 接入的首次确认（设计稿第 3 节）。焦点落在「拒绝」上；按钮不放在表单里，回车只会按下有焦点的按钮，
+ * 不会点到「允许」。Esc、关闭按钮算拒绝。客户端名是对方自报的，只当纯文本显示
+ */
+function AiConfirmDialog({ pending, done }: { pending: Extract<Pending, { kind: 'aiConfirm' }>; done(): void }) {
+  const { client, server } = pending.request;
+  const finish = (v: boolean) => {
+    pending.resolve(v);
+    done();
+  };
+  return (
+    <Modal title="允许 AI 使用该服务器" onClose={() => finish(false)} width={420} tone="sheet" className="ai-confirm-modal">
+      <div className="dialog-body ai-confirm">
+        <p className="dialog-message">AI 客户端「{client}」请求使用以下服务器：</p>
+        <div className="ai-confirm__server">
+          <strong className="ai-confirm__name">{server.name}</strong>
+          <span className="mono ai-confirm__where">{`${server.user}@${server.host}:${server.port}`}</span>
+        </div>
+        <p className="dialog-message">允许后，AI 可在该服务器上执行命令、读写文件，但无法获取密码和私钥。操作将显示在带「AI」标志的标签页中。</p>
+        <p className="dialog-message muted ai-confirm__note">EverShell 本次运行期间不再就该服务器询问。</p>
+        <div className="dialog-actions">
+          <button type="button" className="btn" data-autofocus onClick={() => finish(false)}>
+            拒绝
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => finish(true)}>
+            允许
+          </button>
+        </div>
+      </div>
     </Modal>
   );
 }

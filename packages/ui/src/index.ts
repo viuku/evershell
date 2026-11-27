@@ -1,6 +1,7 @@
 import { lazy } from 'react';
 export { HostKeyError } from './types';
 export type {
+  AiWindowHost,
   AuthConfig,
   ConnectOptions,
   DownloadDirResult,
@@ -36,6 +37,9 @@ export const EditorApp = lazy(() => import('./components/editor/EditorApp'));
 export type { ManagerAppProps } from './components/manager/ManagerApp';
 /** 桌面端独立连接管理器窗口的界面，按需加载 */
 export const ManagerApp = lazy(() => import('./components/manager/ManagerApp'));
+export type { AiAccessAppProps } from './components/ai/AiAccessApp';
+/** 桌面端独立「AI 接入」窗口的界面，按需加载 */
+export const AiAccessApp = lazy(() => import('./components/ai/AiAccessApp'));
 export { connectStorageSync } from './core/storage';
 export { guardStrayFileDrops } from './core/upload-items';
 export { createMockBackend } from './mock/mock-backend';

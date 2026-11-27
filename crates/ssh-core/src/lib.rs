@@ -71,7 +71,8 @@ pub enum Error {
     HostKey(Box<HostKeyProblem>),
     #[error("{}", text::describe_io(.0))]
     Io(#[from] std::io::Error),
-    /// 建连接时的问题（域名解析、超时），文字已是完整的中文说明
+    /// 建连接时的问题，文字已是完整的中文说明，并写明断在哪一步：解析域名、建立网络连接（「无法建立网络连接：」开头）、
+    /// 等服务器的 SSH 标识、协商加密方式、认证过程中断开
     #[error("{0}")]
     Connect(String),
     /// 命令或请求在时限内没完成
@@ -264,6 +265,8 @@ struct Client {
     fingerprint: Arc<Mutex<Option<String>>>,
     /// 连接断掉的原因，由 russh 在会话结束、关闭各 channel 之前写入
     close_reason: Arc<Mutex<Option<String>>>,
+    /// 服务器断开时给的原因（已清理），握手、认证期间断开时附在报错后面
+    server_message: Arc<Mutex<Option<String>>>,
     dead_after: Option<Duration>,
 }
 
@@ -303,7 +306,9 @@ impl client::Handler for Client {
             }
             // 断开原因是服务器给的文字，会显示在终端和状态栏上，清掉控制字符
             DisconnectReason::ReceivedDisconnect(info) => {
-                Some(format!("服务器已断开连接：{}", text::untrusted(info.message.trim(), 200)))
+                let message = text::untrusted(info.message.trim(), 200);
+                *self.server_message.lock().unwrap() = Some(message.clone());
+                Some(format!("服务器已断开连接：{message}"))
             }
             // 自己调 disconnect() 结束时 russh 也走这里，不算异常
             DisconnectReason::Error(russh::Error::Disconnect) => None,
@@ -350,6 +355,58 @@ fn describe_secs(secs: u64) -> String {
     }
 }
 
+/// 连接过程（握手、认证）中断在哪一步，报错里写明
+#[derive(Clone, Copy)]
+enum Stage {
+    /// `got_banner`：已从服务器收到过字节（SSH 标识），断在协商加密方式；否则断在等 SSH 标识
+    Handshake { got_banner: bool },
+    Auth,
+}
+
+/// 连接是怎么断的
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    Closed,
+    Reset,
+}
+
+/// “连接断了”这类笼统的错误是关闭还是重置；算法对不上、版本信息无效、认证失败等已有专门说明的返回 None。
+/// 只在建立连接的过程中用：会话进行中的断线原因走 `close_reason`，文字不变
+fn dropped(e: &Error) -> Option<Dropped> {
+    use std::io::ErrorKind as K;
+    let io_kind = |e: &std::io::Error| match e.kind() {
+        K::ConnectionReset => Some(Dropped::Reset),
+        K::UnexpectedEof | K::BrokenPipe | K::ConnectionAborted => Some(Dropped::Closed),
+        _ => None,
+    };
+    match e {
+        Error::Io(e) | Error::Ssh(russh::Error::IO(e)) => io_kind(e),
+        Error::Ssh(russh::Error::Disconnect | russh::Error::HUP | russh::Error::RecvError | russh::Error::SendError) => {
+            Some(Dropped::Closed)
+        }
+        _ => None,
+    }
+}
+
+/// 带步骤的断开说明。`server_message`：服务器断开时给的原因（已清理），有就附在后面
+fn step_error(stage: Stage, how: Dropped, server_message: Option<String>) -> Error {
+    let verb = if how == Dropped::Reset { "重置" } else { "关闭" };
+    let mut text = match stage {
+        Stage::Handshake { got_banner: false } => format!(
+            "服务器在发送 SSH 标识前{verb}了连接。此时尚未进行认证，与密码或私钥无关；\
+             可能是服务器限制了连接来源或连接数，或该端口不是 SSH 服务"
+        ),
+        Stage::Handshake { got_banner: true } => {
+            format!("协商加密方式时连接被服务器{verb}。此时尚未进行认证，与密码或私钥无关")
+        }
+        Stage::Auth => format!("认证过程中连接被服务器{verb}，可能是尝试次数过多，或被服务器的安全策略拒绝"),
+    };
+    if let Some(m) = server_message.filter(|m| !m.is_empty()) {
+        text.push_str(&format!("。服务器给出的原因：{m}"));
+    }
+    Error::Connect(text)
+}
+
 /// 一条已登录的 SSH 连接。
 pub struct Connection {
     handle: Handle<Client>,
@@ -380,29 +437,48 @@ impl Connection {
         let problem = Arc::new(Mutex::new(None));
         let fingerprint = Arc::new(Mutex::new(None));
         let close_reason = Arc::new(Mutex::new(None));
+        let server_message = Arc::new(Mutex::new(None));
         let client = Client {
             host_key: cfg.host_key.clone(),
             problem: problem.clone(),
             fingerprint: fingerprint.clone(),
             close_reason: close_reason.clone(),
+            server_message: server_message.clone(),
             dead_after: cfg.dead_after(),
         };
+        let server_said = || server_message.lock().unwrap().take();
+        // 握手分两步：等服务器的 SSH 标识（版本行），再协商加密方式（密钥交换，含指纹校验）。
+        // 握手失败时看有没有从服务器收到过字节，分清断在哪一步
         let mut handle = match timeout(cfg.handshake_timeout, client::connect_stream(config, stream, client)).await {
             Some(Ok(h)) => h,
             Some(Err(e)) => {
-                return Err(match problem.lock().unwrap().take() {
-                    Some(p) => Error::HostKey(Box::new(p)),
-                    None => e.into(),
+                if let Some(p) = problem.lock().unwrap().take() {
+                    return Err(Error::HostKey(Box::new(p)));
+                }
+                let got_banner = guard.received() > 0;
+                // russh 的错误文字里可能带着服务器给的内容（算法名之类），清理后再进日志
+                log::info!("SSH 握手失败（已收到 {} 字节）：{}", guard.received(), text::untrusted(&e.to_string(), 300));
+                let e = Error::from(e);
+                return Err(match dropped(&e) {
+                    Some(how) => step_error(Stage::Handshake { got_banner }, how, server_said()),
+                    None => e,
                 });
             }
             None => {
-                return Err(Error::Connect(format!(
-                    "服务器在 {} 秒内未完成 SSH 握手，对方可能不是 SSH 服务，或网络不稳定",
-                    cfg.handshake_timeout.as_secs()
-                )));
+                let secs = cfg.handshake_timeout.as_secs();
+                return Err(Error::Connect(if guard.received() == 0 {
+                    format!("服务器在 {secs} 秒内未发送 SSH 标识，对方可能不是 SSH 服务，或网络不稳定")
+                } else {
+                    format!("服务器在 {secs} 秒内未完成加密方式的协商，网络可能不稳定")
+                }));
             }
         };
-        auth::authenticate(&mut handle, user, &auth, cfg).await?;
+        if let Err(e) = auth::authenticate(&mut handle, user, &auth, cfg).await {
+            return Err(match dropped(&e) {
+                Some(how) => step_error(Stage::Auth, how, server_said()),
+                None => e,
+            });
+        }
         drop(auth);
         guard.disarm();
 

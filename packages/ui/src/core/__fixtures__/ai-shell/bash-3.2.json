@@ -1,0 +1,2383 @@
+{
+ "name": "bash-3.2",
+ "shell": "/bin/bash",
+ "rc": "PS1='[$?] $ '; PROMPT_COMMAND='__seen=$?; (exit $__seen);'",
+ "mode": "hook",
+ "cols": 80,
+ "rows": 24,
+ "token": "0123456789abcdef",
+ "events": [
+  {
+   "out": "G1s/MTAzNGhbMF0gJCA="
+  },
+  {
+   "in": " printf '\\033]7797;0123456789abcdef;S;%s\\007' \"$SHELL\"\r",
+   "step": "probe"
+  },
+  {
+   "out": "IHBy"
+  },
+  {
+   "out": "aW50ZiAnXDAzM103Nzk3OzAxMg=="
+  },
+  {
+   "out": "MzQ="
+  },
+  {
+   "out": "NTY="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OA=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Yg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "ZGU="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "O1M="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "JQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "JFM="
+  },
+  {
+   "out": "SA=="
+  },
+  {
+   "out": "RQ=="
+  },
+  {
+   "out": "TA=="
+  },
+  {
+   "out": "TA=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UzsvYmluL2Jhc2gH"
+  },
+  {
+   "out": "WzBdICQg"
+  },
+  {
+   "in": " if [ -n \"$BASH_VERSION\" ]; then __es_p() { local r=$?; printf '\\033]7797;0123456789abcdef;P;%s\\007' \"$r\"; return $r; }; PROMPT_COMMAND=\"__es_p${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"; case $BASH_VERSION in [123].*|4.[0123].*) ;; *) PS0=\"${PS0-}\"'\\e]7797;0123456789abcdef;C\\a';; esac; elif [ -n \"$ZSH_VERSION\" ]; then __es_p() { local r=$?; printf '\\033]7797;0123456789abcdef;P;%s\\007' \"$r\"; return $r; }; __es_c() { printf '\\033]7797;0123456789abcdef;C\\007'; }; eval 'precmd_functions=(__es_p $precmd_functions); preexec_functions+=(__es_c)'; else printf '\\033]7797;0123456789abcdef;N\\007'; fi\r",
+   "step": "install"
+  },
+  {
+   "out": "IGlm"
+  },
+  {
+   "out": "IFsgLW4="
+  },
+  {
+   "out": "ICI="
+  },
+  {
+   "out": "JEI="
+  },
+  {
+   "out": "QQ=="
+  },
+  {
+   "out": "U0g="
+  },
+  {
+   "out": "X1Y="
+  },
+  {
+   "out": "RQ=="
+  },
+  {
+   "out": "Ug=="
+  },
+  {
+   "out": "U0lPTg=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IHQ="
+  },
+  {
+   "out": "aA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "IF8="
+  },
+  {
+   "out": "X2Vz"
+  },
+  {
+   "out": "X3A="
+  },
+  {
+   "out": "KCk="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "eyA="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "b2M="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "PQ=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "Pw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "J1w="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OyANMA=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "MjM="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "NQ=="
+  },
+  {
+   "out": "Ng=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "ODk="
+  },
+  {
+   "out": "YWI="
+  },
+  {
+   "out": "Y2Q="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "ZjtQOyVzXDAwNycgIiRyIjsgcmV0dXI="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "JHI="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "fQ=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "Ug=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "TQ=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "VA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Qw=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "TQ=="
+  },
+  {
+   "out": "TQ=="
+  },
+  {
+   "out": "QQ=="
+  },
+  {
+   "out": "Tg=="
+  },
+  {
+   "out": "RA=="
+  },
+  {
+   "out": "PQ=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "ew=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "Ug=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "TVA="
+  },
+  {
+   "out": "VA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Q08gDQ=="
+  },
+  {
+   "out": "TU1B"
+  },
+  {
+   "out": "Tg=="
+  },
+  {
+   "out": "RA=="
+  },
+  {
+   "out": "Og=="
+  },
+  {
+   "out": "Kw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "JFA="
+  },
+  {
+   "out": "Ug=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "TQ=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "VA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Qw=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "TQ=="
+  },
+  {
+   "out": "TQ=="
+  },
+  {
+   "out": "QQ=="
+  },
+  {
+   "out": "Tg=="
+  },
+  {
+   "out": "RA=="
+  },
+  {
+   "out": "fQ=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "Qg=="
+  },
+  {
+   "out": "QQ=="
+  },
+  {
+   "out": "Uw=="
+  },
+  {
+   "out": "SA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Vg=="
+  },
+  {
+   "out": "RQ=="
+  },
+  {
+   "out": "Ug=="
+  },
+  {
+   "out": "Uw=="
+  },
+  {
+   "out": "SQ=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "Tg=="
+  },
+  {
+   "out": "IGk="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Ww=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "Mg=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Lg=="
+  },
+  {
+   "out": "Kg=="
+  },
+  {
+   "out": "fA=="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "Lg=="
+  },
+  {
+   "out": "Ww=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "Mg=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Lg=="
+  },
+  {
+   "out": "Kg=="
+  },
+  {
+   "out": "KQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Kg=="
+  },
+  {
+   "out": "KQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "Uw=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "PQ=="
+  },
+  {
+   "out": "IiAN"
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "ew=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "Uw=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "LQ=="
+  },
+  {
+   "out": "fQ=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "Mg=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "NQ=="
+  },
+  {
+   "out": "Ng=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OA=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Yg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "ZA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "Qw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Ww=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "LQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "Wg=="
+  },
+  {
+   "out": "Uw=="
+  },
+  {
+   "out": "SA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Vg=="
+  },
+  {
+   "out": "RQ=="
+  },
+  {
+   "out": "Ug=="
+  },
+  {
+   "out": "Uw=="
+  },
+  {
+   "out": "SQ=="
+  },
+  {
+   "out": "Tw=="
+  },
+  {
+   "out": "Tg=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "aA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "ICAN"
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "c18="
+  },
+  {
+   "out": "cCg="
+  },
+  {
+   "out": "KQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "eyA="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "bw=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "PQ=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "Pw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "Mg=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "NQ=="
+  },
+  {
+   "out": "Ng=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OA=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Yg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "ZA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "UA=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "JQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "Ig=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "dQ=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "biAN"
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "fQ=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "KA=="
+  },
+  {
+   "out": "KQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "ew=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "Mg=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "NQ=="
+  },
+  {
+   "out": "Ng=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OA=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Yg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "ZA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "Qw=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "fQ=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "dg=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "bQ=="
+  },
+  {
+   "out": "ZA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "dSAN"
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bw=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "PQ=="
+  },
+  {
+   "out": "KA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "bQ=="
+  },
+  {
+   "out": "ZA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "dQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bw=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "KQ=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "dQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bw=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "Kw=="
+  },
+  {
+   "out": "PQ=="
+  },
+  {
+   "out": "KA=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "Xw=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "KQ=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "bA=="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "cA=="
+  },
+  {
+   "out": "cg=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "dA=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "XCAN"
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "XQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "Mg=="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "NQ=="
+  },
+  {
+   "out": "Ng=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OA=="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "Yg=="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "ZA=="
+  },
+  {
+   "out": "ZQ=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "Tg=="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "MA=="
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "Jw=="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "aQ=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDswBw=="
+  },
+  {
+   "out": "WzBdICQg"
+  },
+  {
+   "in": "false\r",
+   "step": "run",
+   "command": "false"
+  },
+  {
+   "out": "ZmE="
+  },
+  {
+   "out": "bHNlDQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDsxBw=="
+  },
+  {
+   "out": "WzFdICQg"
+  },
+  {
+   "in": "echo \"$__seen $?\"\r",
+   "step": "run",
+   "command": "echo \"$__seen $?\""
+  },
+  {
+   "out": "ZWNo"
+  },
+  {
+   "out": "byAiJF9fcw=="
+  },
+  {
+   "out": "ZWU="
+  },
+  {
+   "out": "bg=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "JA=="
+  },
+  {
+   "out": "PyI="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "MSAxDQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDswBw=="
+  },
+  {
+   "out": "WzBdICQg"
+  },
+  {
+   "in": "printf abc\r",
+   "step": "run",
+   "command": "printf abc"
+  },
+  {
+   "out": "cHI="
+  },
+  {
+   "out": "aW50ZiBh"
+  },
+  {
+   "out": "YmM="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "YWJj"
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDswBw=="
+  },
+  {
+   "out": "WzBdICQg"
+  },
+  {
+   "in": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r",
+   "step": "run",
+   "command": "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "out": "ZWNo"
+  },
+  {
+   "out": "byB4eHh4eHh4eA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eHh4"
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eCANeA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eHg="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "eA=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA0K"
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDswBw=="
+  },
+  {
+   "out": "WzBdICQg"
+  },
+  {
+   "in": "seq 1 300\r",
+   "step": "run",
+   "command": "seq 1 300"
+  },
+  {
+   "out": "c2U="
+  },
+  {
+   "out": "cSAxIDMwMA=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "MQ0KMg0KMw0KNA0KNQ0KNg0KNw0KOA0KOQ0KMTANCjExDQoxMg0K"
+  },
+  {
+   "out": "MTMNCjE0DQoxNQ0KMTYNCjE3DQoxOA0KMTkNCjIwDQoyMQ0KMjINCjIzDQoyNA0KMjUNCjI2DQoyNw0KMjgNCjI5DQozMA0KMzENCjMyDQozMw0K"
+  },
+  {
+   "out": "MzQNCjM1DQozNg0KMzcNCjM4DQo="
+  },
+  {
+   "out": "MzkNCjQwDQo0MQ0K"
+  },
+  {
+   "out": "NDINCjQzDQo0NA0KNDUNCg=="
+  },
+  {
+   "out": "NDYNCjQ3DQo0OA0K"
+  },
+  {
+   "out": "NDkNCjUwDQo1MQ0K"
+  },
+  {
+   "out": "NTINCjUzDQo1NA0K"
+  },
+  {
+   "out": "NTUNCjU2DQo1Nw0K"
+  },
+  {
+   "out": "NTgNCjU5DQo2MA0K"
+  },
+  {
+   "out": "NjENCjYyDQo2Mw0K"
+  },
+  {
+   "out": "NjQNCjY1DQo2Ng0K"
+  },
+  {
+   "out": "NjcNCjY4DQo2OQ0K"
+  },
+  {
+   "out": "NzANCjcxDQo3Mg0KNzMNCg=="
+  },
+  {
+   "out": "NzQNCjc1DQo3Ng0K"
+  },
+  {
+   "out": "NzcNCjc4DQo3OQ0K"
+  },
+  {
+   "out": "ODANCjgxDQo4Mg0KODMNCg=="
+  },
+  {
+   "out": "ODQNCjg1DQo4Ng0K"
+  },
+  {
+   "out": "ODcNCjg4DQo4OQ0K"
+  },
+  {
+   "out": "OTANCjkxDQo5Mg0KOTMNCg=="
+  },
+  {
+   "out": "OTQNCjk1DQo5Ng0K"
+  },
+  {
+   "out": "OTcNCjk4DQo5OQ0K"
+  },
+  {
+   "out": "MTAwDQoxMDENCjEwMg0K"
+  },
+  {
+   "out": "MTAzDQoxMDQNCjEwNQ0K"
+  },
+  {
+   "out": "MTA2DQoxMDcNCjEwOA0K"
+  },
+  {
+   "out": "MTA5DQoxMTANCjExMQ0K"
+  },
+  {
+   "out": "MTEyDQoxMTMNCjExNA0KMTE1DQo="
+  },
+  {
+   "out": "MTE2DQoxMTcNCjExOA0K"
+  },
+  {
+   "out": "MTE5DQoxMjANCjEyMQ0KMTIyDQo="
+  },
+  {
+   "out": "MTIzDQoxMjQNCjEyNQ0K"
+  },
+  {
+   "out": "MTI2DQoxMjcNCjEyOA0K"
+  },
+  {
+   "out": "MTI5DQoxMzANCjEzMQ0K"
+  },
+  {
+   "out": "MTMyDQoxMzMNCjEzNA0K"
+  },
+  {
+   "out": "MTM1DQoxMzYNCjEzNw0KMTM4DQo="
+  },
+  {
+   "out": "MTM5DQoxNDANCjE0MQ0K"
+  },
+  {
+   "out": "MTQyDQoxNDMNCjE0NA0KMTQ1DQoxNDYNCjE0Nw0KMTQ4DQoxNDkNCjE1MA0KMTUxDQoxNTINCg=="
+  },
+  {
+   "out": "MTUzDQoxNTQNCjE1NQ0KMTU2DQo="
+  },
+  {
+   "out": "MTU3DQoxNTgNCjE1OQ0K"
+  },
+  {
+   "out": "MTYwDQoxNjENCjE2Mg0K"
+  },
+  {
+   "out": "MTYzDQoxNjQNCjE2NQ0K"
+  },
+  {
+   "out": "MTY2DQoxNjcNCjE2OA0K"
+  },
+  {
+   "out": "MTY5DQoxNzANCjE3MQ0KMTcyDQoxNzMNCjE3NA0KMTc1DQoxNzYNCjE3Nw0K"
+  },
+  {
+   "out": "MTc4DQoxNzkNCjE4MA0K"
+  },
+  {
+   "out": "MTgxDQoxODINCjE4Mw0KMTg0DQo="
+  },
+  {
+   "out": "MTg1DQoxODYNCjE4Nw0K"
+  },
+  {
+   "out": "MTg4DQoxODkNCjE5MA0KMTkxDQo="
+  },
+  {
+   "out": "MTkyDQoxOTMNCjE5NA0K"
+  },
+  {
+   "out": "MTk1DQoxOTYNCjE5Nw0KMTk4DQo="
+  },
+  {
+   "out": "MTk5DQoyMDANCjIwMQ0K"
+  },
+  {
+   "out": "MjAyDQoyMDMNCjIwNA0K"
+  },
+  {
+   "out": "MjA1DQoyMDYNCjIwNw0K"
+  },
+  {
+   "out": "MjA4DQoyMDkNCjIxMA0K"
+  },
+  {
+   "out": "MjExDQoyMTINCjIxMw0K"
+  },
+  {
+   "out": "MjE0DQoyMTUNCjIxNg0K"
+  },
+  {
+   "out": "MjE3DQoyMTgNCjIxOQ0K"
+  },
+  {
+   "out": "MjIwDQoyMjENCjIyMg0KMjIzDQo="
+  },
+  {
+   "out": "MjI0DQoyMjUNCjIyNg0KMjI3DQo="
+  },
+  {
+   "out": "MjI4DQoyMjkNCjIzMA0K"
+  },
+  {
+   "out": "MjMxDQoyMzINCjIzMw0K"
+  },
+  {
+   "out": "MjM0DQoyMzUNCjIzNg0K"
+  },
+  {
+   "out": "MjM3DQoyMzgNCjIzOQ0K"
+  },
+  {
+   "out": "MjQwDQoyNDENCjI0Mg0K"
+  },
+  {
+   "out": "MjQzDQoyNDQNCjI0NQ0K"
+  },
+  {
+   "out": "MjQ2DQoyNDcNCjI0OA0K"
+  },
+  {
+   "out": "MjQ5DQoyNTANCjI1MQ0K"
+  },
+  {
+   "out": "MjUyDQoyNTMNCjI1NA0K"
+  },
+  {
+   "out": "MjU1DQoyNTYNCjI1Nw0K"
+  },
+  {
+   "out": "MjU4DQoyNTkNCjI2MA0K"
+  },
+  {
+   "out": "MjYxDQoyNjINCjI2Mw0K"
+  },
+  {
+   "out": "MjY0DQoyNjUNCjI2Ng0K"
+  },
+  {
+   "out": "MjY3DQoyNjgNCjI2OQ0K"
+  },
+  {
+   "out": "MjcwDQoyNzENCjI3Mg0KMjczDQoyNzQNCjI3NQ0KMjc2DQoyNzcNCg=="
+  },
+  {
+   "out": "Mjc4DQoyNzkNCjI4MA0KMjgxDQo="
+  },
+  {
+   "out": "MjgyDQoyODMNCjI4NA0K"
+  },
+  {
+   "out": "Mjg1DQoyODYNCjI4Nw0K"
+  },
+  {
+   "out": "Mjg4DQoyODkNCjI5MA0K"
+  },
+  {
+   "out": "MjkxDQoyOTINCjI5Mw0KMjk0DQoyOTUNCjI5Ng0KMjk3DQoyOTgNCg=="
+  },
+  {
+   "out": "Mjk5DQozMDANCg=="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDswBw=="
+  },
+  {
+   "out": "WzBdICQg"
+  },
+  {
+   "in": "for i in 1 2 3\rdo\r  echo \"line $i\"\rdone\r",
+   "step": "run",
+   "command": "for i in 1 2 3\ndo\n  echo \"line $i\"\ndone"
+  },
+  {
+   "out": "Zm9y"
+  },
+  {
+   "out": "IGkgaW4gMQ=="
+  },
+  {
+   "out": "IA=="
+  },
+  {
+   "out": "MiA="
+  },
+  {
+   "out": "Mw=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "PiBk"
+  },
+  {
+   "out": "bw0K"
+  },
+  {
+   "out": "PiAg"
+  },
+  {
+   "out": "IGVjaA=="
+  },
+  {
+   "out": "byA="
+  },
+  {
+   "out": "Imxpbg=="
+  },
+  {
+   "out": "ZSAkaQ=="
+  },
+  {
+   "out": "Ig0K"
+  },
+  {
+   "out": "PiBkbw=="
+  },
+  {
+   "out": "bmUNCg=="
+  },
+  {
+   "out": "bGluZSAxDQo="
+  },
+  {
+   "out": "bGluZSAyDQpsaW5lIDMNCg=="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UDswBw=="
+  },
+  {
+   "out": "WzBdICQg"
+  }
+ ]
+}

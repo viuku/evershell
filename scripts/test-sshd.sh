@@ -62,8 +62,16 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
+# 默认 10:30:100：同时有 10 个以上还没登录完的连接就随机拒掉三成，测试是并行跑的，放宽
+MaxStartups 200
 Subsystem sftp $sftp
 EOF
+    # OpenSSH 9.8 起会惩罚“连上却不登录”的来源地址，攒够了就直接拒绝它的新连接。桌面端那组测试每条都先探一次指纹
+    # （连上、拿到主机密钥就断开），连着跑几遍检查就会被罚，表现为偶发的「协商加密方式时连接被服务器重置」
+    # （docs/handbook/pitfalls.md）。老版本不认识这个选项，所以先试一下，不认就不加
+    cp "$conf" "$conf.try"
+    echo "PerSourcePenalties no" >> "$conf.try"
+    if /usr/sbin/sshd -t -f "$conf.try" 2>/dev/null; then mv "$conf.try" "$conf"; else rm -f "$conf.try"; fi
     echo "$port" > "$dir/port_$name"
     /usr/sbin/sshd -t -f "$conf"
     # -D 不进后台、-e 日志写 stderr；外面用 nohup 放到后台，日志在 sshd_$name.log

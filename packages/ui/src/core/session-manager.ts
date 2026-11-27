@@ -24,6 +24,8 @@ import {
   type ConnectSettings,
   type ConnectTarget,
 } from './connect';
+import { AiShell } from './ai-shell';
+import { connectStatusStore, recordConnectFail, recordConnectOk, type ConnectStatusData } from './connect-status';
 import { getServer, hostsStore } from './hosts-store';
 import { cleanRequest } from './keyboard-interactive';
 import { FileBrowser } from './file-browser';
@@ -58,6 +60,11 @@ export interface SessionInfo {
   /** 这次（最近一次）连接用的终端类型和字符编码，状态栏显示 */
   termType: string;
   encoding: string;
+  /**
+   * AI 标签页（docs/specs/ai-channel.md）：client 是 MCP 客户端自报的名字，只用于显示。
+   * 普通会话为 null；停止 AI 使用、AI 结束使用后也变回 null，标签和终端照旧
+   */
+  ai: { client: string } | null;
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -198,6 +205,8 @@ interface Entry {
   attempt: number;
   /** 搜索框开着：选中色换成搜索的橙色 */
   finding: boolean;
+  /** AI 标签页的 shell 状态机（core/ai-shell.ts）；普通会话为 null */
+  ai: AiShell | null;
 }
 
 /** 不带密码没连上时向用户要密码；返回 null 表示取消 */
@@ -241,7 +250,9 @@ export type HostKeyPrompt = (problem: AskableHostKeyProblem) => Promise<HostKeyD
 
 const encoder = new TextEncoder();
 /** 连接结束（断开、失败、取消）后写在终端里的一行：这时按回车键就重连（见 openSession 里的 onData） */
-const RECONNECT_HINT = '\x1b[90m[按回车键重新连接]\x1b[0m\r\n';
+export const RECONNECT_HINT = '\x1b[90m[按回车键重新连接]\x1b[0m\r\n';
+/** AI 结束使用（close_session）后写在终端里的一行 */
+const AI_ENDED_LINE = '\r\n\x1b[90m[AI 已结束使用]\x1b[0m\r\n';
 const FONT_FAMILY = '"SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Liberation Mono", monospace';
 
 /**
@@ -262,12 +273,19 @@ export class SessionManager {
   private keyboardInteractivePrompt: KeyboardInteractivePrompt = async () => null;
   private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
+  /** 每台保存过的服务器上次连得怎么样（core/connect-status.ts）；测试里换成内存里的 */
+  private readonly connectStatus: Store<ConnectStatusData>;
+  private readonly now: () => number;
+
   constructor(
     private readonly backend: SshBackend,
     look: TerminalLook,
+    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number } = {},
   ) {
     this.look = look;
     this.knownHosts = new KnownHostsStore(backend.secrets);
+    this.connectStatus = deps.connectStatus ?? connectStatusStore;
+    this.now = deps.now ?? Date.now;
   }
 
   /** 界面挂上确认框；没挂时一律当作不连 */
@@ -308,8 +326,11 @@ export class SessionManager {
     return id;
   }
 
-  /** 新建会话标签。replaceTabId 指向一个“新标签页”时原地替换它，否则追加到末尾 */
-  openSession(options: OpenSessionOptions, replaceTabId?: string | null): string {
+  /**
+   * 新建会话标签。replaceTabId 指向一个“新标签页”时原地替换它，否则追加到末尾。
+   * ai 不为空时是 AI 标签页（core/ai-channel.ts 开的），连上后自动装提示符钩子
+   */
+  openSession(options: OpenSessionOptions, replaceTabId?: string | null, ai?: { client: string } | null): string {
     const id = `s${++this.seq}`;
     const term = new Terminal({
       cursorBlink: true,
@@ -347,6 +368,7 @@ export class SessionManager {
       cancelled: false,
       termType: settings.termType,
       encoding: settings.encoding,
+      ai: ai ? { client: ai.client } : null,
     };
     const entry: Entry = {
       info,
@@ -371,6 +393,7 @@ export class SessionManager {
       connecting: null,
       attempt: 0,
       finding: false,
+      ai: ai ? new AiShell(term) : null,
     };
     this.entries.set(id, entry);
 
@@ -491,6 +514,9 @@ export class SessionManager {
     const owner = closing.session ? this.entries.get(closing.session.id) : undefined;
     const entry = closing.info ? undefined : owner;
     if (entry) {
+      // 等着的 AI 请求马上得到答复；要在 term.dispose 之前
+      entry.ai?.dispose('用户已关闭该 AI 标签页');
+      entry.ai = null;
       entry.stopMonitor?.();
       // 还在连接的：让后端放弃这次连接，不留着套接字等超时
       entry.connecting?.abort();
@@ -687,7 +713,7 @@ export class SessionManager {
   sendCommand(id: string, cmd: string, enter = true): boolean {
     const entry = this.entries.get(id);
     if (!entry?.session || entry.info.status !== 'connected') return false;
-    entry.session.write(encoder.encode(enter ? `${cmd}\r` : cmd));
+    this.ownerWrite(entry, enter ? `${cmd}\r` : cmd);
     if (enter) pushHistory(cmd, entry.info.name);
     return true;
   }
@@ -697,7 +723,7 @@ export class SessionManager {
     let count = 0;
     for (const entry of this.entries.values()) {
       if (entry.session && entry.info.status === 'connected') {
-        entry.session.write(encoder.encode(enter ? `${cmd}\r` : cmd));
+        this.ownerWrite(entry, enter ? `${cmd}\r` : cmd);
         count++;
       }
     }
@@ -723,10 +749,81 @@ export class SessionManager {
     if (!entry || !session || entry.info.status !== 'connected') return;
     // 先作废这次连接的回调，后端随后报的结束就不会再写一遍提示
     entry.attempt++;
+    entry.ai?.detach('用户已断开连接');
     this.teardown(entry);
     session.close();
     this.update(id, { status: 'closed', error: null, exitCode: null });
     entry.term.write('\r\n\x1b[90m[连接已断开，按回车键重新连接]\x1b[0m\r\n');
+  }
+
+  // ---------- AI 标签页（core/ai-channel.ts 用） ----------
+
+  /** 会话的 shell 状态机；不是 AI 标签页返回 null */
+  aiShell(id: string): AiShell | null {
+    return this.entries.get(id)?.ai ?? null;
+  }
+
+  /** 这台服务器开着的 AI 标签页（同一时刻最多一个） */
+  aiSessionFor(serverId: string): SessionInfo | null {
+    for (const e of this.entries.values()) if (e.ai && e.info.ai && e.info.serverId === serverId) return e.info;
+    return null;
+  }
+
+  /** 会话在平台后端里的编号（文件工具交还平台用）。重连后是新的后端会话、编号会变，所以每次现取；没连着或平台不提供时为 null */
+  aiSessionRef(id: string): string | null {
+    return this.entries.get(id)?.session?.ref ?? null;
+  }
+
+  /** 去掉 AI 标志（停止 AI 使用）：标签和连接都留着，变成普通会话。等着的 AI 请求得到 reason */
+  clearAi(id: string, reason: string): void {
+    const entry = this.entries.get(id);
+    if (!entry?.ai) return;
+    entry.ai.dispose(reason);
+    entry.ai = null;
+    this.update(id, { ai: null });
+  }
+
+  /**
+   * AI 结束使用（close_session）：去掉 AI 标志并断开连接，终端里写「[AI 已结束使用]」和重连提示。
+   * 之后所有者按回车键重连，就是普通会话
+   */
+  endAiSession(id: string, reason: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.ai?.dispose(reason);
+    entry.ai = null;
+    const { status } = entry.info;
+    if (status === 'connected' && entry.session) {
+      const session = entry.session;
+      entry.attempt++;
+      this.teardown(entry);
+      session.close();
+      this.update(id, { status: 'closed', error: null, exitCode: null, ai: null });
+      entry.term.write(AI_ENDED_LINE + RECONNECT_HINT);
+    } else if (status === 'connecting') {
+      entry.attempt++;
+      entry.connecting?.abort();
+      entry.connecting = null;
+      this.update(id, { status: 'closed', error: null, exitCode: null, ai: null });
+      entry.term.write(AI_ENDED_LINE + RECONNECT_HINT);
+    } else {
+      // 已经断开：重连提示之前写过了
+      this.update(id, { ai: null });
+      entry.term.write(AI_ENDED_LINE);
+    }
+  }
+
+  /** 断开的会话走界面挂上的重连流程（和在终端里按回车键一样，按连接管理器里的最新设置） */
+  requestReconnect(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return Promise.resolve();
+    return Promise.resolve().then(() => this.reconnectRequest(entry.info));
+  }
+
+  /** 所有者的输入（终端里敲的、命令栏发的）：AI 标签页要经过状态机，它据此判断终端忙不忙 */
+  private ownerWrite(entry: Entry, text: string): void {
+    if (entry.ai) entry.ai.ownerInput(text);
+    else entry.session?.write(encoder.encode(text));
   }
 
   /** 重连。fresh 是连接管理器里的最新设置（用齿轮改过的这时生效），不给就照上次的连 */
@@ -792,11 +889,15 @@ export class SessionManager {
     try {
       const session = await this.backend.connect(opts, {
         onData: (data) => {
-          // 画完再回执，后端据此决定要不要继续读，大量输出时内存不涨、Ctrl-C 马上停
-          if (current()) term.write(data, () => acks.done(data.length));
+          // 画完再回执，后端据此决定要不要继续读，大量输出时内存不涨、Ctrl-C 马上停。
+          // AI 标签页交给状态机：装钩子那一小会儿它攒着不画，但照样马上回执
+          if (!current()) return;
+          if (entry.ai) entry.ai.output(data, () => acks.done(data.length));
+          else term.write(data, () => acks.done(data.length));
         },
         onExit: (code, reason) => {
           if (!current()) return;
+          entry.ai?.detach(reason ? `连接已断开：${reason}` : `会话已结束${code === null ? '' : `，退出码 ${code}`}`);
           this.teardown(entry);
           this.update(info.id, { status: 'closed', exitCode: code, error: reason });
           term.write(
@@ -815,7 +916,7 @@ export class SessionManager {
       entry.session = session;
       acks.attach((n) => session.ack(n));
       entry.inputListeners = [
-        term.onData((text) => session.write(encoder.encode(text))),
+        term.onData((text) => this.ownerWrite(entry, text)),
         term.onBinary((text) => session.write(Uint8Array.from(text, (c) => c.charCodeAt(0)))),
         term.onResize(({ cols, rows }) => session.resize(cols, rows)),
       ];
@@ -828,6 +929,9 @@ export class SessionManager {
       if (entry.detail.procs || entry.detail.sockets) session.setMonitorDetail(entry.detail);
       entry.files = new FileBrowser(session);
       void entry.files.init();
+      // AI 标签页：每次连上（含重连）都重新装钩子
+      entry.ai?.attach((text) => session.write(encoder.encode(text)));
+      if (entry.info.serverId) recordConnectOk(entry.info.serverId, this.now(), this.connectStatus);
       this.update(info.id, { status: 'connected', fingerprint: session.hostKeyFingerprint, error: null });
     } catch (err) {
       if (entry.connecting === connecting) entry.connecting = null;
@@ -852,6 +956,9 @@ export class SessionManager {
       }
       // 输过的密码不对：不留着重连时再用，下次重连（没存密码时）重新问
       if (isAuthFailure(message)) entry.options = { ...entry.options, auth: withoutPassword(auth) };
+      // 这一轮连接的最终结果。要在改状态之前记：core/ai-channel.ts 在状态变成 error 时同步读连续失败次数。
+      // 取消、弹主机密钥框、弹密码框都在上面提前返回了，不记
+      if (entry.info.serverId) recordConnectFail(entry.info.serverId, message, this.now(), this.connectStatus);
       this.update(info.id, { status: 'error', error: message });
       term.write(`\r\n\x1b[31m连接失败：${message}\x1b[0m\r\n${RECONNECT_HINT}`);
     } finally {

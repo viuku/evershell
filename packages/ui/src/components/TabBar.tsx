@@ -2,6 +2,7 @@ import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSPropertie
 import { dragRegion, duplicateSessionLabel, shortcutLabel } from '../core/platform';
 import type { InfoKind, TabGroup, TabInfo } from '../core/session-manager';
 import { tabsToClose, type CloseScope } from '../core/tab-list';
+import { AiBadge } from './ai/AiBadge';
 import { CloseIcon, FolderOutlineIcon, MenuIcon, PlusIcon } from './common/Icons';
 import { ContextMenu, Dropdown, type MenuItem } from './common/Menu';
 import { SidebarToggle } from './sidebar/SidebarToggle';
@@ -18,6 +19,8 @@ interface Props {
   /** 右键菜单的「复制会话」「重新连接」，只有会话标签有 */
   onDuplicate(sessionId: string): void;
   onReconnect(sessionId: string): void;
+  /** 右键菜单的「停止 AI 使用」，只有 AI 标签页有；不传（平台不支持 AI 接入）时不显示 */
+  onStopAi?: (sessionId: string) => void;
   /** 点组的名字块：收起 / 展开 */
   onToggleGroup(sessionId: string): void;
   onNewTab(): void;
@@ -45,11 +48,11 @@ const INFO_LABEL: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '
  * 标签多了像 FinalShell 一样换行，「+」始终跟在最后一个标签后面。空白处可拖动窗口。
  * 会话开着信息页时，会话标签和信息页组成 Chrome 式标签组：前面一个带颜色的名字块，下面一条同色的线，
  * 选中的标签描一圈同色的边；点名字块收起整组。
- * 标签上单击右键：会话标签有「复制会话」「重新连接」和关闭的三项，信息页和新标签页只有关闭的三项
+ * 标签上单击右键：会话标签有「复制会话」「重新连接」（AI 标签页再加「停止 AI 使用」）和关闭的三项，信息页和新标签页只有关闭的三项
  */
 export function TabBar(props: Props) {
   const { tabs, activeId, groups, onSelect, onClose, onToggleGroup, onNewTab, onOpenManager, onShowSidebar, menuItems, leadingInset } = props;
-  const { onCloseTabs, onDuplicate, onReconnect } = props;
+  const { onCloseTabs, onDuplicate, onReconnect, onStopAi } = props;
   const navRef = useRef<HTMLElement>(null);
   const rows = useRows(navRef, tabs, activeId, groups);
   /** 右键菜单开在哪个标签上 */
@@ -69,10 +72,11 @@ export function TabBar(props: Props) {
         { label: '复制会话', hint: duplicateSessionLabel(), onSelect: () => onDuplicate(s.id) },
         { label: '重新连接', disabled: s.status === 'connecting', onSelect: () => onReconnect(s.id) },
         { type: 'separator' },
+        ...(s.ai && onStopAi ? ([{ label: '停止 AI 使用', onSelect: () => onStopAi(s.id) }, { type: 'separator' }] as MenuItem[]) : []),
       );
     }
     return { x: menu.x, y: menu.y, items };
-  }, [menu, tabs, onClose, onCloseTabs, onDuplicate, onReconnect]);
+  }, [menu, tabs, onClose, onCloseTabs, onDuplicate, onReconnect, onStopAi]);
 
   return (
     <div className="tabbar" style={leadingInset ? { paddingLeft: leadingInset } : undefined} {...dragRegion}>
@@ -87,7 +91,7 @@ export function TabBar(props: Props) {
           const group = s ? groups[s.id] : undefined;
           // 组的名字块放在会话标签前面；会话标签总是组里的第一个
           const chip = group && s && !t.info && (
-            <GroupChip key={`g-${s.id}`} name={s.name} group={group} onToggle={() => onToggleGroup(s.id)} />
+            <GroupChip key={`g-${s.id}`} name={s.name} group={group} ai={!!s.ai} onToggle={() => onToggleGroup(s.id)} />
           );
           if (group?.collapsed) return chip || null;
           const name = t.info ? INFO_LABEL[t.info] : group ? '终端' : s ? s.name : '新标签页';
@@ -128,6 +132,7 @@ export function TabBar(props: Props) {
                   }}
                 >
                   {s && !t.info && <span className={`tab__dot tab__dot--${s.status}`} />}
+                  {s?.ai && !t.info && <AiBadge />}
                   <span className="tab__name">{name}</span>
                 </button>
                 <button
@@ -161,8 +166,8 @@ export function TabBar(props: Props) {
   );
 }
 
-/** 标签组的名字块：组的颜色、服务器名，点了收起 / 展开整组 */
-function GroupChip({ name, group, onToggle }: { name: string; group: TabGroup; onToggle(): void }) {
+/** 标签组的名字块：组的颜色、服务器名，点了收起 / 展开整组。收起时看不见会话标签，是 AI 标签页的话名字前面带「AI」徽标 */
+function GroupChip({ name, group, ai, onToggle }: { name: string; group: TabGroup; ai: boolean; onToggle(): void }) {
   return (
     <div
       className={`tab-chip${group.collapsed ? ' tab-chip--collapsed' : ''}`}
@@ -175,7 +180,8 @@ function GroupChip({ name, group, onToggle }: { name: string; group: TabGroup; o
         title={group.collapsed ? `展开标签组「${name}」` : `收起标签组「${name}」`}
         onClick={onToggle}
       >
-        {name}
+        {ai && group.collapsed && <AiBadge />}
+        <span className="tab-chip__name">{name}</span>
       </button>
     </div>
   );

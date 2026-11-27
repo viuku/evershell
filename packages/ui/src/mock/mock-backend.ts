@@ -2,6 +2,9 @@ import { hostName } from '../core/known-hosts';
 import { readJson, writeJson } from '../core/storage';
 import {
   HostKeyError,
+  type AiChannelPlatform,
+  type AiReply,
+  type AiRequest,
   type ConnectOptions,
   type DownloadDirResult,
   type FileEntry,
@@ -21,7 +24,7 @@ import {
   type SystemInfo,
   type TransferProgress,
 } from '../types';
-import { FakeShell } from './fake-shell';
+import { FakeShell, fakeShellFlavor } from './fake-shell';
 import { MockFs } from './mock-fs';
 import { basename, joinPath } from '../core/paths';
 import { createMockSyncPlatform, createPreviewSyncFetch, type MockVault } from './mock-sync';
@@ -378,8 +381,12 @@ function mockDownloadPath(name: string): string {
   return `~/Downloads/${pick}`;
 }
 
+/** 假会话的平台编号（SshSession.ref）：每连一次换一个，和桌面端重连后是新的后端会话一样 */
+let mockSessionSeq = 0;
+
 class MockSession implements SshSession {
   readonly hostKeyFingerprint: string;
+  readonly ref = `mock-${++mockSessionSeq}`;
   private readonly shell: FakeShell;
   private readonly monitor: MockMonitor;
   private closed = false;
@@ -397,11 +404,19 @@ class MockSession implements SshSession {
     this.home = fs.ensureHome(opts.user);
     // IP 原样显示，域名只取第一段
     const hostname = /^[\d.:]+$/.test(opts.host) ? opts.host : opts.host.split('.')[0] || 'server';
-    this.shell = new FakeShell(fs, opts.user, hostname, this.home, handlers.onData, (code) => {
-      if (this.closed) return;
-      this.closed = true;
-      handlers.onExit(code, null);
-    });
+    this.shell = new FakeShell(
+      fs,
+      opts.user,
+      hostname,
+      this.home,
+      handlers.onData,
+      (code) => {
+        if (this.closed) return;
+        this.closed = true;
+        handlers.onExit(code, null);
+      },
+      fakeShellFlavor(opts.host),
+    );
     this.monitor = new MockMonitor(!/bsd|unsupported/i.test(opts.host), /nfs/i.test(opts.host));
     setTimeout(() => this.shell.start(), 50);
     if (/flaky/i.test(opts.host)) {
@@ -664,11 +679,41 @@ class MockSecrets implements MockVault {
   }
 }
 
+/**
+ * 假的 AI 接入：开关直接成功。浏览器控制台里用 `await __evershellMockAi('run_command', { server: 'web-01', command: 'uptime' })`
+ * 模拟一次 AI 请求（先在「AI 接入」里打开总开关）；工具名和参数同 docs/specs/ai-channel.md
+ */
+function createMockAiChannel(): AiChannelPlatform {
+  let handler: ((request: AiRequest) => Promise<AiReply>) | null = null;
+  if (typeof window !== 'undefined') {
+    // 文件工具放行时前端回 grant，桌面端由平台接着用 SFTP 读写；预览里只把它换成一句文字（不是产品文案）
+    (window as unknown as { __evershellMockAi?: unknown }).__evershellMockAi = async (tool: string, args?: unknown, client = 'Claude Code（模拟）') => {
+      if (!handler) return { ok: false, error: 'EverShell 未运行，或未开启 AI 接入' };
+      const reply = await handler({ client, tool, args: args ?? {} });
+      return reply.ok && 'grant' in reply ? { ok: true, text: `（预览）已放行 ${tool}，会话 ${reply.grant.session}` } : reply;
+    };
+  }
+  return {
+    async setEnabled() {
+      await delay(150);
+    },
+    onRequest(h) {
+      handler = h;
+      return () => {
+        if (handler === h) handler = null;
+      };
+    },
+    helperPath: async () => '/Applications/EverShell.app/Contents/MacOS/EverShell',
+    focusMain() {},
+  };
+}
+
 export function createMockBackend(): SshBackend {
   const fs = new MockFs();
   const secrets = new MockSecrets();
   return {
     secrets,
+    aiChannel: createMockAiChannel(),
     sync: createMockSyncPlatform(secrets, { fetch: createPreviewSyncFetch(), deriveDelayMs: 300 }),
     async saveFile(name: string, data: Uint8Array): Promise<string> {
       return browserDownload(name, data);
@@ -690,7 +735,7 @@ export function createMockBackend(): SshBackend {
     async connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession> {
       await delay(400 + Math.random() * 500);
       // 报错文字和桌面端内核一致（crates/ssh-core/src/lib.rs）
-      if (/fail/i.test(opts.host)) throw new Error('连接超时，服务器在 10 秒内无响应，请检查地址、端口和网络');
+      if (/fail/i.test(opts.host)) throw new Error('无法建立网络连接：连接超时，服务器在 10 秒内无响应，请检查地址、端口和网络');
       const hostKey = checkHostKey(opts);
       if (opts.auth.type === 'password' && opts.auth.password === '' && !/nopass/i.test(opts.host)) {
         throw new Error('认证失败：服务器要求输入密码');

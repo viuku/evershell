@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ai",
+  "description": "「AI 接入」窗口（docs/specs/ai-channel.md）：和主窗口收发消息、同步本地数据、拖动窗口、关掉自己。开关、勾选发消息给主窗口做，不调 AI 接入的命令",
+  "windows": ["ai"],
+  "permissions": ["core:default", "core:window:allow-start-dragging", "core:window:allow-close", "core:window:allow-destroy"]
+}

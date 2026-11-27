@@ -1,0 +1,511 @@
+/* AI 接入（设计稿方案 B，docs/specs/ai-channel.md「界面」）：「AI」徽标、状态栏一项、首次确认弹框、「AI 接入」窗口 */
+
+/* ---------- 「AI」徽标 ---------- */
+
+.ai-badge {
+  display: inline-grid;
+  place-items: center;
+  height: 14px;
+  padding: 0 3px;
+  flex: 0 0 auto;
+  border-radius: 3px;
+  background: var(--group-0);
+  color: var(--group-0-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.2px;
+}
+
+/* 选中的标签底色是终端底色，深浅不跟界面走：用 App.tsx 按终端底色深浅给的那组紫色 */
+.tab--on .ai-badge {
+  background: var(--tab-on-ai, var(--group-0));
+  color: var(--tab-on-ai-fg, var(--group-0-fg));
+}
+
+/* 收起的标签组名字块本身是组色底：徽标反过来，组色字、名字块的字色作底 */
+.tab-chip__btn .ai-badge {
+  background: var(--group-fg);
+  color: var(--group);
+}
+
+/* ---------- 状态栏 ---------- */
+
+.ai-footer {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+}
+
+.ai-linkbtn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.ai-linkbtn:hover {
+  text-decoration: underline;
+}
+
+.ai-linkbtn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* ---------- 首次确认 ---------- */
+
+/* 同设计稿：弹框用内容区底色，服务器信息放在灰底框里 */
+.modal.ai-confirm-modal {
+  background: var(--content);
+}
+
+.ai-confirm {
+  padding: 6px 18px 16px;
+}
+
+.ai-confirm .dialog-message {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.ai-confirm__server {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: var(--sheet);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.ai-confirm__name {
+  font-weight: 600;
+}
+
+.ai-confirm__where {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.ai-confirm__note {
+  font-size: 11px;
+}
+
+.ai-confirm .dialog-actions .btn {
+  min-width: 64px;
+}
+
+/* ---------- 「AI 接入」窗口 ---------- */
+
+.ai-access__mode {
+  display: flex;
+  justify-content: center;
+  flex: 0 0 auto;
+  padding: 8px 20px 10px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line2);
+}
+
+.ai-access__panel {
+  min-height: 0;
+  padding: 0 20px 18px;
+}
+
+.ai-access__readonly {
+  margin: 12px 0 0;
+  padding: 6px 10px;
+  border-radius: 5px;
+  background: var(--sheet);
+  color: var(--muted);
+}
+
+.ai-access__rest {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ai-access__rest--off {
+  opacity: 0.45;
+}
+
+.ai-blk {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line2);
+}
+
+.ai-access__rest > .ai-blk:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.ai-blk__switch {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.ai-blk__text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ai-blk__title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ai-blk__desc {
+  margin: 3px 0 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.ai-blk__error {
+  margin: 4px 0 0;
+  color: var(--danger);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ai-blk__line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+/* 「接入提示词」：标题行右边是「复制」，下面一个只读的多行框 */
+.ai-blk__line .ai-blk__title {
+  min-width: 0;
+}
+
+.ai-prompt__copy {
+  flex: 0 0 auto;
+  min-width: 52px;
+}
+
+.ai-prompt {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 132px;
+  margin: 8px 0 0;
+  padding: 7px 9px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  resize: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  outline: none;
+  background: var(--sheet);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.ai-prompt:focus-visible {
+  border-color: var(--accent);
+}
+
+.ai-prompt--loading {
+  color: var(--muted);
+}
+
+.ai-prompt--error {
+  color: var(--danger);
+}
+
+.ai-srvlist {
+  height: 220px;
+  margin-top: 8px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--content);
+}
+
+.ai-srvlist__empty {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  color: var(--muted);
+}
+
+/* 树的一行：缩进（行内样式给 padding-left）、箭头、复选框、图标、名称；缩进和图标同连接管理器 */
+.ai-srv {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding-right: 10px;
+}
+
+.ai-srv__disclosure {
+  display: grid;
+  place-items: center;
+  width: 12px;
+  height: 16px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.ai-srv__disclosure:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ai-srv input {
+  margin: 0 2px 0 0;
+}
+
+.ai-srv:nth-child(even) {
+  background: var(--zebra);
+}
+
+.ai-srv input {
+  accent-color: var(--accent);
+}
+
+.ai-srv__icon {
+  flex: 0 0 auto;
+}
+
+.ai-srv__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 操作记录。整张表的文字都能用鼠标选中、复制（外层界面默认不让选，base.css） */
+.ai-log__top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0 8px;
+}
+
+.ai-log__note {
+  flex: 1 1 auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.ai-log {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--content);
+  user-select: text;
+}
+
+/* 一行：展开箭头、时间、服务器、操作 */
+.ai-log__row {
+  display: grid;
+  grid-template-columns: 12px 104px 96px minmax(0, 1fr);
+  align-items: center;
+  height: 22px;
+  padding: 0 8px 0 6px;
+  white-space: nowrap;
+}
+
+.ai-log__row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-log__row > span + span {
+  padding-left: 8px;
+}
+
+.ai-log__head {
+  background: var(--bar);
+  border-bottom: 1px solid var(--line2);
+  color: var(--muted);
+  user-select: none;
+}
+
+.ai-log__head > span + span + span {
+  border-left: 1px solid var(--line2);
+}
+
+/* 弹窗里固定高度，可滚动；空状态同高，切换时窗口不跳。独立窗口里占满剩余高度（见下面 .ai-window） */
+.ai-log__body,
+.ai-log__empty {
+  height: 264px;
+}
+
+.ai-log__body {
+  overflow-y: auto;
+}
+
+.ai-log__body .ai-log__item:nth-child(even) {
+  background: var(--zebra);
+}
+
+.ai-log__line:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.ai-log__arrow {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.ai-log__empty {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.ai-log__time {
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-log__op {
+  font-size: 11.5px;
+}
+
+/* 展开的全文：对齐「操作」一列，保留换行、写满一行再折（同导入快捷命令的预览），过长时在框里上下滚动；右上角「复制」 */
+.ai-log__full {
+  position: relative;
+  /* 框的边线 + 内边距共 9px，框里的字和收起时「操作」一列的字对齐 */
+  padding: 1px 8px 6px calc(6px + 12px + 104px + 96px - 1px);
+}
+
+.ai-log__text {
+  max-height: 240px;
+  margin: 0;
+  padding: 5px 62px 5px 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: var(--sheet);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  /* 先在空格处折行，一个词太长（长路径、长参数）才从中间断开；不用 break-all，不然 EOF 这种短词也会被切成两半 */
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.ai-log__copy {
+  position: absolute;
+  top: 5px;
+  right: 14px;
+  min-width: 52px;
+}
+
+/* ---------- 桌面端的独立「AI 接入」窗口（AiAccessApp）：标题栏同连接管理器窗口，树和记录占满剩余高度 ---------- */
+
+.ai-window {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--content);
+  color: var(--text);
+}
+
+.ai-window__head {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 38px;
+  flex: 0 0 auto;
+  background: var(--bar);
+  user-select: none;
+}
+
+.ai-window__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ai-window .ai-access__panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-window .ai-access__settings {
+  overflow-y: auto;
+}
+
+.ai-window .ai-access__settings > .ai-blk {
+  flex: 0 0 auto;
+}
+
+.ai-window .ai-access__rest {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-window .ai-access__rest > .ai-blk {
+  flex: 0 0 auto;
+}
+
+.ai-window .ai-access__rest > .ai-access__servers {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 窗口拉得很矮时列表最少留这么高，再矮就整页滚动 */
+.ai-window .ai-srvlist {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 96px;
+}
+
+.ai-window .ai-log__top {
+  flex: 0 0 auto;
+}
+
+.ai-window .ai-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-window .ai-log__head {
+  flex: 0 0 auto;
+}
+
+.ai-window .ai-log__body,
+.ai-window .ai-log__empty {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}

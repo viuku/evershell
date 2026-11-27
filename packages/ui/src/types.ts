@@ -284,6 +284,11 @@ export interface DownloadDirResult {
 
 export interface SshSession {
   readonly hostKeyFingerprint: string | null;
+  /**
+   * 平台后端里这条会话的编号。只给「AI 接入」的文件工具用：界面放行后把它交还平台（AiReply 的 grant.session），
+   * 平台据此找到连接。没有 AI 接入的平台（网页端）不提供
+   */
+  readonly ref?: string;
   /** 同步调用、不等待，但实现必须保证按调用顺序发出 */
   write(data: Uint8Array): void;
   /** 回执已经画完的输出字节数。不用排队，可以随时调 */
@@ -491,9 +496,53 @@ export interface SshBackend {
    * 没有这项的平台（网页端）连接管理器是主窗口里的弹窗
    */
   managerWindow?: WindowLink;
+  /**
+   * AI 接入（docs/specs/ai-channel.md）：让本机的外部 AI 通过 EverShell 使用服务器。
+   * 只有桌面端有；没有这项的平台（网页端）不显示入口
+   */
+  aiChannel?: AiChannelPlatform;
+  /**
+   * 独立的「AI 接入」窗口（docs/specs/ai-channel.md），主窗口这一头，消息内容由 core/ai-link.ts 定。
+   * 没有这项的平台（网页端）「AI 接入」是主窗口里的弹窗
+   */
+  aiWindow?: WindowLink;
 }
 
-/** 主窗口这一头：打开某个独立窗口、和它收发消息。消息内容由 core/remote-edit.ts、core/manager-link.ts 定 */
+/** AI 发来的一次请求。闸门和业务都在 core/ai-channel.ts，平台只管收发 */
+export interface AiRequest {
+  /** MCP 客户端自报的名字。不可信，只用于显示；平台已清掉控制字符并限长 */
+  client: string;
+  /**
+   * 工具名：list_servers、run_command、read_terminal、send_input、close_session，
+   * 以及文件工具 read_file、write_file、upload_file、download_file（这四个界面只回 grant 或 error）
+   */
+  tool: string;
+  /** 工具参数，原样来自 AI，不可信，用之前逐项检查类型和范围 */
+  args: unknown;
+}
+
+/**
+ * 答复：text 是直接交给 AI 的文字；error 是没做成的原因，同样会交给 AI。
+ * grant 用于文件工具（read_file、write_file、upload_file、download_file）：界面只过闸门、把 AI 标签页准备好，
+ * 文件内容不经过界面，由平台拿着 grant.session（SshSession.ref）在那条连接上读写，结果文字也由平台给
+ */
+export type AiReply = { ok: true; text: string } | { ok: true; grant: { session: string } } | { ok: false; error: string };
+
+export interface AiChannelPlatform {
+  /**
+   * 开或关本机的监听。关着时外面的程序连不上。开不了时抛错（文案直接给用户看）。
+   * 重复开、重复关都算成功
+   */
+  setEnabled(enabled: boolean): Promise<void>;
+  /** 收请求，handler 的返回值就是答复；同一时刻可能有好几个请求在等。返回取消函数。只有主窗口挂 */
+  onRequest(handler: (request: AiRequest) => Promise<AiReply>): () => void;
+  /** 「接入提示词」里要写的可执行文件完整路径 */
+  helperPath(): Promise<string>;
+  /** 要所有者确认时把主窗口带到前面 */
+  focusMain(): void;
+}
+
+/** 主窗口这一头：打开某个独立窗口、和它收发消息。消息内容由 core/remote-edit.ts、core/manager-link.ts、core/ai-link.ts 定 */
 export interface WindowLink {
   /**
    * 打开窗口，已经开着就切到前面。background 是界面现在的底色（#rrggbb）：
@@ -515,6 +564,14 @@ export interface ManagerWindowHost {
   close(): void;
   /** 把主窗口切到前面（连接是在主窗口里开的） */
   focusMain(): void;
+}
+
+/** 「AI 接入」窗口这一头。开关、勾选这些写操作都发消息给主窗口做（core/ai-link.ts），不直接调平台的 AI 接入能力 */
+export interface AiWindowHost {
+  post(message: unknown): void;
+  listen(handler: (message: unknown) => void): () => void;
+  /** 关掉「AI 接入」窗口（真的关，下次打开重新建） */
+  close(): void;
 }
 
 /**

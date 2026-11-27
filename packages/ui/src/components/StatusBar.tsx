@@ -1,5 +1,6 @@
 import type { MonitorStore, SessionInfo, SessionStatus } from '../core/session-manager';
 import { useMaybeStore } from '../core/store';
+import { AiBadge } from './ai/AiBadge';
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
   connecting: '正在连接…',
@@ -8,8 +9,19 @@ const STATUS_TEXT: Record<SessionStatus, string> = {
   error: '连接失败',
 };
 
-/** 底部状态条：连接信息、编码、终端尺寸、延迟 */
-export function StatusBar({ session, monitor }: { session: SessionInfo | null; monitor: MonitorStore | null }) {
+/**
+ * 底部状态条：AI 使用中（AI 标签页）、连接信息、编码、终端尺寸、延迟。
+ * onStopAi：平台支持 AI 接入时传入；单击「停止」直接收回 AI 的使用权，连接不断，不再确认
+ */
+export function StatusBar({
+  session,
+  monitor,
+  onStopAi,
+}: {
+  session: SessionInfo | null;
+  monitor: MonitorStore | null;
+  onStopAi?: (sessionId: string) => void;
+}) {
   const state = useMaybeStore(monitor);
   const latency = session?.status === 'connected' ? state?.snapshot?.latencyMs : undefined;
 
@@ -37,6 +49,15 @@ export function StatusBar({ session, monitor }: { session: SessionInfo | null; m
 
   return (
     <footer className="footer">
+      {session.ai && onStopAi && (
+        <span className="ai-footer">
+          <AiBadge />
+          AI 使用中
+          <button type="button" className="ai-linkbtn" data-tip="停止 AI 使用该会话" onClick={() => onStopAi(session.id)}>
+            停止
+          </button>
+        </span>
+      )}
       <span className="footer__status">
         <span className={dot} />
         {label} · {where}

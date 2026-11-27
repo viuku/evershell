@@ -1,5 +1,6 @@
 import { HostKeyError } from '@evershell/ui';
 import type {
+  AiWindowHost,
   ConnectOptions,
   DownloadDirResult,
   EditorWindowHost,
@@ -131,6 +132,11 @@ class TauriSession implements SshSession {
     private readonly id: string,
     readonly hostKeyFingerprint: string | null,
   ) {}
+
+  /** Rust 那头的会话编号（ssh_connect 回的）。「AI 接入」的文件工具放行时交还给 Rust（AiReply 的 grant.session） */
+  get ref(): string {
+    return this.id;
+  }
 
   write(data: Uint8Array): void {
     this.enqueue(() => invoke('ssh_write', data, { headers: { [SESSION_HEADER]: this.id } }));
@@ -320,6 +326,56 @@ const sync: SyncPlatform = {
   disabledReason: DEBUG_BUILD ? '调试版不启动云同步：调试版和正式版共用本机数据，同时同步会互相覆盖。' : undefined,
 };
 
+// ---------- AI 接入（docs/specs/ai-channel.md），和 src-tauri/src/ai_channel.rs 对应 ----------
+// Rust 只转交：收到 AI 的请求发 `ai-request` 事件给主窗口，前端答复后用 `ai_reply` 送回
+
+// packages/ui 的入口没导出这几个类型，从 SshBackend 上取（types.ts 的 AiChannelPlatform、AiRequest、AiReply）
+type AiChannelPlatform = NonNullable<SshBackend['aiChannel']>;
+type AiRequestHandler = Parameters<AiChannelPlatform['onRequest']>[0];
+type AiRequest = Parameters<AiRequestHandler>[0];
+type AiReply = Awaited<ReturnType<AiRequestHandler>>;
+
+/** ai-request 事件的负载 */
+type AiRequestEvent = AiRequest & { id: string };
+
+let aiHandler: AiRequestHandler | null = null;
+let aiListening = false;
+
+/** 主窗口里一直听着：还没挂 handler 时来的请求也要答复，不然 AI 那头要等到超时 */
+function ensureAiListener(): void {
+  if (aiListening || getCurrentWebviewWindow().label !== MAIN_LABEL) return;
+  aiListening = true;
+  listenHere('ai-request', (payload) => {
+    const { id, client, tool, args } = payload as AiRequestEvent;
+    const handler = aiHandler;
+    const answer: Promise<AiReply> = handler
+      ? handler({ client, tool, args }).catch((err: unknown) => ({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }))
+      : Promise.resolve({ ok: false, error: 'EverShell 尚未就绪，请稍后重试' });
+    // 原样交给 Rust：文件工具放行时是 { ok: true, grant: { session } }，文件内容不经过这里（src-tauri/src/ai_channel.rs）
+    void answer.then((reply) => invoke('ai_reply', { id, reply }).catch(() => {}));
+  });
+}
+
+const aiChannel: AiChannelPlatform = {
+  setEnabled: (enabled) => {
+    ensureAiListener();
+    return call('ai_channel_set_enabled', { enabled });
+  },
+  onRequest: (handler) => {
+    ensureAiListener();
+    aiHandler = handler;
+    return () => {
+      if (aiHandler === handler) aiHandler = null;
+    };
+  },
+  helperPath: () => call<string>('ai_helper_path'),
+  // 最小化、藏起来的也亮出来（src-tauri/src/windows.rs）
+  focusMain: () => void invoke('main_window_focus').catch(() => {}),
+};
+
 export const tauriBackend: SshBackend = {
   async connect(options: ConnectOptions, handlers) {
     const { signal, onKeyboardInteractive, ...opts } = options;
@@ -376,23 +432,32 @@ export const tauriBackend: SshBackend = {
     post: (message) => void emitTo(MANAGER_LABEL, MANAGER_MSG, message).catch(() => {}),
     listen: (handler) => listenHere(MANAGER_MSG, handler),
   },
+  aiChannel,
+  // 不预先建：这个窗口不常开，不值得常驻一个网页进程；关掉就销毁（src-tauri/src/windows.rs）
+  aiWindow: {
+    open: (background) => call('ai_window_open', { background }),
+    post: (message) => void emitTo(AI_LABEL, AI_MSG, message).catch(() => {}),
+    listen: (handler) => listenHere(AI_MSG, handler),
+  },
 };
 
-// ---------- 独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md） ----------
+// ---------- 独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md）、AI 接入 ----------
 // 和 src-tauri/src/windows.rs 对应。几个窗口加载同一个页面，按窗口标签决定显示哪个界面
 
 const MAIN_LABEL = 'main';
 const EDITOR_LABEL = 'editor';
 const MANAGER_LABEL = 'manager';
+const AI_LABEL = 'ai';
 const EDITOR_MSG = 'editor-msg';
 const MANAGER_MSG = 'manager-msg';
+const AI_MSG = 'ai-msg';
 const STORE_SYNC = 'store-sync';
 
-export type WindowKind = 'main' | 'editor' | 'manager';
+export type WindowKind = 'main' | 'editor' | 'manager' | 'ai';
 
 export function windowKind(): WindowKind {
   const label = getCurrentWebviewWindow().label;
-  return label === EDITOR_LABEL ? 'editor' : label === MANAGER_LABEL ? 'manager' : 'main';
+  return label === EDITOR_LABEL ? 'editor' : label === MANAGER_LABEL ? 'manager' : label === AI_LABEL ? 'ai' : 'main';
 }
 
 /** 只收发给本窗口的事件。listen 是异步注册的，取消时等它注册完 */
@@ -422,6 +487,17 @@ export const managerHost: ManagerWindowHost = {
   // 藏起来，不真的关（src-tauri/src/windows.rs）
   close: () => void invoke('window_hide').catch(() => {}),
   focusMain: () => void invoke('main_window_focus').catch(() => {}),
+};
+
+/**
+ * 「AI 接入」窗口这一头：开关、勾选都发消息给主窗口的控制器做（packages/ui/src/core/ai-link.ts），
+ * 不调 ai_channel_set_enabled、ai_reply 这些命令
+ */
+export const aiHost: AiWindowHost = {
+  post: (message) => void emitTo(MAIN_LABEL, AI_MSG, message).catch(() => {}),
+  listen: (handler) => listenHere(AI_MSG, handler),
+  // 真的关掉，下次打开重新建（src-tauri/src/windows.rs）
+  close: () => void getCurrentWindow().destroy(),
 };
 
 /** 一个窗口写了本地数据，发给所有窗口；自己发的不处理（core/storage.ts） */

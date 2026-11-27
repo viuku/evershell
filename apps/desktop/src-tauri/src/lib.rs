@@ -1,10 +1,13 @@
 //! 桌面端 Rust 侧：把 ssh-core 包成 Tauri 命令。
 //! 会话管理（`session`）和保险箱（`secrets`）不依赖 Tauri，可以单独测试。
-//! 云同步的加解密命令在 `sync`。
+//! 云同步的加解密命令在 `sync`。AI 接入的本机通道在 `ai_channel`，转接模式（`EverShell mcp`）在 `mcp`。
 
+pub mod ai_channel;
+pub mod ai_files;
 mod commands;
 mod local_file;
 mod local_import;
+pub mod mcp;
 pub mod secrets;
 pub mod session;
 mod sync;
@@ -12,7 +15,7 @@ pub mod transfer;
 mod unpack;
 mod windows;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -23,6 +26,7 @@ pub fn run() {
         .manage(transfer::Cancels::default())
         .manage(windows::EditorState::default())
         .manage(sync::SyncState::default())
+        .manage(ai_channel::AiChannel::default())
         .on_window_event(|window, event| match (window.label(), event) {
             (windows::MAIN, WindowEvent::CloseRequested { api, .. }) => {
                 windows::on_main_close_requested(window.app_handle(), api);
@@ -38,6 +42,9 @@ pub fn run() {
             let path = app.path().app_data_dir()?.join("vault.json");
             let keychain = secrets::SystemKeychain::new(app.config().identifier.clone());
             app.manage(secrets::Secrets::new(path, keychain));
+            // 转接模式不启动 Tauri，自己算应用数据目录找套接字，要和 Tauri 算的一样
+            #[cfg(all(debug_assertions, unix))]
+            debug_assert_eq!(ai_channel::app_data_dir(), app.path().app_data_dir().ok(), "AI 接入的应用数据目录和 Tauri 的不一致");
             #[cfg(debug_assertions)]
             windows::open_from_env(app.handle());
             Ok(())
@@ -98,10 +105,19 @@ pub fn run() {
             windows::editor_quit,
             windows::manager_window_open,
             windows::manager_window_preload,
+            windows::ai_window_open,
             windows::window_hide,
             windows::main_window_focus,
             windows::main_close_confirmed,
+            ai_channel::ai_channel_set_enabled,
+            ai_channel::ai_reply,
+            ai_channel::ai_helper_path,
         ])
-        .run(context)
-        .expect("Tauri 启动失败");
+        .build(context)
+        .expect("Tauri 启动失败")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<ai_channel::AiChannel>().cleanup();
+            }
+        });
 }

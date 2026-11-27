@@ -565,6 +565,59 @@ impl Sftp {
         Ok(buf)
     }
 
+    /// 从 `offset` 起读最多 `len` 字节，给「AI 接入」的 read_file 用（只要文件的一段，不整个读）。
+    /// 返回读到的内容和 stat 到的大小（服务器没报时为 None）。读到的比 `len` 少说明到了文件尾；
+    /// `offset` 超过文件尾时内容为空。目录、设备、管道这类不读
+    pub async fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<(Vec<u8>, Option<u64>)> {
+        let attrs = self.raw.stat(path).await.map_err(sftp_err)?.attrs;
+        if attrs.file_type() == FileType::Dir {
+            return Err(Error::Sftp("该路径是目录".into()));
+        }
+        check_readable(path, &attrs)?;
+        let handle = self
+            .raw
+            .open(path, OpenFlags::READ, FileAttributes::default())
+            .await
+            .map_err(sftp_err)?
+            .handle;
+        let mut buf = Vec::with_capacity(len.min(CHUNK as u64 * WINDOW as u64) as usize);
+        let result = self.read_span(&handle, offset, len, &mut buf).await;
+        let _ = self.raw.close(handle).await;
+        result?;
+        Ok((buf, attrs.size))
+    }
+
+    /// 窗口内并发读 `[offset, offset + len)`，按顺序接到 `out` 后面，读到文件尾就停
+    async fn read_span(&self, handle: &str, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<()> {
+        let end = offset.saturating_add(len);
+        let mut inflight = FuturesOrdered::new();
+        let mut next = offset;
+        loop {
+            while inflight.len() < WINDOW && next < end {
+                let n = (end - next).min(CHUNK as u64) as u32;
+                let at = next;
+                next += n as u64;
+                inflight.push_back(async move { (at, n, self.read_at(handle, at, n).await) });
+            }
+            let Some((at, n, data)) = inflight.next().await else {
+                return Ok(());
+            };
+            let mut data = data?;
+            // 服务器给少了但还没到文件尾（罕见），把剩下的补齐
+            while !data.is_empty() && data.len() < n as usize {
+                let more = self.read_at(handle, at + data.len() as u64, n - data.len() as u32).await?;
+                if more.is_empty() {
+                    break;
+                }
+                data.extend_from_slice(&more);
+            }
+            out.extend_from_slice(&data);
+            if data.len() < n as usize {
+                return Ok(());
+            }
+        }
+    }
+
     /// 把远端文件读到 `dest`，返回读到的字节数。
     pub async fn download<W: AsyncWrite + Unpin>(
         &self,

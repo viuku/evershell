@@ -300,8 +300,9 @@ impl Authenticator<'_> {
     fn failed(&self, step: &Step, remaining: &MethodSet) -> Error {
         // 服务器在回答之前就断开时 russh 也报“失败”（可用方式为空），不能说成密码不对。
         // 正常的失败回答总会列出还能用的方式，回完再断开（超过尝试次数）的照样算密码不对
+        // 报成“连接已断开”，由 Connection::connect 换成带步骤的说明
         if remaining.is_empty() && self.handle.is_closed() {
-            return Error::Connect("认证过程中连接已被服务器关闭".into());
+            return Error::Ssh(russh::Error::Disconnect);
         }
         match step.method {
             MethodKind::Password => Error::AuthFailed(AuthFailure::Password),
