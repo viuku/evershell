@@ -41,7 +41,7 @@ FinalShell 风格的 SSH 客户端：终端、文件管理、服务器监控在�
 1. **看 `git status`，定在哪干活**：并行时用自己的 worktree；在共享文件夹里照 [ai-collaboration.md](docs/handbook/ai-collaboration.md) 的规矩来。worktree 里没有 `docs/handbook/`，说明规范体系还没提交：回主文件夹读，并问所有者要不要先提交。
 2. **新 worktree 先跑 `scripts/setup.sh`。** `cargo` 找不到时（子 agent 里就会）：`. scripts/dev-env.sh && cargo …`。
 3. **读和这次改动有关的分册**，碰到怪现象先搜 [pitfalls.md](docs/handbook/pitfalls.md)。
-4. **动手。** 新界面先出设计稿；动数据格式、安全、协议、接口的先写规格。
+4. **动手。** 做新功能、新界面之前，先看参考项目 meatshell 做过没有，能借就借（[process.md](docs/handbook/process.md#参考项目)）。新界面先出设计稿；动数据格式、安全、协议、接口的先写规格。
 5. **按下表验证，然后交付、汇报。**
 
 ## 改完怎么验
@@ -98,7 +98,7 @@ FinalShell 风格的 SSH 客户端：终端、文件管理、服务器监控在�
 - 手机（切后台断网、出口合规、App Store 和 GPL）：手机版开工前
 - 社区与贡献（CONTRIBUTING、SECURITY、议题模板）：开放给别人用、或第一个外部贡献之前
 
-写的依据是调研：[docs/research](docs/research/2026-10-engineering-practices.md)（带日期的快照，不随代码改，要更新就另写一份）。其他文档：技术验证 [docs/m0-report.md](docs/m0-report.md)，russh 补丁 [vendor/README.md](vendor/README.md)，界面设计稿 [docs/design](docs/design)，给人看的介绍 [README.md](README.md)。
+写的依据是调研：[docs/research](docs/research/2026-10-engineering-practices.md)（带日期的快照，不随代码改，要更新就另写一份）。其他文档：所有者提的、还没排期的问题和改进 [docs/todo.md](docs/todo.md)，技术验证 [docs/m0-report.md](docs/m0-report.md)，russh 补丁 [vendor/README.md](vendor/README.md)，界面设计稿 [docs/design](docs/design)，给人看的介绍 [README.md](README.md)。
 
 ## 文档纪律
 
