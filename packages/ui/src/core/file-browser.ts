@@ -13,10 +13,12 @@ import { ancestors, basename, joinPath, normalizePath, parentPath } from './path
 import { emptySelection, pruneSelection, type Selection } from './selection';
 import { Store } from './store';
 import {
+  isActive,
   isTransferCancelled,
   localLocation,
   queueTransfers,
   recordUntransferred,
+  transfersStore,
   type QueueEntry,
   type QueuedTransfer,
 } from './transfers-store';
@@ -35,7 +37,13 @@ export interface FileBrowserState {
   home: string | null;
   cwd: string | null;
   entries: FileEntry[];
+  /** 列表还没有可显示的：第一次进这个目录、或者上次列失败了，正在等服务器 */
   loading: boolean;
+  /**
+   * 正在向服务器核对显示着的列表：进了记住的目录（先显示上次的列表）、或者刷新当前目录。
+   * 和 loading 不同，列表照常显示、照常能操作；界面上「刷新」按钮转圈（超过 0.25 秒才转）
+   */
+  refreshing: boolean;
   /** 列目录失败的原因 */
   error: string | null;
   /** 最近一次新建 / 删除 / 改名 / 传输失败的原因 */
@@ -48,6 +56,35 @@ export interface FileBrowserState {
 }
 
 const ROOT: TreeNode = { path: '/', name: '/', children: null, expanded: true, loading: false };
+
+// ---- 记住进过的目录、预读子文件夹（所有者 2026-12-08 定，docs/specs/file-ops.md「记住进过的目录」）----
+
+/** 最多记住几个目录；超出时丢掉最久没用到的 */
+export const CACHE_DIRS_MAX = 300;
+/** 记住的目录里合计最多几项（一项几百字节，合计十几 MB 以内）；超出时丢掉最久没用到的 */
+export const CACHE_ENTRIES_MAX = 50_000;
+/** 一个目录超过这么多项就不记（几万个文件的目录），每次进都重新列 */
+export const CACHE_DIR_ENTRIES_MAX = 20_000;
+/** 进一个目录后最多预读几个子文件夹，一个一个读 */
+export const PRELOAD_MAX = 20;
+/** 预读一个子文件夹超过这么久算慢；慢了 PRELOAD_SLOW_LIMIT 次，这个连接就不再预读 */
+export const PRELOAD_SLOW_MS = 1500;
+const PRELOAD_SLOW_LIMIT = 2;
+/** 这些目录和它们下面不预读：内核的虚拟文件系统，列起来慢，平时也不会逐个点开 */
+const PRELOAD_SKIP = ['/proc', '/sys', '/dev'];
+
+function underAny(path: string, roots: readonly string[]): boolean {
+  return roots.some((r) => r === '/' || path === r || path.startsWith(`${r}/`));
+}
+
+export interface FileBrowserOptions {
+  /** 要不要预读子文件夹：App 里是文件页的「预加载子文件夹」开关（core/settings.ts）。不给时不预读 */
+  preload?: () => boolean;
+  /** 列完当前目录后等多久再开始预读，连着往下进几层时不白读；默认 300 毫秒 */
+  preloadDelayMs?: number;
+  /** 现在的时间（毫秒），量预读快慢用 */
+  now?: () => number;
+}
 
 function sortEntries(entries: FileEntry[]): FileEntry[] {
   return [...entries].sort((a, b) => {
@@ -129,6 +166,7 @@ export class FileBrowser {
     cwd: null,
     entries: [],
     loading: true,
+    refreshing: false,
     error: null,
     opError: null,
     selection: emptySelection,
@@ -138,8 +176,28 @@ export class FileBrowser {
 
   /** 递增序号，丢弃过期的 listDir 结果 */
   private seq = 0;
+  /**
+   * 进过的目录：路径 → 排好序的列表。只在内存里，连接断开、关标签时整个文件区连同它一起扔掉。
+   * Map 的顺序就是用到的先后：用到一次挪到最后，超上限时从头丢
+   */
+  private readonly cache = new Map<string, FileEntry[]>();
+  private cachedEntries = 0;
+  /** 预读的轮次：进目录、做了改动文件的操作时加一，进行中的那一轮看到就停 */
+  private preloadRun = 0;
+  private slowPreloads = 0;
+  private disposed = false;
+  private readonly preload: () => boolean;
+  private readonly preloadDelayMs: number;
+  private readonly now: () => number;
 
-  constructor(private readonly session: SshSession) {}
+  constructor(
+    private readonly session: SshSession,
+    options: FileBrowserOptions = {},
+  ) {
+    this.preload = options.preload ?? (() => false);
+    this.preloadDelayMs = options.preloadDelayMs ?? 300;
+    this.now = options.now ?? (() => Date.now());
+  }
 
   private patch(p: Partial<FileBrowserState>): void {
     this.store.set((s) => ({ ...s, ...p }));
@@ -157,27 +215,50 @@ export class FileBrowser {
 
   /**
    * 进目录。进的是当前目录（刷新）时保留选中（列完去掉已经没有的），也不清掉刚才操作失败的提示：
-   * 删除、上传完都会刷新，提示要留着。
-   * 换了目录时旧目录的行和报错马上清掉：新列表回来之前，旧行配上新目录会拼出不存在的路径
+   * 删除、上传完都会刷新，提示要留着。刷新时列表照常显示，只把 refreshing 置上。
+   * 换了目录时旧目录的选中和报错马上清掉。进过的目录先显示记住的列表，同时向服务器核对一遍，有变化再换上；
+   * 没进过的先清空等新列表：旧行配上新目录会拼出不存在的路径。
+   * 列完当前目录后，趁空闲预读它下面的子文件夹（startPreload）
    */
   async open(path: string): Promise<void> {
     const target = normalizePath(path);
     const seq = ++this.seq;
-    const same = target === this.store.get().cwd;
-    this.patch({
-      cwd: target,
-      loading: true,
-      ...(same ? {} : { entries: [], error: null, selection: emptySelection, opError: null }),
-    });
+    this.stopPreload();
+    const state = this.store.get();
+    if (target === state.cwd) {
+      // 还没列出来过、或者上次列失败了：和第一次进一样等
+      this.patch(!state.loading && !state.error ? { refreshing: true } : { loading: true, refreshing: false });
+    } else {
+      const hit = this.recall(target);
+      this.patch({
+        cwd: target,
+        entries: hit ?? [],
+        loading: !hit,
+        refreshing: !!hit,
+        error: null,
+        selection: emptySelection,
+        opError: null,
+      });
+    }
     try {
       const entries = sortEntries(await this.session.listDir(target));
       if (seq !== this.seq) return;
+      this.remember(target, entries);
       const names = entries.map((e) => e.name);
-      this.patch({ entries, loading: false, error: null, selection: pruneSelection(this.store.get().selection, names) });
+      this.patch({
+        entries,
+        loading: false,
+        refreshing: false,
+        error: null,
+        selection: pruneSelection(this.store.get().selection, names),
+      });
       this.setChildren(target, entries);
+      this.startPreload(target, entries);
     } catch (err) {
       if (seq !== this.seq) return;
-      this.patch({ entries: [], loading: false, error: errorText(err) });
+      // 记住的列表已经不对了（目录删了、没有权限了）：忘掉，换成失败原因
+      this.forget(target);
+      this.patch({ entries: [], loading: false, refreshing: false, error: errorText(err) });
     }
     void this.reveal(target);
   }
@@ -193,10 +274,106 @@ export class FileBrowser {
     if (cwd) void this.open(cwd);
   }
 
-  /** 正开着 dir 就刷新（别处改了这个目录里的文件，比如编辑器存了一个文件） */
+  /** 别处改了 dir 里的文件（比如编辑器存了一个文件）：正开着就刷新，没开着就忘掉记住的列表 */
   refreshIfShowing(dir: string): void {
+    this.changed([dir]);
+  }
+
+  /**
+   * 改动了这些目录里的文件：正开着的刷新；其他的忘掉记住的列表，下次进去重新列，不先显示过时的。
+   * 也停下正在进行的预读，不跟操作抢 SFTP
+   */
+  private changed(dirs: readonly string[]): void {
+    this.stopPreload();
     const { cwd } = this.store.get();
-    if (cwd === normalizePath(dir)) void this.open(cwd);
+    for (const dir of new Set(dirs.map(normalizePath))) {
+      if (dir === cwd) void this.open(dir);
+      else this.forget(dir);
+    }
+  }
+
+  /** 记住的有没有 dir（测试用） */
+  hasCached(dir: string): boolean {
+    return this.cache.has(normalizePath(dir));
+  }
+
+  private remember(dir: string, entries: FileEntry[]): void {
+    this.forget(dir);
+    if (entries.length > CACHE_DIR_ENTRIES_MAX) return;
+    this.cache.set(dir, entries);
+    this.cachedEntries += entries.length;
+    for (const [old, list] of this.cache) {
+      if (old === dir || (this.cache.size <= CACHE_DIRS_MAX && this.cachedEntries <= CACHE_ENTRIES_MAX)) break;
+      this.cache.delete(old);
+      this.cachedEntries -= list.length;
+    }
+  }
+
+  /** 取记住的列表，并挪到最近用到 */
+  private recall(dir: string): FileEntry[] | undefined {
+    const list = this.cache.get(dir);
+    if (list) {
+      this.cache.delete(dir);
+      this.cache.set(dir, list);
+    }
+    return list;
+  }
+
+  private forget(dir: string): void {
+    const list = this.cache.get(dir);
+    if (!list) return;
+    this.cache.delete(dir);
+    this.cachedEntries -= list.length;
+  }
+
+  /** path 和它下面各层都忘掉：文件夹删了、移走了、改了名、连里面一起改了权限 */
+  private forgetTree(path: string): void {
+    const root = normalizePath(path);
+    for (const dir of [...this.cache.keys()]) if (underAny(dir, [root])) this.forget(dir);
+  }
+
+  private stopPreload(): void {
+    this.preloadRun++;
+  }
+
+  /** 进完 dir 后预读它下面的子文件夹：跳过隐藏的、记住了的、系统目录，最多 PRELOAD_MAX 个 */
+  private startPreload(dir: string, entries: readonly FileEntry[]): void {
+    if (this.disposed || !this.preload() || this.slowPreloads >= PRELOAD_SLOW_LIMIT) return;
+    const todo = entries
+      .filter((e) => e.kind === 'dir' && !e.name.startsWith('.'))
+      .map((e) => joinPath(dir, e.name))
+      .filter((p) => !underAny(p, PRELOAD_SKIP) && !this.cache.has(p))
+      .slice(0, PRELOAD_MAX);
+    if (todo.length === 0) return;
+    void this.preloadEach(++this.preloadRun, todo);
+  }
+
+  private async preloadEach(run: number, todo: readonly string[]): Promise<void> {
+    await new Promise((r) => setTimeout(r, this.preloadDelayMs));
+    for (const path of todo) {
+      if (run !== this.preloadRun || !this.idle()) return;
+      if (this.cache.has(path)) continue;
+      const started = this.now();
+      let entries: FileEntry[];
+      try {
+        entries = sortEntries(await this.session.listDir(path));
+      } catch {
+        // 列不了的（没有权限）跳过，点进去时照常报原因
+        continue;
+      }
+      if (run !== this.preloadRun || this.disposed) return;
+      this.remember(path, entries);
+      this.setChildren(path, entries);
+      if (this.now() - started > PRELOAD_SLOW_MS && ++this.slowPreloads >= PRELOAD_SLOW_LIMIT) return;
+    }
+  }
+
+  /** 能接着预读：开关开着、当前目录没在列、没有要等的操作、也没有上传下载 */
+  private idle(): boolean {
+    const s = this.store.get();
+    return (
+      !this.disposed && this.preload() && !s.loading && !s.refreshing && s.busy === null && !transfersStore.get().some(isActive)
+    );
   }
 
   setSelection(selection: Selection): void {
@@ -206,6 +383,12 @@ export class FileBrowser {
   /** 跟着符号链接看它指向什么；看不了返回 null */
   async statTarget(path: string): Promise<FileEntry | null> {
     return this.session.stat(path).catch(() => null);
+  }
+
+  /** dest 里现有的项目（查同名用）：是当前目录、而且列表已和服务器核对过的用列好的，否则去列一次（列不了当作空的） */
+  async existing(dest: string): Promise<FileEntry[]> {
+    const { cwd, entries, loading, refreshing } = this.store.get();
+    return normalizePath(dest) === cwd && !loading && !refreshing ? entries : this.peek(dest);
   }
 
   /** 列一个目录但不进去（拖到某个文件夹上时查有没有同名的）；列不了当作空的 */
@@ -231,10 +414,17 @@ export class FileBrowser {
     if (node.children === null) await this.loadChildren(path);
   }
 
+  /** 树上展开一层：记住了的直接用，否则去列（列到的也记住，点进去时不用等） */
   private async loadChildren(path: string): Promise<void> {
+    const hit = this.recall(path);
+    if (hit) {
+      this.setChildren(path, hit);
+      return;
+    }
     this.patch({ root: updateNode(this.store.get().root, path, (n) => ({ ...n, loading: true })) });
     try {
-      const entries = await this.session.listDir(path);
+      const entries = sortEntries(await this.session.listDir(path));
+      this.remember(path, entries);
       this.setChildren(path, entries);
     } catch {
       // 读不了就当空目录，树上不报错，文件表那边会显示原因
@@ -279,7 +469,7 @@ export class FileBrowser {
     try {
       await run();
       this.patch({ opError: null });
-      this.refreshIfShowing(dir);
+      this.changed([dir]);
       return true;
     } catch (err) {
       this.patch({ opError: errorText(err) });
@@ -313,9 +503,10 @@ export class FileBrowser {
       } catch (err) {
         failed ??= `删除「${entry.name}」失败：${errorText(err)}`;
       }
+      this.forgetTree(joinPath(dir, entry.name));
     }
     this.patch({ busy: null, opError: failed });
-    this.refreshIfShowing(dir);
+    this.changed([dir]);
   }
 
   rename(dir: string, entry: FileEntry, newName: string): Promise<boolean> {
@@ -326,6 +517,8 @@ export class FileBrowser {
       } catch (err) {
         throw new Error(`重命名失败：${errorText(err)}`);
       }
+      this.forgetTree(joinPath(dir, entry.name));
+      this.forgetTree(joinPath(dir, newName));
     });
   }
 
@@ -345,8 +538,12 @@ export class FileBrowser {
     return true;
   }
 
-  /** 连接断开、标签关掉：剪贴板里是这个文件区的就清掉（剪贴板只在同一个连接里有效） */
+  /** 连接断开、标签关掉：停下预读、扔掉记住的目录；剪贴板里是这个文件区的就清掉（剪贴板只在同一个连接里有效） */
   dispose(): void {
+    this.disposed = true;
+    this.stopPreload();
+    this.cache.clear();
+    this.cachedEntries = 0;
     if (fileClipboard.get()?.owner === this) fileClipboard.set(null);
   }
 
@@ -366,12 +563,6 @@ export class FileBrowser {
     }
     const done = await this.moveMany(clip.dir, clip.entries, dest, ask);
     if (done && fileClipboard.get() === clip) fileClipboard.set(null);
-  }
-
-  /** dest 里现有的项目：就是当前目录的话用列好的，否则去列一次（列不了当作空的） */
-  private async existing(dest: string): Promise<FileEntry[]> {
-    const { cwd, entries } = this.store.get();
-    return dest === cwd ? entries : this.peek(dest);
   }
 
   /**
@@ -446,6 +637,8 @@ export class FileBrowser {
     for (const entry of plan.items) {
       const from = joinPath(dir, entry.name);
       const to = joinPath(dest, entry.name);
+      this.forgetTree(from);
+      this.forgetTree(to);
       try {
         const old = plan.replace.get(entry.name);
         if (!old) {
@@ -489,6 +682,7 @@ export class FileBrowser {
       replace = new Set([...plan.replace.keys()].map((name) => joinPath(dest, name)));
     }
     if (items.length === 0) return true;
+    for (const { to } of items) this.forgetTree(to);
     this.patch({ busy: '正在复制…' });
     let failed: string | null = null;
     const asides: string[] = [];
@@ -535,12 +729,15 @@ export class FileBrowser {
     return sortEntries((await this.peek(dir)).filter((e) => e.kind === 'dir'));
   }
 
-  /** 移动、复制完：涉及的目录正开着就刷新；左边树上已经展开过的那一层重新列，新来的、搬走的文件夹跟着变 */
+  /**
+   * 移动、复制完：涉及的目录正开着就刷新，没开着的忘掉记住的列表；
+   * 左边树上已经展开过的那一层重新列，新来的、搬走的文件夹跟着变
+   */
   private refreshAfter(dirs: readonly string[]): void {
     const { cwd, root } = this.store.get();
+    this.changed(dirs);
     for (const dir of new Set(dirs.map(normalizePath))) {
-      if (dir === cwd) this.refresh();
-      else if (findNode(root, dir)?.children) void this.loadChildren(dir);
+      if (dir !== cwd && findNode(root, dir)?.children) void this.loadChildren(dir);
     }
   }
 
@@ -558,7 +755,7 @@ export class FileBrowser {
       } catch (err) {
         // 文件夹建不了，里面的文件也传不了，整批停下
         this.patch({ opError: `无法创建文件夹「${rel}」：${errorText(err)}` });
-        this.refreshIfUnder(dest);
+        this.afterUpload(dest, items);
         return;
       }
     }
@@ -577,10 +774,21 @@ export class FileBrowser {
         if (await this.giveUpIfGone('up', `本机 → ${dest}`, rest)) return;
       }
     }
-    this.refreshIfUnder(dest);
+    this.afterUpload(dest, items);
     // 传进了别的目录（拖到左边树上）：树上那一层已经展开过的话，把新文件夹补上
     const node = findNode(this.store.get().root, dest);
     if (dest !== this.store.get().cwd && node?.children && foldersToCreate(items).length > 0) void this.loadChildren(dest);
+  }
+
+  /**
+   * 上传结束（或中途停下）：传进去的各层目录忘掉记住的列表，正开着的刷新；
+   * 传进的是当前目录下的文件夹（拖到某一行上）时，当前目录里那个文件夹的修改时间也变了，一并刷新
+   */
+  private afterUpload(dest: string, items: readonly UploadItem[]): void {
+    const dirs = [dest, ...items.map(({ path }) => parentPath(joinPath(dest, path)) ?? dest)];
+    const parent = parentPath(normalizePath(dest));
+    if (parent && parent === this.store.get().cwd) dirs.push(parent);
+    this.changed(dirs);
   }
 
   /**
@@ -621,12 +829,6 @@ export class FileBrowser {
       () => false,
       () => true,
     );
-  }
-
-  /** 改动发生在 dir 里：dir 就是当前目录、或者是当前目录下的文件夹（拖到某个文件夹上）时刷新 */
-  private refreshIfUnder(dir: string): void {
-    const { cwd } = this.store.get();
-    if (cwd && (dir === cwd || parentPath(dir) === cwd)) this.refresh();
   }
 
   /** 这个平台能不能下载整个文件夹（网页端不能，浏览器存不了文件夹） */
@@ -718,9 +920,11 @@ export class FileBrowser {
       } catch (err) {
         failed ??= `修改「${entry.name}」的权限失败：${errorText(err)}`;
       }
+      // 连里面一起改的：里面各层记住的权限都不对了
+      if (scope !== 'self') this.forgetTree(joinPath(dir, entry.name));
     }
     this.patch({ busy: null, opError: failed });
-    this.refreshIfShowing(dir);
+    this.changed([dir]);
   }
 
   /** 快速删除：服务器上一条 rm -rf 删掉选中的全部 */
@@ -733,8 +937,9 @@ export class FileBrowser {
     } catch (err) {
       failed = errorText(err);
     }
+    for (const path of removeFastPaths(dir, list)) this.forgetTree(path);
     this.patch({ busy: null, opError: failed });
-    this.refreshIfShowing(dir);
+    this.changed([dir]);
   }
 
   /** 界面上的操作失败了（比如复制到剪贴板），和文件操作失败一样显示在文件表上方 */

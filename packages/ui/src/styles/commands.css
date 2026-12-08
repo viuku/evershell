@@ -6,9 +6,12 @@
   display: flex;
 }
 
-/* 左右两块的最窄宽度和 CommandsPanel.tsx 的 MAIN_MIN、EDITOR_MIN 一致，改一处要两处一起改 */
+/* 左右两块的最窄宽度和 CommandsPanel.tsx 的 MAIN_MIN、EDITOR_MIN 一致，改一处要两处一起改。
+   flex-basis 必须是 0、不能是 auto：auto 按内容算，命令按钮会自动换行，按内容算就是所有按钮排成一行的宽度，
+   命令一多就有上万像素，把编辑器挤到最窄、分隔条怎么拖都不动（2026-12-08 所有者报的）。
+   basis 为 0 时左边只分到编辑器剩下的宽度，窗口窄时先压到 min-width，再压编辑器 */
 .cmds__main {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 200px;
   display: flex;
   flex-direction: column;

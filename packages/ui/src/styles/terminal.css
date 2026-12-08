@@ -183,6 +183,20 @@
   color: #ffffff;
 }
 
+/* 行首放「AI」徽标的那一格（方案 A）：普通行也留着，命令左边对齐 */
+.histmenu__by {
+  display: flex;
+  align-items: center;
+  width: 24px;
+  flex: 0 0 auto;
+}
+
+/* 当前项是强调色底：徽标反过来，白底、强调色字 */
+.histmenu__item--on .ai-badge {
+  background: #ffffff;
+  color: var(--accent);
+}
+
 .histmenu__none {
   padding-left: 8px;
 }

@@ -2,7 +2,7 @@ import type { Store } from '../store';
 import { DEFAULT_ADVANCED, type FolderRecord, type HostsData, type ServerRecord } from '../hosts-store';
 import type { KeyRecord, KeysData } from '../key-library';
 import { DEFAULT_GROUP, type Snippet } from '../snippets-store';
-import { HISTORY_MAX, type HistoryEntry } from '../history-store';
+import { capHistory, type HistoryEntry } from '../history-store';
 import { RECENTS_MAX, type RecentEntry } from '../recents-store';
 import type { SyncCounts } from './model';
 import type { Marks } from './state';
@@ -244,7 +244,7 @@ export function plainCollections(stores: SyncStores, marks: MarksAccess): PlainC
     },
     parse: parseHistory,
     write(changes) {
-      stores.history.set((list) => sortByAtDesc(upsertById(list, changes as Map<string, HistoryEntry | null>), HISTORY_MAX));
+      stores.history.set((list) => capHistory(sortByAtDesc(upsertById(list, changes as Map<string, HistoryEntry | null>), Infinity)));
     },
   };
 

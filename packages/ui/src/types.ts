@@ -524,7 +524,7 @@ export interface AiRequest {
   /** MCP 客户端自报的名字。不可信，只用于显示；平台已清掉控制字符并限长 */
   client: string;
   /**
-   * 工具名：list_servers、run_command、read_terminal、send_input、close_session，
+   * 工具名：list_servers、run_command、read_terminal、list_commands、read_command_output、send_input、close_session，
    * 以及文件工具 read_file、write_file、upload_file、download_file（这四个界面只回 grant 或 error）
    */
   tool: string;

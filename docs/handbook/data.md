@@ -16,10 +16,10 @@
 | 私钥库清单 | `evershell.keys.v1`：名称、类型、长度、公钥指纹，不含机密（`packages/ui/src/core/key-library.ts`，规格 [key-library.md](../specs/key-library.md)） | 数据里 `version: 1` | 按条同步（`key`），`migratedServerKeys` 不同步 |
 | 快捷命令 | `evershell.snippets.v1`（`group` 是分类名；不自动回车的带 `noEnter: true`，没有这项就是自动回车，规格 [command-import.md](../specs/command-import.md)） | 键名里的 v1 | 按条同步（`snippet`），删除由同步账本记墓碑 |
 | 快捷命令的分类 | `evershell.snippet-groups.v1`：分类名的数组，顺序即显示顺序（规格 [command-groups.md](../specs/command-groups.md)） | 键名里的 v1 | 整份一条（`meta` / `snippet-groups`），后写的赢 |
-| 历史命令 | `evershell.history.v1` | 键名里的 v1 | 按条同步（`history`）；挤出 300 条的不算删除，「清空」写水位线 |
+| 历史命令 | `evershell.history.v1`；AI 接入执行的带 `by: 'ai'`（2026-12-08 起，旧版本原样保留、不显示徽标） | 键名里的 v1 | 按条同步（`history`）；用户自己的留 300 条、AI 执行的另留 100 条，挤出去的不算删除，「清空」写水位线 |
 | 最近连接 | `evershell.recents.v1` | 键名里的 v1 | 按服务器 id 同步（`recent`），清空同上 |
 | 终端外观 | `evershell.terminal-appearance.v1`、背景图 `evershell.terminal-bg-image`（data URL；2026-11-23 起选图后先在本机缩到长边 2560、压成 JPEG，不超过约 1 MB，之前存的原图不动） | 键名里的 v1 | 本机偏好，不同步 |
-| 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、`evershell.manager.*`；「AI 接入」里收起的文件夹 `evershell.ai-access.collapsed`；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
+| 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、文件区「预加载子文件夹」`evershell.files.preload`、`evershell.manager.*`；「AI 接入」里收起的文件夹 `evershell.ai-access.collapsed`；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
 | 主机密钥记录 | 桌面端：保险箱条目 `known_hosts`；网页端：`evershell.knownHosts`（`packages/ui/src/core/known-hosts.ts`） | OpenSSH known_hosts 文本格式 | 按行同步（`known-host`） |
 | 一次性改动的标记 | `evershell.migrated.keepalive-15`：已把还是旧默认 30 秒的心跳改成 15 秒（2026-11-24 所有者定，`core/hosts-store.ts` 的 `migrateKeepAliveDefault`） | 无 | 不同步，每台设备各跑一次 |
 | AI 接入的设置（2026-11-27） | `evershell.ai.v1`：总开关 `enabled`、不允许 AI 使用的服务器编号 `denied`、整个不允许的文件夹编号 `deniedFolders`（可选，没有当作空；`packages/ui/src/core/ai-store.ts`，规格 [ai-channel.md](../specs/ai-channel.md#本机数据)）。每台服务器“本次运行已确认”只在内存里，不落盘 | 数据里 `version: 1` | 本机设置，不同步 |
