@@ -267,14 +267,30 @@
   gap: 4px;
 }
 
+/* 三个刻度各对着图里的一条虚线：最大值、三分之二、三分之一 */
 .sidebar__axis {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
+  position: relative;
   height: 56px;
   font-size: 10px;
   color: var(--muted);
-  text-align: right;
+}
+
+.sidebar__axis span {
+  position: absolute;
+  right: 0;
+  line-height: 10px;
+}
+
+.sidebar__axis span:nth-child(1) {
+  top: -4px;
+}
+
+.sidebar__axis span:nth-child(2) {
+  top: 15px;
+}
+
+.sidebar__axis span:nth-child(3) {
+  top: 33px;
 }
 
 .sidebar__bars {
@@ -288,30 +304,31 @@
   height: 42px;
 }
 
+/* 刻度线：一条虚线 */
+.sidebar__dots {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: repeating-linear-gradient(to right, color-mix(in srgb, var(--muted) 40%, transparent) 0 1.5px, transparent 1.5px 4.5px);
+}
+
+/* 装着整排柱子，来新数据时由脚本挪这一层（MonitorSidebar.tsx 的 useSlide） */
+.sidebar__strip {
+  position: absolute;
+  inset: 0;
+}
+
 /*
- * 一格一根（网速是上传、下载两根叠在同一格），从右往左排：--age 是离最新那根隔几格，--slots 是图上几格。
- * 每格宽 (总宽 + 1px) / 格数，减掉 1px 当缝；平移的 100% 是格子自己的宽，再加 1px 正好挪一格。
+ * 一格一根（网速是上传、下载两根叠在同一格），横向位置和宽度由 MonitorSidebar.tsx 按像素给，摆好后不再动。
+ * 这里不能加 transform 的过渡或动画，也不要用百分比的 calc()：macOS 上内存会一直涨，见 docs/handbook/pitfalls.md。
  */
 .sidebar__slot {
   position: absolute;
-  right: 0;
   bottom: 0;
-  width: calc((100% + 1px) / var(--slots) - 1px);
   height: 100%;
   display: flex;
   align-items: flex-end;
-  transform: translateX(calc(var(--age) * (-100% - 1px)));
-  transition: transform 0.3s ease;
-}
-
-.sidebar__slot--new {
-  animation: sidebar-slot-in 0.3s ease;
-}
-
-@keyframes sidebar-slot-in {
-  from {
-    transform: translateX(calc(100% + 1px));
-  }
 }
 
 .sidebar__bar {

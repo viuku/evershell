@@ -181,6 +181,25 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - 改之前先全局搜一遍颜色值，看有没有别的地方也写死了：`grep -rniI --exclude-dir={node_modules,dist,target} "a3a3aa" packages apps`（换成你要改的值）。
 - 验证深色时两组都要看，做法见 [quality.md](quality.md#a-网页版-mock界面改动的主力) 第 4、5 步。
 
+### 左边状态栏的柱状图让主页面的内存一直涨（2026-12-01）
+
+- **症状**：活动监视器里 EverShell 的网页进程（`com.apple.WebKit.WebContent`）放着不动也一直涨。所有者的正式版开着 1 个连接，42 分钟到约 490 MB，67 分钟到约 780 MB，其中九成是 `WebKit Malloc`。
+- **原因**：两处，都出在左边状态栏约 100 根柱子上（网速图、延迟图，当时每 2 秒刷新一次）。
+  1. 每根柱子各用一个 CSS 的 `transform` 过渡滑一格，新来的那根用关键帧动画。macOS 27.2.1 的 WebKit 里，这些过渡占的内存不还回来，强制回收垃圾也只少 2%。这是大头。
+  2. 柱子的位置用 `transform: translateX(calc(var(--age) * …))` 加 `width: calc(… 100% …)`，每次刷新每根都换一次 `--age`，WebKit 为每根重算一遍样式和 `calc()`，也不还内存。去掉过渡之后剩下的慢涨就是它（去掉这两个 `calc()` 能少掉大半）。
+  WebKit 内部为什么不释放没查。柱子高度的过渡、CPU 和内存横条的宽度过渡没有这个问题，进程表、别的文字也没有（分别藏掉试过）。
+- **现在的处理**（`components/sidebar/MonitorSidebar.tsx`、`core/slide.ts`）：柱子摆好后不再动，位置和宽度是按像素算的普通数（每根 2 像素，紧挨着没有缝）；来新数据只挪装着整排柱子的 `.sidebar__strip`，用 `requestAnimationFrame` 改它的 `transform`（像素），时长和曲线跟原来一样。每次刷新只新增、删除各一根柱子，不给别的柱子改样式。`scripts/check-guards.sh` 拦着：`styles/sidebar.css` 里不许再用 `transform` 的过渡或动画。别处如果也是定时刷新、一次动很多元素，同样别用这两种写法。
+- **怎么量**：写一个只有一个 WKWebView 的 Swift 小程序，用自定义协议加载网页版的正式构建加 `?mock`，自动连上假服务器后不操作，用 `footprint -p <进程号>` 看 `WebKit Malloc`（网页进程号是 WKWebView 的 `_webProcessIdentifier`）；窗口要关掉遮挡检测（`_setWindowOcclusionDetectionEnabled:`），不然动画会停。看数之前用 WKProcessPool 的 `_garbageCollectJavaScriptObjectsForTesting` 强制回收一次，不回收的话，还没回收的垃圾会让数字忽高忽低。用内置浏览器（Chromium）量不出这个问题。
+- **量到的**（网页内存 `WebKit Malloc`，1 个连接，模拟数据把刷新加快 4 倍以便看清，相当于真实使用约 1 小时 35 分）：全程一直涨的旧版从 66 涨到 207 MB；藏掉柱状图稳在 40～54 MB；现在的写法稳在 47～59 MB。改之前（每次刷新 2 秒、不加快）8 分钟主页面总占用 717 MB，强制回收后 702 MB。
+- **什么时候能去掉**：WebKit 修好以后，用上面的办法确认再说。
+
+### 半透明的柱子滑动时相邻边缘显出描边、一闪一闪（2026-12-01）
+
+- **症状**：左边状态栏的网速图、延迟图滑动时，柱子之间出现一道道边，停下来又是连成一片。
+- **原因**：柱子是半透明的，整排在半个屏幕像素的位置上时，每根的边缘会被模糊处理，相邻两根的边缘叠在一起变深。给那一层加 `will-change: transform` 没用（同一台机器上截图比过，图一样）。
+- **现在的处理**：滑动时每一帧的位置对齐屏幕的实际像素（`core/slide.ts` 的 `snapToPixel`，Retina 上是半个 CSS 像素）。一格只有 2 像素，所以滑动是每次走半个像素，走四步。
+- 同类的半透明相邻元素移动时，都要先对齐屏幕像素。
+
 ### xterm 搜索：当前这处靠“选中”标，选中色会盖掉高亮（2026-10-23）
 
 - 搜索插件 `@xterm/addon-search` 把找到的地方用装饰（decoration）标黄，`registerDecoration` 在 xterm 6 里算试验接口，终端要开 `allowProposedApi: true`，否则一搜就抛错。

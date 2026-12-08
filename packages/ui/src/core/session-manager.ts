@@ -126,9 +126,12 @@ export interface MonitorState {
   iface: string | null;
 }
 
-export const NET_SAMPLES = 60;
-export const PING_SAMPLES = 40;
-const MONITOR_INTERVAL = 2000;
+// 每秒一根，图上能看多久由图的宽度定（网速图约 85 秒，延迟图约 105 秒，见 components/sidebar/MonitorSidebar.tsx）；
+// 这里存得比图上多一点，图变宽时也够
+export const NET_SAMPLES = 120;
+export const PING_SAMPLES = 120;
+/** 每秒采一次（所有者 2026-12-01 定，原来两秒）；服务器慢时内核会自己放慢 */
+const MONITOR_INTERVAL = 1000;
 
 export class MonitorStore extends Store<MonitorState> {
   constructor() {
