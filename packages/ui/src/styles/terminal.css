@@ -45,11 +45,11 @@
   background-clip: content-box;
 }
 
-/* 命令栏 */
+/* 命令栏。输入框长高时，两边的按钮贴着底边（和最后一行对齐） */
 .cmdbar {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
   padding: 4px 8px;
   background: var(--bar);
@@ -57,14 +57,33 @@
   flex: 0 0 auto;
 }
 
-.cmdbar__input {
+/* 多行输入框，一行时和单行框一样高（22px）；长高由 CommandBar.tsx 的 fitInput 设 height，超出上限出现滚动条。
+   多带一层 .field 才盖得过 base.css 的 textarea.field */
+.field.cmdbar__input {
   flex: 1 1 240px;
+  height: 22px;
+  padding: 2px 7px;
+  line-height: 16px;
+  resize: none;
+}
+
+/* 空的时候：长的占位文字只显示一行，放不下省略，也不出滚动条 */
+.field.cmdbar__input:placeholder-shown {
+  overflow: hidden;
+}
+
+.cmdbar__input::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 输入框右边的一句提示（如「当前会话未连接」），文字颜色用命令页的 .cmds__flash；
-   commands.css 在后面加载，这里多带一层 .cmdbar 才盖得过它的 flex，不然没提示时也会抢输入框的宽度 */
+   commands.css 在后面加载，这里多带一层 .cmdbar 才盖得过它的 flex，不然没提示时也会抢输入框的宽度。
+   行高和按钮一样，贴底边时和按钮的文字对齐 */
 .cmdbar .cmdbar__flash {
   flex: 0 1 auto;
+  line-height: 22px;
   white-space: nowrap;
 }
 
@@ -116,7 +135,7 @@
 
 .cmdbar__bolt--connecting,
 .cmdbar__bolt--connecting:hover:not(:disabled) {
-  color: var(--muted);
+  color: var(--warn);
   background: transparent;
 }
 
@@ -125,6 +144,62 @@
 .cmdbar__bolt--closed:hover:not(:disabled),
 .cmdbar__bolt--error:hover:not(:disabled) {
   color: var(--danger);
+}
+
+/* 命令栏「历史 ▾」弹出的内容（HistoryMenu.tsx）：顶部搜索框、中间可滚动的历史、底部「清空历史…」。
+   宽度固定，边打字边筛时不跟着变；最高约 400px，也不超过按钮上方的空间（Dropdown 设的 --menu-max-h） */
+.menu.histmenu {
+  display: flex;
+  flex-direction: column;
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(400px, var(--menu-max-h, calc(100vh - 8px)));
+}
+
+.histmenu__search {
+  flex: 0 0 auto;
+  margin: 2px 2px 6px;
+}
+
+.histmenu__list {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* 和 .menu__item 一样高；高亮的是当前项（键盘移动、鼠标指着的），不靠 :hover，免得两处同时亮 */
+.histmenu__item {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  color: var(--text);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.histmenu__item--on {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.histmenu__none {
+  padding-left: 8px;
+}
+
+/* 没有历史时只有一行说明，焦点放在菜单本身（好按 Esc 关），不画焦点框 */
+.histmenu--empty:focus {
+  outline: none;
+}
+
+/* 只让中间的列表压缩、滚动 */
+.histmenu .menu__sep {
+  flex: 0 0 auto;
+}
+
+.menu__item.histmenu__clear {
+  flex: 0 0 auto;
+  padding: 0 8px;
 }
 
 /* 终端右上角的搜索框 */

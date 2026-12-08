@@ -6,6 +6,7 @@ import {
   type AiReply,
   type AiRequest,
   type ConnectOptions,
+  type CopyItem,
   type DownloadDirResult,
   type FileEntry,
   type HostKeyInfo,
@@ -553,6 +554,19 @@ class MockSession implements SshSession {
     this.alive();
     await delay(150);
     for (const p of paths) this.fs.remove(p);
+  }
+
+  /** 和真后端一样：目标已存在时停下报错，一项失败后面的不再复制。等一会儿，好看到「正在复制…」 */
+  async copy(items: CopyItem[]): Promise<void> {
+    this.alive();
+    await this.roundTrip(600);
+    for (const { from, to } of items) {
+      try {
+        this.fs.copy(from, to);
+      } catch (err) {
+        throw new Error(`复制「${basename(from)}」失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   async downloadDir(remotePath: string, onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<DownloadDirResult> {

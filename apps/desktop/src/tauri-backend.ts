@@ -2,6 +2,7 @@ import { HostKeyError } from '@evershell/ui';
 import type {
   AiWindowHost,
   ConnectOptions,
+  CopyItem,
   DownloadDirResult,
   EditorWindowHost,
   FileEntry,
@@ -275,6 +276,10 @@ class TauriSession implements SshSession {
 
   removeFast(paths: string[]): Promise<void> {
     return call('ssh_remove_fast', { id: this.id, paths });
+  }
+
+  copy(items: CopyItem[]): Promise<void> {
+    return call('ssh_copy', { id: this.id, items });
   }
 
   private enqueue(op: () => Promise<unknown>): void {

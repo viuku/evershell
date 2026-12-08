@@ -2,6 +2,7 @@ import init, { WebSession } from '@evershell/ssh-wasm';
 import { browserDownload, HostKeyError } from '@evershell/ui';
 import type {
   ConnectOptions,
+  CopyItem,
   FileEntry,
   HostKeyProblem,
   KeyboardInteractiveRequest,
@@ -103,6 +104,15 @@ class WasmSession implements SshSession {
 
   removeFast(paths: string[]): Promise<void> {
     return this.inner.removeFast(paths).catch(rethrow);
+  }
+
+  copy(items: CopyItem[]): Promise<void> {
+    return this.inner
+      .copy(
+        items.map((i) => i.from),
+        items.map((i) => i.to),
+      )
+      .catch(rethrow);
   }
 
   stat(path: string): Promise<FileEntry> {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { duplicateSessionLabel, tabKeyAction } from '../platform';
+import { duplicateSessionLabel, fileKeyAction, fileKeyLabels, isImeKey, isMac, tabKeyAction } from '../platform';
 
 const press = (key: string, mods: Partial<{ meta: boolean; ctrl: boolean; alt: boolean; shift: boolean }> = {}, code?: string) => ({
   key,
@@ -51,5 +51,38 @@ describe('切标签、复制会话的快捷键', () => {
   it('按键文字', () => {
     expect(duplicateSessionLabel(true)).toBe('⇧⌘D');
     expect(duplicateSessionLabel(false)).toBe('Ctrl+Shift+D');
+  });
+});
+
+describe('输入法的按键不当成回车', () => {
+  it('正在选字时按的键是给输入法的', () => {
+    expect(isImeKey({ isComposing: true, keyCode: 229 })).toBe(true);
+    expect(isImeKey({ isComposing: true, keyCode: 13 })).toBe(true);
+  });
+
+  it('Safari / WKWebView 先结束选字再发按键：isComposing 已是 false，但 keyCode 是 229', () => {
+    expect(isImeKey({ isComposing: false, keyCode: 229 })).toBe(true);
+  });
+
+  it('没开输入法时的回车照常', () => {
+    expect(isImeKey({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+});
+
+describe('文件区的剪切、复制、粘贴', () => {
+  // 跑测试的这台是什么系统就按什么系统的键：Mac ⌘，其他系统 Ctrl
+  const mod = isMac ? { meta: true } : { ctrl: true };
+
+  it('⌘X / ⌘C / ⌘V（其他系统 Ctrl+X / C / V），菜单上的文字对得上', () => {
+    expect(fileKeyAction(press('x', mod, 'KeyX'))).toBe('cut');
+    expect(fileKeyAction(press('c', mod, 'KeyC'))).toBe('copy');
+    expect(fileKeyAction(press('v', mod, 'KeyV'))).toBe('paste');
+    expect(fileKeyLabels.copy).toBe(isMac ? '⌘C' : 'Ctrl+C');
+  });
+
+  it('和复制路径（⌥⌘C / Ctrl+Shift+C）不冲突', () => {
+    const copyPath = isMac ? press('ç', { meta: true, alt: true }, 'KeyC') : press('C', { ctrl: true, shift: true }, 'KeyC');
+    expect(fileKeyAction(copyPath)).toBe('copyPath');
+    expect(fileKeyAction(press('c', {}, 'KeyC'))).toBeNull();
   });
 });

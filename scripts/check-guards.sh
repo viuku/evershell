@@ -35,6 +35,10 @@ rule "组件里写死了 ⌘（守则 3：用 core/platform.ts 的 shortcutLabel
 rule "styles/sidebar.css 里用了 transform 的过渡或动画（改用脚本挪，见 core/slide.ts 和 pitfalls.md「左边状态栏的柱状图」）" \
   grep -n -E '^ *(transition(-property)?: *[^;]*(transform|all)|animation(-name)?:|@keyframes)' packages/ui/src/styles/sidebar.css
 
+# 坑：中文输入法用回车上屏时，按回车就触发动作的地方不能把它当成回车（pitfalls.md「中文输入法用回车上屏，会被当成回车」）
+rule "组件里判断回车前没先判断输入法（同一行或前两行加 isImeKey(e.nativeEvent)，见 core/platform.ts）" \
+  sh -c "find packages/ui/src/components -name '*.tsx' -o -name '*.ts' | xargs awk 'FNR == 1 { p1 = \"\"; p2 = \"\" } /key [!=]== .Enter./ && !(/isImeKey/ || p1 ~ /isImeKey/ || p2 ~ /isImeKey/) { print FILENAME \":\" FNR \": \" \$0 } { p2 = p1; p1 = \$0 }'"
+
 # 坑：内核起后台任务要用 crate::spawn，否则 WASM 跑不起来
 rule "内核里直接起了 tokio / 系统线程（用 crate::spawn，见 pitfalls.md）" \
   sh -c "grep -rn -E 'tokio::spawn|thread::spawn' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src | grep -v 'crates/ssh-core/src/lib.rs:.*tokio::spawn(fut)'"

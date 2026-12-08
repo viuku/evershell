@@ -635,6 +635,21 @@ pub async fn ssh_remove_fast(state: State<'_, SessionManager>, id: String, paths
     conn.remove_fast(&paths).await.map_err(|e| e.to_string())
 }
 
+/// 复制的一项：源和目标都是服务器上的绝对路径，目标是复制出来的那一项自己的路径
+#[derive(Deserialize)]
+pub struct CopyItem {
+    from: String,
+    to: String,
+}
+
+/// 复制：服务器上执行 cp -R -P -p（脚本在内核里拼，路径加引号），目标已存在时停下报错、不覆盖
+#[tauri::command]
+pub async fn ssh_copy(state: State<'_, SessionManager>, id: String, items: Vec<CopyItem>) -> Result<(), String> {
+    let conn = state.connection(&id).map_err(|e| e.to_string())?;
+    let pairs: Vec<(String, String)> = items.into_iter().map(|i| (i.from, i.to)).collect();
+    conn.copy(&pairs).await.map_err(|e| e.to_string())
+}
+
 /// 把前端生成的文件（如导出的连接）存进"下载"目录，重名时自动加序号，返回保存路径。
 /// WKWebView 不处理 `<a download>`，所以桌面端走这里。
 #[tauri::command]

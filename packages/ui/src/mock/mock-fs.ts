@@ -168,6 +168,11 @@ export function createMockRoot(): MockDir {
   });
 }
 
+function cloneNode(node: MockNode): MockNode {
+  if (node.kind !== 'dir') return { ...node };
+  return { ...node, children: new Map([...node.children].map(([name, child]) => [name, cloneNode(child)])) };
+}
+
 export class MockFs {
   readonly root: MockDir;
 
@@ -236,9 +241,20 @@ export class MockFs {
     const node = src.children.get(basename(from));
     if (!node) throw new Error(`没有这个文件：${basename(from)}`);
     const dst = this.dirOf(parentPath(to) ?? '/');
-    if (dst.children.has(basename(to))) throw new Error(`已存在：${basename(to)}`);
+    // 和真服务器（SFTP v3 的 rename）一样：目标已存在时失败，不覆盖
+    if (dst.children.has(basename(to))) throw new Error('目标已存在或权限不足');
     src.children.delete(basename(from));
     dst.children.set(basename(to), node);
+  }
+
+  /** 复制（cp -R -P -p）：权限、修改时间照旧，文件夹连同里面的内容；目标已存在时报错 */
+  copy(from: string, to: string): void {
+    const node = this.resolve(from);
+    if (!node) throw new Error(`cp: ${from}: No such file or directory`);
+    if (this.resolve(to)) throw new Error('目标位置已存在同名项目');
+    const parent = this.dirOf(parentPath(to) ?? '/');
+    parent.children.set(basename(to), cloneNode(node));
+    parent.mtime = Math.floor(Date.now() / 1000);
   }
 
   /** 上传：已有的文件保留权限和所有者（和真服务器上的上传一样）；content 是文本内容，二进制给 null */

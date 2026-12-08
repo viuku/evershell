@@ -11,6 +11,7 @@ import {
   liveKeys,
   type KeyLibrary,
 } from '../../core/key-library';
+import { isImeKey } from '../../core/platform';
 import { useStore } from '../../core/store';
 import type { LocalTextFile } from '../../types';
 import { KeyPicker, useDialogs } from '../common/Dialogs';
@@ -77,7 +78,7 @@ export function KeyLibraryDialog({ library, selectedId, pickFile, onPick, onClos
 
   // ↑↓ 换选中的，回车选用
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Enter' && current) {
+    if (e.key === 'Enter' && current && !isImeKey(e.nativeEvent)) {
       e.preventDefault();
       onPick(current.id);
       return;

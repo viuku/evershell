@@ -14,6 +14,7 @@ import {
 } from '../../core/ai-setup';
 import { aiLogStore, aiSettingsStore, clearAiLog, type AiLogEntry } from '../../core/ai-store';
 import { hostsStore } from '../../core/hosts-store';
+import { isImeKey } from '../../core/platform';
 import { useStore } from '../../core/store';
 import { useDialogs } from '../common/Dialogs';
 import { DisclosureIcon, FolderFillIcon, ServerIcon } from '../common/Icons';
@@ -318,7 +319,7 @@ function LogRow({ entry, open, onToggle }: { entry: AiLogEntry; open: boolean; o
     onToggle();
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+    if (e.target !== e.currentTarget || isImeKey(e.nativeEvent) || (e.key !== 'Enter' && e.key !== ' ')) return;
     e.preventDefault();
     onToggle();
   };

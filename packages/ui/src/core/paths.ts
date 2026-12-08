@@ -40,6 +40,13 @@ export function ancestors(path: string): string[] {
   return out;
 }
 
+/** path 是不是 dir 本身、或者在 dir 里面（按整段比：/srv/app2 不在 /srv/app 里） */
+export function isSameOrInside(path: string, dir: string): boolean {
+  const p = normalizePath(path);
+  const d = normalizePath(dir);
+  return p === d || d === '/' || p.startsWith(`${d}/`);
+}
+
 /** 文件名合法性：不能为空、不能含 /，不能是 . 或 .. */
 export function isValidName(name: string): boolean {
   return name !== '' && name !== '.' && name !== '..' && !name.includes('/');

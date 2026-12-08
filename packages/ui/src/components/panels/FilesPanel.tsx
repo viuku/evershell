@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { chmodTargets, removeFastCommand, renameTarget, type FileBrowser, type TreeNode } from '../../core/file-browser';
+import { blockedReason, dragLabel, fileClipboard, itemsText, type ClashChoice } from '../../core/file-clipboard';
 import { formatBytesLong, formatMtime } from '../../core/format';
-import { isValidName, joinPath } from '../../core/paths';
-import { fileKeyAction, fileKeyLabels, isMac, isSelectAllKey, isToggleSelect, type FileKeyAction } from '../../core/platform';
+import { basename, isValidName, joinPath } from '../../core/paths';
+import { fileKeyAction, fileKeyLabels, isImeKey, isMac, isSelectAllKey, isToggleSelect, type FileKeyAction } from '../../core/platform';
 import { EDIT_MAX_BYTES } from '../../core/remote-edit';
 import {
   clickSelect,
@@ -17,7 +18,7 @@ import {
   type Selection,
 } from '../../core/selection';
 import type { SessionInfo } from '../../core/session-manager';
-import { useMaybeStore } from '../../core/store';
+import { useMaybeStore, useStore } from '../../core/store';
 import {
   findClashes,
   hasFiles,
@@ -31,9 +32,11 @@ import {
 import type { FileEntry } from '../../types';
 import { useDialogs } from '../common/Dialogs';
 import { useRemoteEdit } from '../editor/remote-edit-context';
+import { MoveDialog } from './MoveDialog';
 import { PermissionsDialog } from './PermissionsDialog';
 import { TransfersButton } from './TransfersButton';
 import { useDragSelect } from './use-drag-select';
+import { ghostPosition, useMoveDrag } from './use-move-drag';
 import { CloseIcon, DisclosureIcon, FileIcon, FolderFillIcon, MoreIcon, NewFolderIcon, RefreshIcon, UpIcon, UploadIcon } from '../common/Icons';
 import { ContextMenu, type ContextMenuState, type MenuItem } from '../common/Menu';
 
@@ -125,6 +128,12 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   const [drop, setDrop] = useState<DropTarget | null>(null);
   /** 文件权限对话框开着时，改的是哪个目录里的哪几项 */
   const [permFor, setPermFor] = useState<{ dir: string; list: readonly FileEntry[] } | null>(null);
+  /** 「移动到…」对话框开着时，移动的是哪个目录里的哪几项 */
+  const [moveFor, setMoveFor] = useState<{ dir: string; list: readonly FileEntry[] } | null>(null);
+  /** 在已选中的行上按住拖动：把选中的项目拖到文件夹上移动 */
+  const moveDrag = useMoveDrag();
+  /** 剪切、复制的项目（全应用一份，core/file-clipboard.ts） */
+  const clip = useStore(fileClipboard);
   /** 点「上传」时的目录：文件选择框开着时目录可能换了（跟随终端目录），仍传到点的时候那个目录 */
   const uploadDir = useRef<string | null>(null);
   /** 上一次列出来的行。换目录后新列表回来前先照旧显示（不能操作），超过 LOADING_DELAY_MS 才换成“正在载入” */
@@ -174,6 +183,9 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   const names = state.entries.map((e) => e.name);
   const picked = state.entries.filter((e) => state.selection.ids.has(e.name));
   const focusIndex = focusName === null ? -1 : names.indexOf(focusName);
+  /** 剪切了、还没粘贴的项目在这个目录里：这些行变淡 */
+  const cutNames = clip?.mode === 'cut' && clip.owner === files && clip.dir === cwd ? new Set(clip.entries.map((e) => e.name)) : null;
+  const moveTarget = moveDrag.drag?.target ?? null;
   // 处理事件时用最新的目录和选中，不用画这一帧时的。换目录时旧行马上清空（core/file-browser.ts 的 open），
   // 所以这两样总是对得上；操作从发起时起就用这一份，确认框和执行的是同一个目录
   const current = () => files.selectedEntries();
@@ -302,6 +314,34 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
     }
   };
 
+  /** 移动、复制到的文件夹里有同名项目：和上传一样问覆盖还是跳过，正文由 core/file-clipboard.ts 拼好 */
+  const askClash = (message: string) =>
+    dialogs.choose({
+      title: '存在同名项目',
+      message,
+      actions: [
+        { id: 'cancel', label: '取消' },
+        { id: 'overwrite', label: '覆盖', tone: 'danger' },
+        { id: 'skip', label: '跳过', tone: 'primary' },
+      ],
+      cancel: 'cancel',
+      aside: 'cancel',
+    }) as Promise<ClashChoice>;
+
+  const paste = (dest: string) => {
+    if (files.canPaste(dest)) void files.paste(dest, askClash);
+  };
+
+  /** 拖到文件夹上松开：先确认（设计稿方案 A），再移动 */
+  const dropMove = async (dir: string, list: readonly FileEntry[], dest: string) => {
+    const ok = await dialogs.confirm({
+      title: '移动项目',
+      message: `确定要将${itemsText(list)}移动到「${basename(dest)}」吗？`,
+      okText: '移动',
+    });
+    if (ok) await files.moveMany(dir, list, dest, askClash);
+  };
+
   /** 上传到 dest：有同名的先问覆盖还是跳过 */
   const uploadTo = async (dest: string, got: PickedUploads) => {
     const bad = got.unreadable;
@@ -343,8 +383,11 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   };
 
   const L = fileKeyLabels;
-  /** 右键菜单，照 FinalShell 的顺序；dir、list 是右键时的目录和选中的项（点在空白处时为空） */
-  const contextItems = (dir: string, list: readonly FileEntry[]): MenuItem[] => {
+  /**
+   * 右键菜单，照 FinalShell 的顺序；dir、list 是右键时的目录和选中的项（点在空白处时为空）。
+   * pasteDir 是「粘贴」放到哪：右键点在文件夹那一行上时是那个文件夹，其余是当前目录
+   */
+  const contextItems = (dir: string, list: readonly FileEntry[], pasteDir: string = dir): MenuItem[] => {
     const one = list.length === 1 ? list[0] : undefined;
     return [
       { label: '刷新', hint: L.refresh, onSelect: () => files.refresh() },
@@ -370,6 +413,11 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
           { label: '文件…', onSelect: () => void newFile(dir) },
         ],
       },
+      { type: 'separator' },
+      { label: '剪切', hint: L.cut, disabled: list.length === 0, onSelect: () => files.clip('cut', dir, list) },
+      { label: '复制', hint: L.copy, disabled: list.length === 0, onSelect: () => files.clip('copy', dir, list) },
+      { label: '粘贴', hint: L.paste, disabled: !files.canPaste(pasteDir), onSelect: () => paste(pasteDir) },
+      { label: '移动到…', disabled: list.length === 0, onSelect: () => setMoveFor({ dir, list }) },
       { type: 'separator' },
       { label: '重命名…', hint: L.rename, disabled: !one, onSelect: () => one && void rename(dir, one) },
       { label: '删除…', hint: L.delete, danger: true, disabled: list.length === 0, onSelect: () => void remove(dir, list) },
@@ -426,13 +474,20 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
         pathRef.current?.focus();
         pathRef.current?.select();
         break;
+      case 'cut':
+      case 'copy':
+        files.clip(action, dir, list);
+        break;
+      case 'paste':
+        paste(dir);
+        break;
     }
   };
 
   // 文件列表的键盘操作：方向键移动（按住 Shift 连选），Home / End，全选，Esc 取消，直接打字跳到那个名字；
   // 其余快捷键见 core/platform.ts 的 fileKeyAction
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
+    if (e.target !== e.currentTarget || isImeKey(e.nativeEvent)) return;
     const sel = files.store.get().selection;
     const all = order();
     const action = fileKeyAction(e);
@@ -451,6 +506,9 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
     } else if (isSelectAllKey(e)) {
       e.preventDefault();
       setSel(selectAll(sel, all));
+    } else if (e.key === 'Escape' && bare && files.cancelCut()) {
+      // 先取消剪切（被剪切的行恢复原样），再按一次才取消选择
+      e.preventDefault();
     } else if (e.key === 'Escape' && sel.ids.size > 0) {
       e.preventDefault();
       setSel(emptySelection);
@@ -515,7 +573,7 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
           depth={0}
           cwd={cwd}
           files={files}
-          dropPath={drop?.where === 'tree' ? drop.path : null}
+          dropPath={drop?.where === 'tree' ? drop.path : moveTarget?.where === 'tree' ? moveTarget.path : null}
           onDragOverPath={(path) => dragOver({ path, where: 'tree' })}
           onDropPath={dropOn}
         />
@@ -538,6 +596,7 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
             onChange={(e) => setPathDraft(e.target.value)}
             onBlur={() => setPathDraft(null)}
             onKeyDown={(e) => {
+              if (isImeKey(e.nativeEvent)) return;
               if (e.key === 'Enter' && pathDraft) {
                 void files.open(pathDraft.trim() || '/');
                 setPathDraft(null);
@@ -644,7 +703,8 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
                   const path = joinPath(cwd, f.name);
                   const loading = opening.has(path);
                   const progress = opening.get(path) ?? null;
-                  const isDropTarget = drop?.where === 'row' && drop.path === path;
+                  const isDropTarget =
+                    (drop?.where === 'row' && drop.path === path) || (moveTarget?.where === 'row' && moveTarget.path === path);
                   return (
                     // 行不接收焦点，键盘操作由外层列表接管
                     <div
@@ -652,13 +712,27 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
                       id={`${rowId}-${i}`}
                       data-row={f.name}
                       role="option"
-                      className={`grid-row files__cols files__row${on ? ' grid-row--on' : ''}${isDropTarget ? ' files__row--drop' : ''}`}
+                      className={`grid-row files__cols files__row${on ? ' grid-row--on' : ''}${isDropTarget ? ' files__row--drop' : ''}${cutNames?.has(f.name) ? ' files__row--cut' : ''}`}
+                      data-move-target={f.kind === 'dir' ? path : undefined}
+                      data-move-where="row"
                       aria-busy={loading || undefined}
                       aria-selected={on}
                       onMouseDown={(e) => {
                         // Mac 上 Ctrl+单击是右键，交给 onContextMenu
                         if (e.button !== 0 || (isMac && e.ctrlKey)) return;
                         const mods = { toggle: isToggleSelect(e), range: e.shiftKey };
+                        // 在已选中的行上按住：拖动是把选中的项目移到文件夹上（设计稿方案 A）；没拖动就松开，照单击处理
+                        if (!mods.toggle && !mods.range && files.store.get().selection.ids.has(f.name)) {
+                          const dir = here();
+                          const list = current();
+                          moveDrag.start(e, {
+                            label: dragLabel(list),
+                            canDrop: (dest) => blockedReason('cut', dir, list, dest) === null,
+                            onDrop: (dest) => void dropMove(dir, list, dest),
+                            onClick: () => setSel(clickSelect(files.store.get().selection, order(), f.name, mods)),
+                          });
+                          return;
+                        }
                         const next = clickSelect(files.store.get().selection, order(), f.name, mods);
                         setSel(next);
                         // 按住加选键单击、取消了这一项时不开始拖动
@@ -671,7 +745,7 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
                       onContextMenu={(e) => {
                         e.stopPropagation();
                         setSel(contextSelect(files.store.get().selection, f.name));
-                        openMenu(e, contextItems(here(), current()));
+                        openMenu(e, contextItems(here(), current(), f.kind === 'dir' ? joinPath(here(), f.name) : here()));
                       }}
                       onDragOver={f.kind === 'dir' ? dragOver({ path, where: 'row' }) : undefined}
                       onDrop={f.kind === 'dir' ? dropOn(path) : undefined}
@@ -719,6 +793,25 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
             void files.chmodMany(dir, list, mode, scope);
           }}
         />
+      )}
+      {moveFor && (
+        <MoveDialog
+          files={files}
+          dir={moveFor.dir}
+          list={moveFor.list}
+          onCancel={() => setMoveFor(null)}
+          onMove={(target) => {
+            const { dir, list } = moveFor;
+            setMoveFor(null);
+            void files.moveMany(dir, list, target, askClash);
+          }}
+        />
+      )}
+      {moveDrag.drag && (
+        // 拖动时跟着指针的「名称 等 N 项」
+        <div ref={moveDrag.ghostRef} className="files__drag-ghost" style={ghostPosition(moveDrag.drag.x, moveDrag.drag.y)} aria-hidden="true">
+          {moveDrag.drag.label}
+        </div>
       )}
       {menu && (
         <ContextMenu
@@ -781,6 +874,8 @@ function TreeRow({ node, depth, cwd, files, dropPath, onDragOverPath, onDropPath
       <div
         className={`tree__row${on ? ' tree__row--on' : ''}${dropPath === node.path ? ' tree__row--drop' : ''}`}
         style={{ paddingLeft: 4 + depth * 14 }}
+        data-move-target={node.path}
+        data-move-where="tree"
         onDragOver={onDragOverPath(node.path)}
         onDrop={onDropPath(node.path)}
       >

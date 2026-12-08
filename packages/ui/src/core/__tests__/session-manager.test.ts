@@ -555,3 +555,35 @@ describe('SessionManager 二次验证、私钥 + 密码、高级设置', () => {
     expect(t.info(quick).termType).toBe('xterm-256color');
   });
 });
+
+describe('SessionManager 终端内容', () => {
+  it('clear 之后之前的内容留在回滚区；全屏程序开着时标记出来，不能清空；清空终端内容只留光标那一行', async () => {
+    const t = setup(() => 'ok');
+    const id = t.open();
+    await settle();
+    const term = t.term(id);
+    const all = () => {
+      const buf = term.buffer.active;
+      return Array.from({ length: buf.length }, (_, i) => buf.getLine(i)?.translateToString(true).trimEnd() ?? '').filter(Boolean);
+    };
+    await feed(term, '$ ls\r\nREADME\r\n$ clear\r\n\x1b[H\x1b[2J\x1b[3J$ ');
+    expect(all()).toEqual(['$ ls', 'README', '$ clear', '$']);
+
+    expect(t.info(id).altScreen).toBe(false);
+    await feed(term, '\x1b[?1049hhtop');
+    expect(t.info(id).altScreen).toBe(true);
+    expect(t.manager.clearTerminal(id)).toBe(false);
+    await feed(term, '\x1b[?1049l');
+    expect(t.info(id).altScreen).toBe(false);
+
+    expect(t.manager.clearTerminal(id)).toBe(true);
+    expect(all()).toEqual(['$']);
+  });
+
+  it('终端还没显示出来时不粘贴', async () => {
+    const t = setup(() => 'ok');
+    const id = t.open();
+    await settle();
+    expect(t.manager.paste(id, 'ls')).toBe(false);
+  });
+});

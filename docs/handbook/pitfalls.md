@@ -219,6 +219,13 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **现在的处理**：界面自己画提示。`packages/ui/src/components/common/Tooltip.tsx` 的 `TooltipLayer` 挂在 `App.tsx` 根上，鼠标停在带 `data-tip` 的元素上半秒就在下方显示。`app.css` 给 `[data-tip]:disabled` 设了不接收鼠标，鼠标落到外层，提示层再按坐标找回灰掉的按钮。
 - 还在用 `title` 的地方（命令栏、文件区等）还没换，所有者提出来再换。
 
+### 中文输入法用回车上屏，会被当成回车（2026-12-08）
+
+- **症状**：用中文输入法打英文字母，按回车本想让字母上屏，命令栏却把命令直接发了出去（所有者 2026-11-30 反馈）。
+- **原因**：按回车就触发动作的地方只看了 `e.key === 'Enter'`。选字时按的回车是给输入法的。Chrome、Firefox 里这时 `isComposing` 是 true；但据 WebKit 的已知行为，Safari / WKWebView 先结束选字、再发这个回车，那时 `isComposing` 已经是 false，只有 `keyCode` 是 229（输入法处理过的按键）。Mac 版用的 WKWebView 具体怎么发没在真输入法上量过。
+- **处理**：`packages/ui/src/core/platform.ts` 的 `isImeKey` 两样都看，组件里判断回车前先调它（React 事件传 `e.nativeEvent`）。`scripts/check-guards.sh` 会查组件里判断回车的行，同一行或前两行没有 `isImeKey` 就报错。
+- **表单不用管**：回车提交表单是浏览器在 keypress 里做的，输入法处理过的按键不发 keypress，选字时不会提交。这一点也是按浏览器的实现推断，没在 Mac 上用真输入法试过。
+
 ### 应用里的“外观”设置会盖过系统
 
 界面深浅色存在本地存储的 `evershell.appearance-mode`（跟随系统 / 浅色 / 深色，存的是 JSON 字符串）。用浏览器的深浅色模拟验证时要保证它是“跟随系统”，否则模拟不起作用；验证时手动改过就改回去。怎么查、怎么改见 [quality.md](quality.md#a-网页版-mock界面改动的主力) 第 3 步。

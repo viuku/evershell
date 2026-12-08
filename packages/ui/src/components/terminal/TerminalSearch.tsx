@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isImeKey } from '../../core/platform';
 import type { FindResults, SessionManager } from '../../core/session-manager';
 import { ChevronDownIcon, ChevronUpIcon, CloseIcon } from '../common/Icons';
 
@@ -54,6 +55,7 @@ export function TerminalSearch({ manager, sessionId, focusSeq, onClose }: Props)
         spellCheck={false}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
+          if (isImeKey(e.nativeEvent)) return;
           if (e.key === 'Enter') {
             e.preventDefault();
             step(e.shiftKey ? 'prev' : 'next');

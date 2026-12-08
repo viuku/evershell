@@ -18,7 +18,7 @@ import {
   type ServerRecord,
 } from '../../core/hosts-store';
 import { exportConnections } from '../../core/importers/export';
-import { dragRegion, isDeleteSelectedKey, isSelectAllKey, isToggleSelect } from '../../core/platform';
+import { dragRegion, isDeleteSelectedKey, isImeKey, isSelectAllKey, isToggleSelect } from '../../core/platform';
 import {
   clickSelect,
   contextSelect,
@@ -287,7 +287,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
       toggleFolder(focusFolder.id);
     } else if (e.key === 'ArrowLeft' && focusFolder && open[focusFolder.id]) {
       toggleFolder(focusFolder.id);
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !isImeKey(e.nativeEvent)) {
       connect(connectable);
     } else if (isSelectAllKey(e)) {
       e.preventDefault();

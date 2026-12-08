@@ -296,9 +296,10 @@ impl Sftp {
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.raw.rename(from, to).await.map_err(|e| match e {
-            // SFTP v3 的 rename 在目标已存在时失败，OpenSSH 返回的是笼统的 Failure
+            // SFTP v3 的 rename 在目标已存在时失败，OpenSSH 返回的是笼统的 Failure。
+            // 重命名、移动都走这里，前面的「重命名失败」「移动失败」由界面加
             SftpError::Status(s) if s.status_code == StatusCode::Failure => {
-                Error::Sftp("重命名失败：目标已存在或权限不足".into())
+                Error::Sftp("目标已存在或权限不足".into())
             }
             e => sftp_err(e),
         })?;

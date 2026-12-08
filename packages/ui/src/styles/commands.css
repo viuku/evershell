@@ -6,9 +6,10 @@
   display: flex;
 }
 
+/* 左右两块的最窄宽度和 CommandsPanel.tsx 的 MAIN_MIN、EDITOR_MIN 一致，改一处要两处一起改 */
 .cmds__main {
   flex: 1 1 auto;
-  min-width: 240px;
+  min-width: 200px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -226,8 +227,10 @@
   margin-left: auto;
 }
 
+/* 放得下「当前会话」「全部会话」就够，不允许被挤窄（所有者 2026-12-08：再窄一点） */
 .cmds__target {
-  width: 96px;
+  flex: 0 0 auto;
+  width: 80px;
 }
 
 .cmds__send {
@@ -258,12 +261,23 @@
   background: var(--accent);
 }
 
+/* 整块不够宽、拖不动时 */
+.cmds__split--stuck {
+  cursor: default;
+}
+
+.cmds__split--stuck span,
+.cmds__split--stuck:hover span {
+  background: var(--muted);
+  opacity: 0.35;
+}
+
 /* ---------- 命令编辑器 ---------- */
 
 /* 宽度写在 flex-basis 上（拖分隔条调）；窗口窄时可以被挤窄 */
 .cmds__editor {
   flex: 0 1 330px;
-  min-width: 200px;
+  min-width: 256px;
   display: flex;
   flex-direction: column;
   gap: 6px;

@@ -299,6 +299,76 @@
   box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.85);
 }
 
+/* 剪切了、还没粘贴的行变淡，粘贴或取消（Esc）后恢复 */
+.files__row--cut {
+  opacity: 0.5;
+}
+
+/* 在选中的行上按住拖动去移动：指针旁写「名称 等 N 项」（设计稿方案 A） */
+.files__drag-ghost {
+  position: fixed;
+  z-index: 1000;
+  max-width: 280px;
+  height: 20px;
+  padding: 0 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bar);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* 「移动到…」对话框：路径输入框下面列出文件夹，单击选、双击进去 */
+.move__list {
+  height: 156px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--content);
+}
+
+.move__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+.move__row svg {
+  flex: 0 0 auto;
+}
+
+.move__row:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.move__row--on,
+.move__row--on:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.move__row:disabled {
+  opacity: 0.45;
+}
+
+.move__empty {
+  padding: 4px 8px;
+}
+
 .files__name {
   display: flex;
   align-items: center;

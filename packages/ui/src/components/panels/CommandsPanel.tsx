@@ -51,9 +51,13 @@ type Editing =
 
 /** 发送结果的提示停留多久 */
 const FLASH_MS = 2000;
-/** 拖分隔条时左边至少留这么宽 */
-const MAIN_MIN = 260;
-const EDITOR_MIN = 200;
+/**
+ * 左右两块最窄多宽，和 styles/commands.css 里 .cmds__main、.cmds__editor 的 min-width 一致：
+ * 都按各自最底下一行（「发送到」、下拉框、「发送」……）不换行、不挤压算的（所有者 2026-12-08 选的方案 C）。
+ * 窗口窄时先压左边，压到最窄再压编辑器
+ */
+const MAIN_MIN = 200;
+const EDITOR_MIN = 256;
 
 /** 底栏「命令」页，照 FinalShell：左边分类和快捷命令，单击就发送；右边命令编辑器，能写多行 */
 export function CommandsPanel({ manager, session, backend }: Props) {
@@ -360,7 +364,21 @@ function TargetSelect({ id, value, onChange }: { id: string; value: SendTarget; 
 /** 左右两块中间的分隔条，往左拖命令编辑器变宽 */
 function EditorSplitter() {
   const [dragging, setDragging] = useState(false);
+  // 整块不够宽、左右都已最窄时拖不动，三个点变淡
+  const [stuck, setStuck] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
   const start = useRef<{ x: number; width: number; max: number } | null>(null);
+
+  useEffect(() => {
+    const split = ref.current;
+    const panel = split?.parentElement;
+    if (!split || !panel) return;
+    const check = () => setStuck(panel.getBoundingClientRect().width - split.offsetWidth <= MAIN_MIN + EDITOR_MIN + 1);
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(panel);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!dragging) return;
@@ -384,12 +402,14 @@ function EditorSplitter() {
 
   return (
     <div
+      ref={ref}
       role="separator"
       aria-orientation="vertical"
       aria-label="调整命令编辑器宽度"
-      className={`cmds__split${dragging ? ' cmds__split--on' : ''}`}
+      aria-disabled={stuck || undefined}
+      className={`cmds__split${dragging ? ' cmds__split--on' : ''}${stuck ? ' cmds__split--stuck' : ''}`}
       onMouseDown={(e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || stuck) return;
         e.preventDefault();
         const editor = e.currentTarget.nextElementSibling as HTMLElement | null;
         const panel = e.currentTarget.parentElement as HTMLElement;

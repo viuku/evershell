@@ -621,6 +621,22 @@ impl Connection {
         Err(Error::Sftp(format!("删除失败：{}", remote_cmd::failure_reason(&out.stderr, out.exit_code))))
     }
 
+    /// 复制：服务器上用 `cp -R -P -p` 把每一对的源复制成目标（目标是复制出来的那一项自己的路径）。
+    /// 目标已存在就停下报错，不覆盖；一项失败后面的不再复制，报错里写明是哪一项。脚本见 `remote_cmd::copy`
+    pub async fn copy(&self, pairs: &[(String, String)]) -> Result<()> {
+        let out = self.run_script(&remote_cmd::copy(pairs)?).await?;
+        if out.exit_code == Some(0) {
+            return Ok(());
+        }
+        let reason = remote_cmd::copy_failure(&out.stderr, out.exit_code);
+        let reached = remote_cmd::copy_reached(&out.stdout_lossy());
+        let name = reached.checked_sub(1).and_then(|i| pairs.get(i)).and_then(|(from, _)| from.trim_end_matches('/').rsplit('/').next());
+        Err(Error::Sftp(match name {
+            Some(name) => format!("复制「{}」失败：{reason}", untrusted(name, 200)),
+            None => format!("复制失败：{reason}"),
+        }))
+    }
+
     /// 打包传输的第一步：把 dir 里的 names 在服务器上打成 .tar.gz，返回临时包的路径。
     /// 只有登录用户自己能读；下载完由调用方删掉。路径从标准输出里带标记的那一行取，
     /// 登录脚本往标准输出打印的文字不影响

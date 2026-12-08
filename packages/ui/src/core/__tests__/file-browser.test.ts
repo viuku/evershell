@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { FileEntry, PermScope, SshSession, TransferProgress } from '../../types';
+import type { CopyItem, FileEntry, PermScope, SshSession, TransferProgress } from '../../types';
 import { chmodTargets, FileBrowser, packedLocation, removeFastCommand, renameTarget } from '../file-browser';
+import { fileClipboard, type ClashChoice } from '../file-clipboard';
 import { selectOnly } from '../selection';
 import { cancelTransfer, localLocation, transfersStore } from '../transfers-store';
 
@@ -66,6 +67,11 @@ class FakeSession {
     this.calls.push(`rename ${from} ${to}`);
   };
 
+  copy = async (items: CopyItem[]) => {
+    this.check();
+    this.calls.push(`copy ${items.map((i) => `${i.from} → ${i.to}`).join(', ')}`);
+  };
+
   chmod = async (path: string, mode: number, scope: PermScope) => {
     this.check();
     this.calls.push(`chmod ${path} ${mode.toString(8)} ${scope}`);
@@ -86,9 +92,13 @@ class FakeSession {
     return this.downloadResult(path);
   };
 
+  /** stat 能查到的；没有的报错 */
+  stats = new Map<string, FileEntry>();
   stat = async (path: string) => {
     this.check();
-    throw new Error(`没有 ${path}`);
+    const found = this.stats.get(path);
+    if (!found) throw new Error(`没有 ${path}`);
+    return found;
   };
 
   mkdir = async (path: string) => {
@@ -108,7 +118,10 @@ async function ready(fake = new FakeSession()) {
   return { fake, files };
 }
 
-beforeEach(() => transfersStore.set([]));
+beforeEach(() => {
+  transfersStore.set([]);
+  fileClipboard.set(null);
+});
 
 describe('renameTarget', () => {
   it('原样确定什么也不做，首尾带空格的名字不会被悄悄改掉', () => {
@@ -336,5 +349,219 @@ describe('取消传输', () => {
     await packing;
     expect(transfersStore.get()[0]).toMatchObject({ status: 'cancelled' });
     expect(files.store.get().opError).toBeNull();
+  });
+});
+
+/** 同名时怎么选，记下问了什么 */
+function answer(choice: ClashChoice) {
+  const asked: string[] = [];
+  const ask = async (message: string) => {
+    asked.push(message);
+    return choice;
+  };
+  return { asked, ask };
+}
+
+/** 调用记录里挪开时起的名字带随机后缀，换成 * 再比 */
+function asideCalls(fake: FakeSession): string[] {
+  return fake.calls.map((c) => c.replace(/\.evershell-old-[0-9a-z]+/g, '.evershell-old-*'));
+}
+
+describe('剪切、复制、粘贴', () => {
+  it('剪贴板只在同一个连接里有效，连接断开时清空', async () => {
+    const { files } = await ready();
+    const other = (await ready()).files;
+    files.clip('copy', '/home/me', [entry('a.txt')]);
+    expect(files.canPaste('/srv')).toBe(true);
+    expect(other.canPaste('/srv')).toBe(false);
+    other.dispose();
+    expect(fileClipboard.get()).not.toBeNull();
+    files.dispose();
+    expect(fileClipboard.get()).toBeNull();
+    expect(files.canPaste('/srv')).toBe(false);
+  });
+
+  it('剪切后 Esc 取消；复制的不受 Esc 影响；再剪切、复制别的换掉原来的', async () => {
+    const { files } = await ready();
+    files.clip('cut', '/home/me', [entry('a.txt')]);
+    files.clip('cut', '/home/me', [entry('logs', 'dir')]);
+    expect(fileClipboard.get()?.entries.map((e) => e.name)).toEqual(['logs']);
+    expect(files.cancelCut()).toBe(true);
+    expect(fileClipboard.get()).toBeNull();
+    files.clip('copy', '/home/me', [entry('a.txt')]);
+    expect(files.cancelCut()).toBe(false);
+    expect(fileClipboard.get()?.mode).toBe('copy');
+  });
+
+  it('不能粘贴的位置：剪切到原来的文件夹、放进被剪切 / 复制的文件夹里', async () => {
+    const { files } = await ready();
+    files.clip('cut', '/home/me', [entry('logs', 'dir')]);
+    expect(files.canPaste('/home/me')).toBe(false);
+    expect(files.canPaste('/home/me/logs')).toBe(false);
+    expect(files.canPaste('/home/me/logs/2026')).toBe(false);
+    expect(files.canPaste('/srv')).toBe(true);
+    files.clip('copy', '/home/me', [entry('logs', 'dir')]);
+    expect(files.canPaste('/home/me')).toBe(true);
+    expect(files.canPaste('/home/me/logs')).toBe(false);
+  });
+
+  it('剪切 + 粘贴 = 用完整路径 rename，粘贴后清空剪贴板、不弹确认', async () => {
+    const { fake, files } = await ready();
+    files.clip('cut', '/home/me', [entry('logs', 'dir')]);
+    const { asked, ask } = answer('cancel');
+    await files.paste('/srv', ask);
+    expect(fake.calls).toEqual(['rename /home/me/logs /srv/logs']);
+    expect(asked).toEqual([]);
+    expect(fileClipboard.get()).toBeNull();
+  });
+
+  it('复制 + 粘贴 = 交给 SshSession.copy 一对对的绝对路径，不拼命令；剪贴板留着可以再粘贴', async () => {
+    const { fake, files } = await ready();
+    files.clip('copy', '/srv', [entry('b.txt'), entry("it's $(x)")]);
+    await files.paste('/home/me', answer('cancel').ask);
+    expect(fake.calls).toEqual(["copy /srv/b.txt → /home/me/b.txt, /srv/it's $(x) → /home/me/it's $(x)"]);
+    expect(fileClipboard.get()?.mode).toBe('copy');
+    expect(files.store.get().busy).toBeNull();
+  });
+
+  it('复制到原来的文件夹：自动起名「副本」，不问同名', async () => {
+    const { fake, files } = await ready();
+    const { asked, ask } = answer('overwrite');
+    await files.copyMany('/home/me', [entry('a.txt'), entry('logs', 'dir')], '/home/me', ask);
+    expect(fake.calls).toEqual(['copy /home/me/a.txt → /home/me/a 副本.txt, /home/me/logs → /home/me/logs 副本']);
+    expect(asked).toEqual([]);
+  });
+
+  it('同名：跳过只做其余的；取消什么也不做；覆盖时原有的先挪开，做完再删', async () => {
+    const { fake, files } = await ready();
+    const list = [entry('a.txt'), entry('logs', 'dir')];
+
+    const skip = answer('skip');
+    await files.moveMany('/home/me', list, '/srv', skip.ask);
+    expect(skip.asked).toEqual(['「srv」中已有 a.txt。覆盖后，原有的同名项目将被替换且无法恢复。选择「跳过」将只移动其余 1 项。']);
+    expect(fake.calls).toEqual(['rename /home/me/logs /srv/logs']);
+
+    fake.calls = [];
+    expect(await files.copyMany('/home/me', list, '/srv', answer('cancel').ask)).toBe(false);
+    expect(fake.calls).toEqual([]);
+
+    fake.calls = [];
+    await files.moveMany('/home/me', list, '/srv', answer('overwrite').ask);
+    expect(asideCalls(fake)).toEqual([
+      'rename /srv/a.txt /srv/.a.txt.evershell-old-*',
+      'rename /home/me/a.txt /srv/a.txt',
+      'remove /srv/.a.txt.evershell-old-*',
+      'rename /home/me/logs /srv/logs',
+    ]);
+    expect(files.store.get().opError).toBeNull();
+
+    fake.calls = [];
+    await files.copyMany('/home/me', list, '/srv', answer('overwrite').ask);
+    expect(asideCalls(fake)).toEqual([
+      'copy /home/me/logs → /srv/logs',
+      'rename /srv/a.txt /srv/.a.txt.evershell-old-*',
+      'copy /home/me/a.txt → /srv/a.txt',
+      'rm /srv/.a.txt.evershell-old-*',
+    ]);
+    expect(files.store.get().opError).toBeNull();
+  });
+
+  it('覆盖时移动失败：原有的改回原名，不会丢', async () => {
+    const { fake, files } = await ready();
+    const rename = fake.rename;
+    fake.rename = async (from, to) => {
+      if (from === '/home/me/a.txt') throw new Error('权限不足');
+      return rename(from, to);
+    };
+    await files.moveMany('/home/me', [entry('a.txt')], '/srv', answer('overwrite').ask);
+    expect(asideCalls(fake)).toEqual([
+      'rename /srv/a.txt /srv/.a.txt.evershell-old-*',
+      'rename /srv/.a.txt.evershell-old-* /srv/a.txt',
+    ]);
+    expect(files.store.get().opError).toBe('移动「a.txt」失败：权限不足');
+  });
+
+  it('覆盖时复制失败：删掉复制到一半的，原有的改回原名；改不回去时写明现在叫什么', async () => {
+    const { fake, files } = await ready();
+    fake.copy = async (items) => {
+      fake.calls.push(`copy ${items.map((i) => `${i.from} → ${i.to}`).join(', ')}`);
+      throw new Error('磁盘空间不足');
+    };
+    await files.copyMany('/home/me', [entry('a.txt')], '/srv', answer('overwrite').ask);
+    expect(asideCalls(fake)).toEqual([
+      'rename /srv/a.txt /srv/.a.txt.evershell-old-*',
+      'copy /home/me/a.txt → /srv/a.txt',
+      'rm /srv/a.txt',
+      'rename /srv/.a.txt.evershell-old-* /srv/a.txt',
+    ]);
+    expect(files.store.get().opError).toBe('磁盘空间不足');
+
+    const rename = fake.rename;
+    fake.rename = async (from, to) => {
+      if (to === '/srv/a.txt') throw new Error('连接已断开');
+      return rename(from, to);
+    };
+    await files.copyMany('/home/me', [entry('a.txt')], '/srv', answer('overwrite').ask);
+    expect(files.store.get().opError).toMatch(
+      /^磁盘空间不足。原有的同名项目未能恢复，现名为「\.a\.txt\.evershell-old-[0-9a-z]+」，请手动改回原名$/,
+    );
+  });
+
+  it('覆盖完成但删不掉挪开的原有项目：报出它现在的名字', async () => {
+    const { fake, files } = await ready();
+    fake.remove = async () => {
+      throw new Error('权限不足');
+    };
+    await files.moveMany('/home/me', [entry('a.txt')], '/srv', answer('overwrite').ask);
+    expect(files.store.get().opError).toMatch(/^覆盖已完成，但原有的同名项目未能删除，现名为「\.a\.txt\.evershell-old-[0-9a-z]+」，请手动删除$/);
+  });
+
+  it('覆盖会删掉源自己时不做', async () => {
+    const { fake, files } = await ready();
+    fake.dirs.set('/srv/logs/x', [entry('logs', 'dir')]);
+    fake.dirs.set('/srv', [entry('logs', 'dir')]);
+    await files.moveMany('/srv/logs/x', [entry('logs', 'dir')], '/srv', answer('overwrite').ask);
+    expect(fake.calls).toEqual([]);
+    expect(files.store.get().opError).toBe('无法覆盖「logs」：要移动的项目位于其中');
+  });
+
+  it('文件夹不能移进自己里面，报在文件表上方', async () => {
+    const { fake, files } = await ready();
+    expect(await files.moveMany('/home/me', [entry('logs', 'dir')], '/home/me/logs/2026', answer('skip').ask)).toBe(false);
+    expect(fake.calls).toEqual([]);
+    expect(files.store.get().opError).toBe('无法移动：目标文件夹位于要移动的文件夹之内');
+  });
+
+  it('移动失败的写明是哪一项，其余照做', async () => {
+    const { fake, files } = await ready();
+    const rename = fake.rename;
+    fake.rename = async (from, to) => {
+      if (from.endsWith('a.txt')) throw new Error('目标已存在或权限不足');
+      return rename(from, to);
+    };
+    await files.moveMany('/home/me', [entry('a.txt'), entry('logs', 'dir')], '/data', answer('skip').ask);
+    expect(fake.calls).toEqual(['rename /home/me/logs /data/logs']);
+    expect(files.store.get().opError).toBe('移动「a.txt」失败：目标已存在或权限不足');
+  });
+
+  it('「移动到…」的目标要存在、是文件夹、不在要移动的文件夹里面', async () => {
+    const { fake, files } = await ready();
+    fake.stats.set('/srv', entry('srv', 'dir'));
+    fake.stats.set('/srv/a.txt', entry('a.txt'));
+    const list = [entry('logs', 'dir')];
+    expect(await files.moveTargetError('/home/me', list, '/srv')).toBeNull();
+    expect(await files.moveTargetError('/home/me', list, '/srv/a.txt')).toBe('无法移动：「/srv/a.txt」不是文件夹');
+    expect(await files.moveTargetError('/home/me', list, '/nope')).toBe('无法移动：「/nope」不存在或无法访问');
+    expect(await files.moveTargetError('/home/me', list, '/home/me/logs/x')).toBe('无法移动：目标文件夹位于要移动的文件夹之内');
+    expect(await files.moveTargetError('/home/me', list, '/home/me')).toBe('无法移动：项目已位于「me」中');
+  });
+
+  it('重命名失败的报错前面写明是重命名', async () => {
+    const { fake, files } = await ready();
+    fake.rename = async () => {
+      throw new Error('目标已存在或权限不足');
+    };
+    await files.rename('/home/me', entry('a.txt'), 'b.txt');
+    expect(files.store.get().opError).toBe('重命名失败：目标已存在或权限不足');
   });
 });
