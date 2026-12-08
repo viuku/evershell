@@ -4,7 +4,7 @@ import { findClashes, foldersToCreate, topCount, withoutTop, type UploadItem } f
 
 const file = (path: string): UploadItem => ({ path, file: new File(['x'], path.split('/').pop()!) });
 const dir = (path: string): UploadItem => ({ path, file: null });
-const entry = (name: string, kind: FileEntry['kind']): FileEntry => ({ name, kind, size: 0, mtime: 0, perm: '', owner: '' });
+const entry = (name: string, kind: FileEntry['kind']): FileEntry => ({ name, kind, size: 0, mtime: 0, perm: '', owner: '', group: '' });
 
 // 拖进来一个文件夹 dist（里面有子文件夹和空文件夹）和两个文件
 const items = [

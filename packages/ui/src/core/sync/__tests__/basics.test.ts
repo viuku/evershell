@@ -120,7 +120,7 @@ describe('账本：发现本机改动', () => {
 
 describe('同步状态的存储格式', () => {
   it('照规格的字段读回来；读到更高的版本标为 future，不当成没开同步', () => {
-    const st = newState({ server: 'https://s', account: 'ops', deviceId: '3f9a1c2b7d4e5f60', deviceName: 'Mac' });
+    const st = newState({ server: 'https://s', account: 'ops', deviceId: '3f9a1c2b7d4e5f60', deviceName: 'Mac', keyCheck: null, collectionsVersion: 1 });
     st.ledger = { server: { a: [formatHlc(1, 0, DEV_A), 'x'], bad: ['nope', 'x'] as never } };
     const holder = new MemoryStateHolder();
     holder.save(st);

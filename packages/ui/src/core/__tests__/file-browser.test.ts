@@ -77,7 +77,7 @@ class FakeSession {
     this.calls.push(`chmod ${path} ${mode.toString(8)} ${scope}`);
   };
 
-  upload = async (path: string, _data: Blob, onProgress?: (p: TransferProgress) => void) => {
+  upload = async (path: string, _data: Blob, onProgress?: (p: TransferProgress) => void, _signal?: AbortSignal) => {
     this.check();
     this.uploads++;
     if (this.uploads === this.dieOnUpload) this.dead = true;

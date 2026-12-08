@@ -26,6 +26,7 @@ const server = (id: string, p: Partial<ServerRecord>): ServerRecord => ({
   note: '',
   proto: 'ssh',
   auth: 'password',
+  keyId: null,
   keyLabel: null,
   advanced: { ...DEFAULT_ADVANCED },
   forwards: [],
