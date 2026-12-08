@@ -21,6 +21,7 @@ function session(id: string, name = id): SessionInfo {
     termType: 'xterm-256color',
     encoding: 'UTF-8',
     ai: null,
+    altScreen: false,
   };
 }
 

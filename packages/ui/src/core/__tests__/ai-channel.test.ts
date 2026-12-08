@@ -209,6 +209,7 @@ class FakeManager implements AiSessionHost {
       termType: 'xterm-256color',
       encoding: 'UTF-8',
       ai: ai ?? null,
+      altScreen: false,
     };
     const tab: TabInfo = { id, session: info, info: null };
     const tabs = replace ? this.snapshot.tabs.map((t) => (t.id === replace ? tab : t)) : [...this.snapshot.tabs, tab];
