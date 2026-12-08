@@ -31,6 +31,10 @@ rule "packages/ui 里直接读写了浏览器存储（守则 5：改用 core/sto
 rule "组件里写死了 ⌘（守则 3：用 core/platform.ts 的 shortcutLabel / modEnterLabel）" \
   grep -rn --include='*.tsx' --include='*.ts' "⌘" packages/ui/src/components
 
+# 坑：左边状态栏每秒刷新一次，给里面的元素加 transform 过渡或关键帧动画，macOS 上内存会一直涨
+rule "styles/sidebar.css 里用了 transform 的过渡或动画（改用脚本挪，见 core/slide.ts 和 pitfalls.md「左边状态栏的柱状图」）" \
+  grep -n -E '^ *(transition(-property)?: *[^;]*(transform|all)|animation(-name)?:|@keyframes)' packages/ui/src/styles/sidebar.css
+
 # 坑：内核起后台任务要用 crate::spawn，否则 WASM 跑不起来
 rule "内核里直接起了 tokio / 系统线程（用 crate::spawn，见 pitfalls.md）" \
   sh -c "grep -rn -E 'tokio::spawn|thread::spawn' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src | grep -v 'crates/ssh-core/src/lib.rs:.*tokio::spawn(fut)'"

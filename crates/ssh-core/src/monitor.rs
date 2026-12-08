@@ -65,6 +65,8 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 /// `df` 最多等多久
 const DF_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
+/// 磁盘用量变得慢，最多这么久跑一次 `df`
+const DF_EVERY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(2) };
 /// 还没有磁盘数据时（第一次采样），等 `df` 多久再送出快照；之后不等，用最近一次的结果
 const DF_FIRST_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(3) };
 /// `df` 超时以后，隔多久再试（依次用，用完就不再试）。卡住的 `df` 在服务器上杀不掉、
@@ -1360,7 +1362,23 @@ impl MonitorHandle {
     }
 }
 
-/// 开始周期采样。每次先测延迟，再执行采样命令，解析后把快照送进返回的接收端；
+/// 采完一轮再歇多久。`interval` 是从这一轮开始到下一轮开始的间隔，采样花掉的时间算在里面；
+/// `busy` 是服务器上采样命令花的时间，歇的时间不比它短，免得慢服务器一直在跑采样
+/// （最多歇两个间隔，再慢也不会越拖越久）。至少歇四分之一个间隔。
+fn rest(interval: Duration, elapsed: Duration, busy: Duration) -> Duration {
+    interval
+        .saturating_sub(elapsed)
+        .max(busy.min(interval * 2))
+        .max(interval / 4)
+}
+
+/// 命令执行时间里扣掉路上的时间（开通道、发命令、收结果，约 3 个来回），剩下的算服务器在干活
+fn server_time(exec: Duration, latency_ms: Option<f64>) -> Duration {
+    exec.saturating_sub(Duration::from_secs_f64(latency_ms.unwrap_or(0.0).max(0.0) * 3.0 / 1000.0))
+}
+
+/// 开始周期采样，每隔 `interval` 一轮（服务器慢时会放慢，见 [`rest`]）。
+/// 每次先测延迟，再执行采样命令，解析后把快照送进返回的接收端；
 /// 接收端被丢弃、或 [`MonitorHandle`] 被丢弃时循环结束。连接断开后采样命令会失败，
 /// 之后的快照 `supported` 为 false，由调用方决定何时停。
 /// 采样命令超过 [`SAMPLE_TIMEOUT`] 没回来，这一轮跳过（不送快照），下一轮照常；
@@ -1379,14 +1397,17 @@ pub fn watch(
         let disks = Disks::default();
         loop {
             let detail = *detail_rx.borrow_and_update();
-            if let Some(snap) = sample(&conn, &mut prev, detail, &disks).await
+            let started = crate::now();
+            let (snap, busy) = sample(&conn, &mut prev, detail, &disks).await;
+            if let Some(snap) = snap
                 && tx.send(snap).is_err()
             {
                 break;
             }
+            let wait = rest(interval, crate::now() - started, busy);
             tokio::select! {
                 _ = &mut stop_rx => break,
-                _ = crate::sleep(interval) => {}
+                _ = crate::sleep(wait) => {}
                 // 开关变了马上采一次；句柄被丢弃时发送端也没了，一起停
                 changed = detail_rx.changed() => {
                     if changed.is_err() {
@@ -1405,19 +1426,22 @@ pub fn watch(
     )
 }
 
-/// 一轮采样。采样命令超时返回 None（这一轮不送快照）
+/// 一轮采样，返回快照和服务器干活的时间。采样命令超时时没有快照（这一轮不送）
 async fn sample(
     conn: &Arc<Connection>,
     prev: &mut Option<Sample>,
     detail: MonitorDetail,
     disks: &Disks,
-) -> Option<MonitorSnapshot> {
+) -> (Option<MonitorSnapshot>, Duration) {
     let latency = crate::timeout(PING_TIMEOUT, conn.ping()).await.and_then(|r| r.ok());
-    let parsed = match conn.exec_timeout(&command(detail), SAMPLE_TIMEOUT).await {
+    let started = crate::now();
+    let result = conn.exec_timeout(&command(detail), SAMPLE_TIMEOUT).await;
+    let busy = server_time(crate::now() - started, latency);
+    let parsed = match result {
         Ok(out) => parse(&out.stdout_lossy()),
         Err(crate::Error::Timeout(_)) => {
             log::warn!("监控采样超过 {} 秒未返回，本轮跳过", SAMPLE_TIMEOUT.as_secs());
-            return None;
+            return (None, busy);
         }
         Err(e) => {
             log::debug!("监控采样失败：{:?}", e.to_string());
@@ -1426,7 +1450,7 @@ async fn sample(
     };
     let Some(cur) = parsed else {
         *prev = None;
-        return Some(MonitorSnapshot { latency_ms: latency, ..Default::default() });
+        return (Some(MonitorSnapshot { latency_ms: latency, ..Default::default() }), busy);
     };
     let mut snap = snapshot(prev.as_ref(), &cur, latency);
     *prev = Some(cur);
@@ -1437,7 +1461,7 @@ async fn sample(
         let _ = crate::timeout(DF_FIRST_WAIT, done).await;
     }
     (snap.disks, snap.disks_stale) = disks.latest();
-    Some(snap)
+    (Some(snap), busy)
 }
 
 /// 磁盘用量：单独一条命令，在后台跑，采样循环只取最近一次的结果
@@ -1456,18 +1480,23 @@ struct DiskState {
     timeouts: usize,
     /// 超时以后，这之前不再试
     retry_at: Option<crate::Instant>,
+    /// 上次开始跑的时间
+    started: Option<crate::Instant>,
 }
 
 impl Disks {
-    /// 该跑就在后台跑一次 `df`，返回它跑完时会收到的信号；正在跑、在等着重试、已经放弃的返回 None
+    /// 该跑就在后台跑一次 `df`，返回它跑完时会收到的信号；正在跑、刚跑过、在等着重试、已经放弃的返回 None
     fn start(&self, conn: &Arc<Connection>) -> Option<oneshot::Receiver<()>> {
         {
             let mut st = self.0.lock().unwrap();
-            let waiting = st.retry_at.is_some_and(|t| crate::now() < t);
-            if st.running || waiting || st.timeouts > DF_RETRY_AFTER.len() {
+            let now = crate::now();
+            let waiting = st.retry_at.is_some_and(|t| now < t);
+            let recent = st.started.is_some_and(|t| now < t + DF_EVERY);
+            if st.running || waiting || recent || st.timeouts > DF_RETRY_AFTER.len() {
                 return None;
             }
             st.running = true;
+            st.started = Some(now);
         }
         let (done_tx, done_rx) = oneshot::channel();
         let (conn, state) = (conn.clone(), self.0.clone());
@@ -2517,6 +2546,29 @@ mod hung_df {
             session.close(channel)?;
             Ok(())
         }
+    }
+
+    #[test]
+    fn rest_keeps_the_pace_and_spares_slow_servers() {
+        let ms = Duration::from_millis;
+        let every = ms(1000);
+        // 采得快：补足一秒，路上的时间不另外加
+        assert_eq!(rest(every, ms(200), ms(50)), ms(800));
+        assert_eq!(rest(every, ms(700), ms(50)), ms(300));
+        // 路远、采一轮超过一秒：稍歇一下就接着来
+        assert_eq!(rest(every, ms(1400), ms(50)), ms(250));
+        // 服务器自己要算 600 毫秒：至少也歇 600 毫秒
+        assert_eq!(rest(every, ms(700), ms(600)), ms(600));
+        // 再慢也最多歇两个间隔
+        assert_eq!(rest(every, ms(9000), ms(9000)), ms(2000));
+    }
+
+    #[test]
+    fn server_time_excludes_the_network() {
+        let ms = Duration::from_millis;
+        assert_eq!(server_time(ms(500), Some(100.0)), ms(200));
+        assert_eq!(server_time(ms(200), Some(100.0)), Duration::ZERO);
+        assert_eq!(server_time(ms(200), None), ms(200));
     }
 
     #[tokio::test]

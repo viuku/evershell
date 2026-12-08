@@ -1,9 +1,10 @@
-import { useState, type CSSProperties, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { formatBytes, formatLoad, formatPercent, formatRate, formatUptime, niceCeil, niceCeilBytes } from '../../core/format';
 import { spaceLatin } from '../../core/monitor-tables';
 import { dragRegion } from '../../core/platform';
 import { procSort, sortProcs, type ProcSort } from '../../core/procs';
-import { NET_SAMPLES, PING_SAMPLES, type InfoKind, type MonitorState, type MonitorStore, type SessionInfo } from '../../core/session-manager';
+import { type InfoKind, type MonitorState, type MonitorStore, type SessionInfo } from '../../core/session-manager';
+import { barCount, BAR_WIDTH, SLIDE_MS, slideFrom, slideLeft, snapToPixel, stripX } from '../../core/slide';
 import { useMaybeStore, useStore } from '../../core/store';
 import type { MonitorSnapshot } from '../../types';
 import { SyncStatusButton } from '../sync/SyncStatusButton';
@@ -209,8 +210,9 @@ function Net({
 }) {
   const samples = snap ? (state?.net ?? []) : [];
   const last = samples[samples.length - 1];
-  // 刻度只看图上露出来的那些，正在滑出去的那根不算
-  const max = niceCeilBytes(Math.max(1024, ...samples.slice(-NET_SAMPLES).map((s) => Math.max(s.rx, s.tx))));
+  /** 图上放得下几根；刻度只看露出来的那些，正在滑出去的那根不算 */
+  const [visible, setVisible] = useState(NET_BARS);
+  const max = niceCeilBytes(Math.max(1024, ...samples.slice(-visible).map((s) => Math.max(s.rx, s.tx))));
   const ifaces = snap?.net.map((n) => n.iface) ?? [];
   return (
     <div className="sidebar__chart">
@@ -250,10 +252,10 @@ function Net({
         <button type="button" className="sidebar__netPlot sidebar__open" title="在新标签页中打开网络连接" onClick={onOpen}>
           <span className="sidebar__axis mono">
             <span>{formatBytes(max)}</span>
-            <span>{formatBytes(max / 2)}</span>
-            <span>0</span>
+            <span>{formatBytes((max * 2) / 3)}</span>
+            <span>{formatBytes(max / 3)}</span>
           </span>
-          <ScrollingBars samples={samples} total={state?.netTotal ?? 0} slots={NET_SAMPLES} className="sidebar__bars--net">
+          <ScrollingBars samples={samples} total={state?.netTotal ?? 0} onVisible={setVisible} className="sidebar__bars--net">
             {(s) => (
               <>
                 <span className="sidebar__bar up" style={{ height: barHeight(s.tx, max, 2) }} />
@@ -271,7 +273,8 @@ function Net({
 
 function Latency({ state, snap }: { state: MonitorState | null; snap: MonitorSnapshot | null }) {
   const samples = snap ? (state?.ping ?? []) : [];
-  const max = niceCeil(Math.max(10, ...samples.slice(-PING_SAMPLES)));
+  const [visible, setVisible] = useState(PING_BARS);
+  const max = niceCeil(Math.max(10, ...samples.slice(-visible)));
   const latency = snap?.latencyMs;
   return (
     <div className="sidebar__chart">
@@ -280,7 +283,7 @@ function Latency({ state, snap }: { state: MonitorState | null; snap: MonitorSna
         <span className="muted">本机 → 服务器</span>
       </div>
       {snap ? (
-        <ScrollingBars samples={samples} total={state?.pingTotal ?? 0} slots={PING_SAMPLES} className="sidebar__bars--ping">
+        <ScrollingBars samples={samples} total={state?.pingTotal ?? 0} onVisible={setVisible} className="sidebar__bars--ping">
           {(v) => <div className="sidebar__bar accent" style={{ height: v ? barHeight(v, max, 3) : 0 }} />}
         </ScrollingBars>
       ) : (
@@ -290,44 +293,108 @@ function Latency({ state, snap }: { state: MonitorState | null; snap: MonitorSna
   );
 }
 
+/** 图还没量出宽度时按这个算刻度（量出来马上换） */
+const NET_BARS = 86;
+const PING_BARS = 103;
+
 /**
- * 往左滚的柱状图。每根柱子跟着自己那次采样走：新数据从右边滑进来，其余的一起往左挪一格，
- * 最老的从左边滑出去。柱子按采样编号固定身份，高度只在纵轴刻度变了时才变。
- * samples 比 slots 多一个，多出来的那根停在左边框外，就是这次刚滑出去的。
+ * 往左滚的柱状图，柱子紧挨着没有缝。每根柱子跟着自己那次采样走：新数据从右边滑进来，
+ * 其余的一起往左挪一格，最老的从左边滑出去。柱子按采样编号固定身份，高度只在纵轴刻度变了时才变。
+ * 图能放几根就画几根，再多画一根，停在左边框外，就是这次刚滑出去的。
  */
 function ScrollingBars<T>({
   samples,
   total,
-  slots,
+  onVisible,
   className,
   children,
 }: {
   samples: T[];
   /** 一共收到过几次采样，最新那根的编号是 total - 1 */
   total: number;
-  slots: number;
+  /** 图上能完整放下几根，量出来时、图变宽时都会叫 */
+  onVisible(count: number): void;
   className?: string;
   children(sample: T): ReactNode;
 }) {
-  // 打开时已经有的柱子直接摆好，之后新来的才从右边滑进来
-  const [firstNew] = useState(total);
+  const box = useRef<HTMLDivElement>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  /** 第一根柱子的编号；柱子在整排里的位置从它数起，免得编号越来越大 */
+  const [base] = useState(() => total);
+  const width = useWidth(box);
+  const visible = barCount(width);
+  useSlide(strip, total, (left) => stripX(width, total - base, left));
+  // 量出来的根数变了告诉上面，它算刻度要用
+  useLayoutEffect(() => {
+    if (visible > 0) onVisible(visible);
+  }, [visible, onVisible]);
+  const drawn = samples.slice(-(visible + 1));
   return (
-    <div className={`sidebar__bars grid-bg${className ? ` ${className}` : ''}`} style={{ '--slots': slots } as CSSProperties} aria-hidden="true">
-      {samples.map((s, i) => {
-        const age = samples.length - 1 - i;
-        const id = total - 1 - age;
-        return (
-          <div
-            key={id}
-            className={`sidebar__slot${id >= firstNew ? ' sidebar__slot--new' : ''}`}
-            style={{ '--age': age } as CSSProperties}
-          >
-            {children(s)}
-          </div>
-        );
-      })}
+    <div ref={box} className={`sidebar__bars${className ? ` ${className}` : ''}`} aria-hidden="true">
+      <i className="sidebar__dots" style={{ top: '0%' }} />
+      <i className="sidebar__dots" style={{ top: '33.333%' }} />
+      <i className="sidebar__dots" style={{ top: '66.667%' }} />
+      <div ref={strip} className="sidebar__strip">
+        {drawn.map((s, i) => {
+          const id = total - drawn.length + i;
+          return (
+            <div key={id} className="sidebar__slot" style={{ left: (id - base) * BAR_WIDTH, width: BAR_WIDTH }}>
+              {children(s)}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
+}
+
+/** 一个元素的宽度；元素还没排版时是 0 */
+function useWidth(ref: RefObject<HTMLElement | null>): number {
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setWidth(el.getBoundingClientRect().width);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref]);
+  return width;
+}
+
+/**
+ * 整排柱子挪一格：柱子摆好后不再动，来新数据只挪整排（`at(left)` 是离摆好还差 left 格时整排的横向偏移，像素）。
+ * 打开时已经有的柱子直接摆好。系统开了“减弱动态效果”时不滑。为什么不用 CSS 过渡和百分比算式见 core/slide.ts
+ */
+function useSlide(strip: RefObject<HTMLDivElement | null>, total: number, at: (left: number) => number): void {
+  const seen = useRef(total);
+  /** 上次还差几格没滑完 */
+  const left = useRef(0);
+  useLayoutEffect(() => {
+    const el = strip.current;
+    const from = slideFrom(left.current, total - seen.current);
+    seen.current = total;
+    if (!el) return;
+    const place = (slots: number) => {
+      left.current = slots;
+      el.style.transform = `translateX(${snapToPixel(at(slots), window.devicePixelRatio)}px)`;
+    };
+    if (from === 0 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      place(0);
+      return;
+    }
+    const start = performance.now();
+    let frame = 0;
+    const step = () => {
+      const elapsed = performance.now() - start;
+      place(slideLeft(from, elapsed));
+      if (elapsed < SLIDE_MS) frame = requestAnimationFrame(step);
+    };
+    step();
+    return () => cancelAnimationFrame(frame);
+    // at 每次渲染都是新的函数，里面用到的只有 total 和宽度
+  }, [strip, total, at(0)]);
 }
 
 /** 柱子高度：至少 min%，让很小的值也看得见；超过刻度的（正在滑出去的那根）顶格 */
