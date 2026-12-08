@@ -4,15 +4,22 @@ import {
   AI_MESSAGES,
   AI_WAIT_MS,
   AiChannel,
+  clockTime,
+  earlierNotice,
   formatBusy,
+  formatCommandList,
+  formatCommandOutput,
+  formatDuration,
+  formatGrep,
   formatRunning,
+  grepLines,
   formatRunResult,
   formatServerList,
   truncateOutput,
   type AiConfirmRequest,
   type AiSessionHost,
 } from '../ai-channel';
-import { AiError, type RunOutcome } from '../ai-shell';
+import { AiError, type AiShellMode, type CommandInfo, type CommandOutput, type RunOutcome } from '../ai-shell';
 import { normalizeAiLog, normalizeAiSettings, type AiLogData, type AiSettings } from '../ai-store';
 import { EMPTY_CONNECT_STATUS, recordConnectFail, recordConnectOk, type ConnectStatusData } from '../connect-status';
 import { DEFAULT_ADVANCED, type FolderRecord, type HostsData, type ServerRecord } from '../hosts-store';
@@ -23,6 +30,63 @@ import { VersionedStore } from '../versioned-store';
 // ---------- 文字格式 ----------
 
 describe('交给 AI 的文字', () => {
+  it('命令记录：最旧的在前；第 2、3 档写明分不出用户的命令；超过 limit 只列最近的', () => {
+    const at = new Date(2026, 11, 8, 14, 3, 5).getTime();
+    const list: CommandInfo[] = [
+      { id: 1, by: 'owner', command: 'ls\n-la', startedAt: at, endedAt: at + 1234, exitCode: 0, state: 'done' },
+      { id: 2, by: 'ai', command: 'sleep 100', startedAt: at, endedAt: null, exitCode: null, state: 'running' },
+      { id: 3, by: 'owner', command: '', startedAt: at, endedAt: at + 125_000, exitCode: null, state: 'lost' },
+    ];
+    expect(formatCommandList(list, 'hook', 20)).toBe(
+      [
+        'id\t执行者\t开始\t耗时\t退出码\t命令',
+        '1\t用户\t14:03:05\t1.2 秒\t0\tls -la',
+        '2\tAI\t14:03:05\t-\t运行中\tsleep 100',
+        '3\t用户\t14:03:05\t2 分 5 秒\t连接断开\t-',
+      ].join('\n'),
+    );
+    expect(formatCommandList(list, 'marker', 1).split('\n').slice(0, 3)).toEqual([
+      '[该终端的 shell 未装上提示符钩子：只列出 AI 执行的命令，用户手动执行的命令无法区分，可用 read_terminal 查看]',
+      '[共 3 条，只列出最近 1 条]',
+      'id\t执行者\t开始\t耗时\t退出码\t命令',
+    ]);
+    expect(formatCommandList([], 'quiet', 20)).toBe(
+      '[该终端无法识别命令的开始和结束：只列出 AI 执行的命令，结束时间按输出停止推测，退出码未知]\n[暂无命令记录]',
+    );
+    expect(clockTime(at)).toBe('14:03:05');
+    expect(formatDuration(59_960)).toBe('60 秒');
+    expect(formatDuration(3_725_000)).toBe('1 小时 2 分');
+  });
+
+  it('一条命令的输出：写明哪条、结束了没有；输出不在缓冲区里了如实说', () => {
+    const info: CommandInfo = { id: 7, by: 'ai', command: 'make', startedAt: 0, endedAt: null, exitCode: null, state: 'running' };
+    expect(formatCommandOutput({ info, output: ['cc a.c'], scrolledOut: true, gone: false })).toBe(
+      '[#7 AI · 仍在运行] make\n[更早的输出已滚出缓冲区]\ncc a.c',
+    );
+    expect(formatCommandOutput({ info: { ...info, state: 'done', exitCode: 2 }, output: [], scrolledOut: false, gone: true })).toBe(
+      '[#7 AI · exit 2] make\n[该命令的输出已不在终端缓冲区中（已滚出或被清空）]',
+    );
+  });
+
+  it('提醒期间用户执行过的命令：最多列 5 条', () => {
+    const c = (id: number): CommandInfo => ({ id, by: 'owner', command: `cmd${id}`, startedAt: 0, endedAt: 0, exitCode: 0, state: 'done' });
+    expect(earlierNotice([1, 2, 3, 4, 5, 6].map(c))).toBe(
+      '[自上次操作以来，用户在该终端执行了 6 条命令：#2 cmd2（exit 0）、#3 cmd3（exit 0）、#4 cmd4（exit 0）、#5 cmd5（exit 0）、#6 cmd6（exit 0）等 6 条。可用 read_command_output 查看输出]',
+    );
+  });
+
+  it('按关键字查找：不分大小写，带前后几行，相连的合成一段，不相连的用 -- 隔开', () => {
+    const lines = ['a', 'ERR one', 'b', 'c', 'd', 'e', 'err two', 'err three', 'f'];
+    expect(grepLines(lines, 'err', 1)).toEqual({
+      out: ['1-a', '2:ERR one', '3-b', '--', '6-e', '7:err two', '8:err three', '9-f'],
+      matches: 3,
+    });
+    expect(grepLines(lines, 'err', 2).out).toEqual(['1-a', '2:ERR one', '3-b', '4-c', '5-d', '6-e', '7:err two', '8:err three', '9-f']);
+    expect(grepLines(lines, '.*', 0).matches).toBe(0);
+    expect(formatGrep(lines, 'zzz', 2, false)).toBe('[未找到「zzz」]');
+    expect(formatGrep(['x err'], 'err', 2, true)).toBe('[更早的输出已滚出缓冲区]\n[共 1 行匹配]\n1:x err');
+  });
+
   it('服务器列表：id、名称、文件夹、上次连接、AI 标签页，不带地址；没有可用的说一句', () => {
     expect(
       formatServerList([
@@ -137,8 +201,18 @@ function folder(id: string, name: string, patch: Partial<FolderRecord> = {}): Fo
 interface FakeShell {
   run(cmd: string, ms: number, onSent?: () => void): Promise<RunOutcome>;
   read(lines: number, ms: number): Promise<string[]>;
+  readText(opts: { since: boolean; waitMs: number; markSeen: boolean }): Promise<{ lines: string[]; scrolledOut: boolean }>;
+  listCommands(): Promise<CommandInfo[]>;
+  commandOutput(id: number): Promise<CommandOutput | null>;
   input(bytes: string): Promise<void>;
+  mode: AiShellMode | null;
   inputs: string[];
+  /** 测试设定：readText 返回什么、记了哪些 readText 调用 */
+  text: { lines: string[]; scrolledOut: boolean };
+  reads: { since: boolean; waitMs: number; markSeen: boolean }[];
+  commands: CommandInfo[];
+  /** 下一次 run 附带的 earlier */
+  earlier: CommandInfo[] | undefined;
   dispose(reason: string): void;
 }
 
@@ -146,13 +220,31 @@ function fakeShell(): FakeShell {
   const waiting: ((e: Error) => void)[] = [];
   const shell: FakeShell = {
     inputs: [],
+    mode: 'hook',
+    text: { lines: [], scrolledOut: false },
+    reads: [],
+    commands: [],
+    earlier: undefined,
     async run(cmd, _ms, onSent) {
       if (cmd === 'hang') return new Promise((_, rej) => waiting.push(rej));
       onSent?.();
-      return { kind: 'done', exitCode: 0, output: [`ran ${cmd}`], scrolledOut: false };
+      const earlier = shell.earlier;
+      shell.earlier = undefined;
+      return { kind: 'done', exitCode: 0, output: [`ran ${cmd}`], scrolledOut: false, ...(earlier ? { earlier } : {}) };
     },
     async read(lines) {
       return [`last ${lines}`];
+    },
+    async readText(opts) {
+      shell.reads.push(opts);
+      return shell.text;
+    },
+    async listCommands() {
+      return shell.commands;
+    },
+    async commandOutput(id) {
+      const info = shell.commands.find((c) => c.id === id);
+      return info ? { info, output: [`output of ${id}`], scrolledOut: false, gone: false } : null;
     },
     async input(bytes) {
       shell.inputs.push(bytes);
@@ -308,6 +400,8 @@ function setup(opts: { servers?: ServerRecord[]; folders?: FolderRecord[]; enabl
   };
   const manager = new FakeManager();
   let authCancelled = false;
+  /** 记进命令栏「历史 ▾」的：[命令, 会话名] */
+  const history: [string, string][] = [];
   const channel = new AiChannel({
     platform,
     manager,
@@ -318,6 +412,7 @@ function setup(opts: { servers?: ServerRecord[]; folders?: FolderRecord[]; enabl
     connectStatus,
     clock,
     now: () => time.now,
+    addHistory: (command, target) => history.push([command, target]),
   });
   const asked: AiConfirmRequest[] = [];
   const answers: ((ok: boolean) => void)[] = [];
@@ -359,6 +454,7 @@ function setup(opts: { servers?: ServerRecord[]; folders?: FolderRecord[]; enabl
     cancelAuth: () => (authCancelled = true),
     focused: () => focused,
     entries: () => log.get().entries.map((e) => [e.kind, e.serverName, e.text]),
+    history,
   };
 }
 
@@ -608,6 +704,48 @@ describe('AI 标签页', () => {
     expect(await t.call('read_terminal', { server: 'srv_a', lines: 7 })).toEqual(ok('last 7'));
   });
 
+  it('read_terminal：since 只取新内容，grep 按关键字查找（不挪“上次读到哪里”），参数不对报错', async () => {
+    const t = setup();
+    await approved(t);
+    const shell = t.manager.shells.get(t.manager.aiSessionFor('srv_a')!.id)!;
+    expect(await t.call('read_terminal', { server: 'srv_a', since: 'last' })).toEqual(ok(AI_MESSAGES.nothingNew));
+    shell.text = { lines: ['ls', 'a.txt', '$'], scrolledOut: false };
+    expect(await t.call('read_terminal', { server: 'srv_a', since: 'last', wait_seconds: 2 })).toEqual(ok('ls\na.txt\n$'));
+    shell.text = { lines: ['x'], scrolledOut: true };
+    expect(await t.call('read_terminal', { server: 'srv_a', since: 'last' })).toEqual(ok('[更早的输出已滚出缓冲区]\nx'));
+    shell.text = { lines: ['ok', 'Error: disk full', 'ok'], scrolledOut: false };
+    expect(await t.call('read_terminal', { server: 'srv_a', grep: 'error', context: 0 })).toEqual(ok('[共 1 行匹配]\n2:Error: disk full'));
+    expect(shell.reads).toEqual([
+      { since: true, waitMs: 0, markSeen: true },
+      { since: true, waitMs: 2000, markSeen: true },
+      { since: true, waitMs: 0, markSeen: true },
+      { since: false, waitMs: 0, markSeen: false },
+    ]);
+    expect(await t.call('read_terminal', { server: 'srv_a', since: 'first' })).toEqual(err('参数 since 只能是 last'));
+    expect(await t.call('read_terminal', { server: 'srv_a', grep: '  ' })).toEqual(err('参数 grep 不能为空'));
+    expect(await t.call('read_terminal', { server: 'srv_a', grep: 'a', context: 11 })).toEqual(err('参数 context 应为 0 到 10 之间的整数'));
+  });
+
+  it('list_commands、read_command_output；run_command 末尾提醒期间用户执行过的命令', async () => {
+    const t = setup();
+    expect(await t.call('list_commands', { server: 'srv_a' })).toEqual(err(AI_MESSAGES.noTab));
+    await approved(t);
+    const shell = t.manager.shells.get(t.manager.aiSessionFor('srv_a')!.id)!;
+    expect(await t.call('list_commands', { server: 'srv_a' })).toEqual(ok('[暂无命令记录]'));
+    const uptime: CommandInfo = { id: 1, by: 'owner', command: 'uptime', startedAt: 0, endedAt: 1500, exitCode: 0, state: 'done' };
+    shell.commands = [uptime];
+    expect((await t.call('list_commands', { server: 'srv_a' })).ok).toBe(true);
+    expect(await t.call('read_command_output', { server: 'srv_a', id: 1 })).toEqual(ok('[#1 用户 · exit 0] uptime\noutput of 1'));
+    expect(await t.call('read_command_output', { server: 'srv_a', id: 2 })).toEqual(
+      err('未找到编号为 2 的命令。只保留最近 100 条，可调用 list_commands 查看'),
+    );
+    expect(await t.call('read_command_output', { server: 'srv_a' })).toEqual(err('参数 id 应为 list_commands 列出的编号（正整数）'));
+    shell.earlier = [uptime];
+    expect(await t.call('run_command', { server: 'srv_a', command: 'df -h' })).toEqual(
+      ok('[exit 0]\nran df -h\n[自上次操作以来，用户在该终端执行了 1 条命令：#1 uptime（exit 0）。可用 read_command_output 查看输出]'),
+    );
+  });
+
   it('close_session：断开、去掉 AI 标志，保留确认；之后 run_command 新开一个不用再问', async () => {
     const t = setup();
     await approved(t);
@@ -679,6 +817,21 @@ describe('AI 标签页', () => {
       ['command', 'srv_a', 'true'],
       ['command', 'srv_a', 'ls -l'],
       ['stop', 'srv_a', '停止使用'],
+    ]);
+  });
+
+  it('命令栏历史：真正执行的命令各记一条（重复的也记），参数不对、没发出去的不记', async () => {
+    const t = setup();
+    await approved(t);
+    await t.call('run_command', { server: 'srv_a', command: 'ls -l' });
+    await t.call('run_command', { server: 'srv_a', command: 'ls -l' });
+    await t.call('run_command', { server: 'srv_a', command: 'cd /opt\r\ngit pull' });
+    expect(await t.call('run_command', { server: 'srv_a', command: 'ls\x03' })).toMatchObject({ ok: false });
+    expect(t.history).toEqual([
+      ['true', 'srv_a'],
+      ['ls -l', 'srv_a'],
+      ['ls -l', 'srv_a'],
+      ['cd /opt\ngit pull', 'srv_a'],
     ]);
   });
 

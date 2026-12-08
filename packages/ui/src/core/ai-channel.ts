@@ -1,10 +1,22 @@
 import type { AiChannelPlatform, AiReply, AiRequest, AuthConfig, SshBackend } from '../types';
-import { AiError, realClock, type AiClock, type AiShell, type BusyReason } from './ai-shell';
+import {
+  AiError,
+  COMMAND_LOG_MAX,
+  realClock,
+  type AiClock,
+  type AiShell,
+  type AiShellMode,
+  type BusyReason,
+  type CommandBy,
+  type CommandInfo,
+  type CommandOutput,
+} from './ai-shell';
 import { isAiAllowed, withFolderAllowed, withServerAllowed } from './ai-allow';
 import { aiLogStore, aiSettingsStore, appendAiLog, type AiLogData, type AiLogKind, type AiSettings } from './ai-store';
 import { connectStatusOf, connectStatusStore, type ConnectStatus, type ConnectStatusData } from './connect-status';
 import { formatAgo } from './format';
 import { getFolder, hostsStore, type HostsData, type ServerRecord } from './hosts-store';
+import { pushHistory } from './history-store';
 import type { OpenSessionOptions, SessionInfo, WorkspaceSnapshot } from './session-manager';
 import { Store } from './store';
 import type { VersionedStore } from './versioned-store';
@@ -30,6 +42,7 @@ export const AI_MESSAGES = {
   turnedOff: '用户已关闭 AI 接入',
   noServers: '没有允许 AI 使用的服务器',
   empty: '[终端中暂无内容]',
+  nothingNew: '[自上次读取以来暂无新内容]',
   sent: '已发送',
   closed: '已结束使用，连接已断开',
   badRemotePath: '远程路径须为绝对路径，或以 ~/ 开头',
@@ -86,6 +99,125 @@ export function formatRunning(seconds: number, output: readonly string[], scroll
 
 export function formatBusy(reason: BusyReason, recent: readonly string[]): string {
   return [`终端正忙：${reason}。最近的终端内容：`, ...truncateOutput(recent)].join('\n');
+}
+
+// ---------- 命令记录、只读新内容、查找 ----------
+
+/** 命令文字放进一行：换行换成空格，超长截断 */
+function oneLine(s: string, max: number): string {
+  const flat = s.replace(/[\t\r\n]+/g, ' ').trim();
+  const chars = Array.from(flat);
+  return chars.length <= max ? flat : `${chars.slice(0, max).join('')}…`;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** 本机时间 时:分:秒 */
+export function clockTime(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+/** 耗时：不到 1 分钟写到 0.1 秒 */
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, ms) / 1000;
+  if (s < 60) return `${Math.round(s * 10) / 10} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${Math.floor(s % 60)} 秒`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+const BY_LABEL: Record<CommandBy, string> = { owner: '用户', ai: 'AI' };
+
+function exitLabel(c: CommandInfo): string {
+  if (c.state === 'running') return '运行中';
+  if (c.state === 'lost') return '连接断开';
+  return c.exitCode === null ? '?' : String(c.exitCode);
+}
+
+/** 第 2、3 档分不出所有者的命令，如实说明 */
+const MODE_NOTE: Partial<Record<AiShellMode, string>> = {
+  marker: '[该终端的 shell 未装上提示符钩子：只列出 AI 执行的命令，用户手动执行的命令无法区分，可用 read_terminal 查看]',
+  quiet: '[该终端无法识别命令的开始和结束：只列出 AI 执行的命令，结束时间按输出停止推测，退出码未知]',
+};
+
+export const LIST_COMMANDS_DEFAULT = 20;
+export const LIST_COMMANDS_MAX = 100;
+
+/** list_commands：最旧的在前，制表符分隔 */
+export function formatCommandList(list: readonly CommandInfo[], mode: AiShellMode | null, limit: number): string {
+  const note = mode ? MODE_NOTE[mode] : undefined;
+  const shown = list.slice(-limit);
+  const head = [
+    ...(note ? [note] : []),
+    ...(shown.length < list.length ? [`[共 ${list.length} 条，只列出最近 ${shown.length} 条]`] : []),
+  ];
+  if (shown.length === 0) return [...head, '[暂无命令记录]'].join('\n');
+  return [
+    ...head,
+    'id\t执行者\t开始\t耗时\t退出码\t命令',
+    ...shown.map((c) =>
+      [
+        c.id,
+        BY_LABEL[c.by],
+        clockTime(c.startedAt),
+        c.endedAt === null ? '-' : formatDuration(c.endedAt - c.startedAt),
+        exitLabel(c),
+        oneLine(c.command, 200) || '-',
+      ].join('\t'),
+    ),
+  ].join('\n');
+}
+
+/** read_command_output：第一行写明是哪条、结束了没有，后面是输出（照常截断） */
+export function formatCommandOutput(out: CommandOutput): string {
+  const c = out.info;
+  const state = c.state === 'running' ? '仍在运行' : c.state === 'lost' ? '连接断开，未等到结束' : `exit ${c.exitCode ?? '?'}`;
+  const head = `[#${c.id} ${BY_LABEL[c.by]} · ${state}] ${oneLine(c.command, 200)}`;
+  if (out.gone) return `${head}\n[该命令的输出已不在终端缓冲区中（已滚出或被清空）]`;
+  return [head, ...(out.scrolledOut ? [SCROLLED_OUT] : []), ...truncateOutput(out.output)].join('\n');
+}
+
+/** run_command 末尾：这条命令发出之前用户执行过、AI 还不知道的命令。最多列 5 条 */
+export function earlierNotice(list: readonly CommandInfo[]): string {
+  const shown = list.slice(-5);
+  const items = shown.map((c) => `#${c.id} ${oneLine(c.command, 80)}（${c.state === 'done' ? `exit ${c.exitCode ?? '?'}` : exitLabel(c)}）`);
+  const more = list.length > shown.length ? `等 ${list.length} 条` : '';
+  return `[自上次操作以来，用户在该终端执行了 ${list.length} 条命令：${items.join('、')}${more}。可用 read_command_output 查看输出]`;
+}
+
+export const GREP_MAX = 200;
+export const GREP_CONTEXT_DEFAULT = 2;
+export const GREP_CONTEXT_MAX = 10;
+
+/**
+ * 按关键字查找（不区分大小写，按文字匹配，不当正则）：匹配的行写「行号:内容」，前后的行写「行号-内容」，
+ * 不相连的几段之间隔一行「--」，和 grep -n -C 一样。行号从查找范围的第一行算起
+ */
+export function grepLines(lines: readonly string[], query: string, context: number): { out: string[]; matches: number } {
+  const q = query.toLowerCase();
+  const hits = new Set<number>();
+  lines.forEach((l, i) => {
+    if (l.toLowerCase().includes(q)) hits.add(i);
+  });
+  const out: string[] = [];
+  let shownTo = -1;
+  for (const i of hits) {
+    const from = Math.max(0, i - context, shownTo + 1);
+    const to = Math.min(lines.length - 1, i + context);
+    if (from > to) continue;
+    if (shownTo >= 0 && from > shownTo + 1) out.push('--');
+    for (let j = from; j <= to; j++) out.push(`${j + 1}${hits.has(j) ? ':' : '-'}${lines[j]}`);
+    shownTo = to;
+  }
+  return { out, matches: hits.size };
+}
+
+export function formatGrep(lines: readonly string[], query: string, context: number, scrolledOut: boolean): string {
+  const { out, matches } = grepLines(lines, query, context);
+  const note = scrolledOut ? [SCROLLED_OUT] : [];
+  if (matches === 0) return [...note, `[未找到「${oneLine(query, GREP_MAX)}」]`].join('\n');
+  return [...note, `[共 ${matches} 行匹配]`, ...truncateOutput(out)].join('\n');
 }
 
 export interface ServerListRow {
@@ -303,13 +435,16 @@ export interface AiChannelState {
   queuedConfirms: number;
 }
 
+/** 控制器用到的 AI 终端能力（core/ai-shell.ts）；测试里用替身 */
+export type AiShellApi = Pick<AiShell, 'run' | 'read' | 'readText' | 'input' | 'listCommands' | 'commandOutput' | 'mode'>;
+
 /** 控制器要的会话层能力，SessionManager 都有；测试里用替身 */
 export interface AiSessionHost {
   subscribe(listener: () => void): () => void;
   getSnapshot(): WorkspaceSnapshot;
   openSession(options: OpenSessionOptions, replaceTabId?: string | null, ai?: { client: string } | null): string;
   aiSessionFor(serverId: string): SessionInfo | null;
-  aiShell(id: string): Pick<AiShell, 'run' | 'read' | 'input'> | null;
+  aiShell(id: string): AiShellApi | null;
   clearAi(id: string, reason: string): void;
   endAiSession(id: string, reason: string): void;
   requestReconnect(id: string): Promise<void>;
@@ -333,6 +468,8 @@ export interface AiChannelDeps {
   clock?: AiClock;
   /** 现在的时间（毫秒），算「多久以前」用 */
   now?: () => number;
+  /** AI 执行的命令记进命令栏「历史 ▾」（带 AI 标记）；默认写 core/history-store.ts */
+  addHistory?: (command: string, target: string) => void;
 }
 
 /** 等人处理（确认框、连接时的弹框）最多这么久，之后先回「请稍后重试」，弹框留着 */
@@ -365,6 +502,7 @@ export class AiChannel {
   private readonly clock: AiClock;
   private readonly connectStatus: Store<ConnectStatusData>;
   private readonly now: () => number;
+  private readonly addHistory: (command: string, target: string) => void;
 
   private confirmPrompt: AiConfirmPrompt = async () => false;
   /** 本次运行里同意过的服务器；不落盘，退出就忘 */
@@ -387,6 +525,7 @@ export class AiChannel {
     this.clock = deps.clock ?? realClock;
     this.connectStatus = deps.connectStatus ?? connectStatusStore;
     this.now = deps.now ?? Date.now;
+    this.addHistory = deps.addHistory ?? ((command, target) => pushHistory(command, target, 'ai'));
   }
 
   /** 挂上请求处理；设置里开着就开始监听。返回停止函数（React 的 useEffect 直接返回它） */
@@ -496,6 +635,10 @@ export class AiChannel {
         return this.runCommand(client, args);
       case 'read_terminal':
         return this.readTerminal(args);
+      case 'list_commands':
+        return this.listCommands(args);
+      case 'read_command_output':
+        return this.readCommandOutput(args);
       case 'send_input':
         return this.sendInput(args);
       case 'close_session':
@@ -536,19 +679,63 @@ export class AiChannel {
     await this.gate(server, client);
     const id = await this.ensureSession(server, client);
     const shell = this.shellOf(id);
-    const outcome = await shell.run(command, Math.round(timeout * 1000), () => this.record(server.id, server.name, 'command', command));
+    // 真正发到终端时才记：AI 操作记录一条，命令栏「历史 ▾」一条
+    const outcome = await shell.run(command, Math.round(timeout * 1000), () => {
+      this.record(server.id, server.name, 'command', command);
+      this.addHistory(command, server.name);
+    });
     if (outcome.kind === 'busy') throw new AiError(formatBusy(outcome.reason, outcome.recent));
-    if (outcome.kind === 'running') return formatRunning(timeout, outcome.output, outcome.scrolledOut);
-    return formatRunResult(outcome.exitCode, outcome.output, outcome.scrolledOut);
+    const text =
+      outcome.kind === 'running'
+        ? formatRunning(timeout, outcome.output, outcome.scrolledOut)
+        : formatRunResult(outcome.exitCode, outcome.output, outcome.scrolledOut);
+    return outcome.earlier?.length ? `${text}\n${earlierNotice(outcome.earlier)}` : text;
   }
 
+  /**
+   * 三种读法：默认取最后若干行；since 为 last 时只取 AI 上次读取或执行命令之后的新内容；
+   * 给了 grep 时在缓冲区（或新内容）里按关键字查找，带前后几行
+   */
   private async readTerminal(args: Args): Promise<string> {
     const server = this.server(args);
     const lines = numberArg(args, 'lines', 1, READ_LINES_MAX, READ_LINES_DEFAULT, true);
-    const wait = numberArg(args, 'wait_seconds', 0, READ_WAIT_MAX, 0);
-    const info = this.openTab(server);
-    const text = await this.shellOf(info.id).read(lines, Math.round(wait * 1000));
+    const waitMs = Math.round(numberArg(args, 'wait_seconds', 0, READ_WAIT_MAX, 0) * 1000);
+    const sinceArg = stringArg(args, 'since', { required: false, max: 16 });
+    if (sinceArg !== undefined && sinceArg !== 'last') throw new AiError('参数 since 只能是 last');
+    const since = sinceArg === 'last';
+    const grep = stringArg(args, 'grep', { required: false, max: GREP_MAX });
+    const context = numberArg(args, 'context', 0, GREP_CONTEXT_MAX, GREP_CONTEXT_DEFAULT, true);
+    const shell = this.shellOf(this.openTab(server).id);
+    if (grep !== undefined) {
+      if (!grep.trim()) throw new AiError('参数 grep 不能为空');
+      const r = await shell.readText({ since, waitMs, markSeen: false });
+      return formatGrep(r.lines, grep, context, r.scrolledOut);
+    }
+    if (since) {
+      const r = await shell.readText({ since: true, waitMs, markSeen: true });
+      if (r.lines.length === 0) return r.scrolledOut ? SCROLLED_OUT : AI_MESSAGES.nothingNew;
+      return [...(r.scrolledOut ? [SCROLLED_OUT] : []), ...truncateOutput(r.lines)].join('\n');
+    }
+    const text = await shell.read(lines, waitMs);
     return text.length ? truncateOutput(text).join('\n') : AI_MESSAGES.empty;
+  }
+
+  private async listCommands(args: Args): Promise<string> {
+    const server = this.server(args);
+    const limit = numberArg(args, 'limit', 1, LIST_COMMANDS_MAX, LIST_COMMANDS_DEFAULT, true);
+    const shell = this.shellOf(this.openTab(server).id);
+    const list = await shell.listCommands();
+    return formatCommandList(list, shell.mode, limit);
+  }
+
+  private async readCommandOutput(args: Args): Promise<string> {
+    const server = this.server(args);
+    const id = args.id;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) throw new AiError('参数 id 应为 list_commands 列出的编号（正整数）');
+    const shell = this.shellOf(this.openTab(server).id);
+    const out = await shell.commandOutput(id);
+    if (!out) throw new AiError(`未找到编号为 ${id} 的命令。只保留最近 ${COMMAND_LOG_MAX} 条，可调用 list_commands 查看`);
+    return formatCommandOutput(out);
   }
 
   private async sendInput(args: Args): Promise<string> {
@@ -605,7 +792,7 @@ export class AiChannel {
     return info;
   }
 
-  private shellOf(id: string): Pick<AiShell, 'run' | 'read' | 'input'> {
+  private shellOf(id: string): AiShellApi {
     const shell = this.manager.aiShell(id);
     if (!shell) throw new AiError(this.sessionInfo(id) ? AI_MESSAGES.stopped : AI_MESSAGES.tabClosed);
     return shell;

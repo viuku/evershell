@@ -23,6 +23,11 @@ export const followTerminalDir = new PersistentStore<boolean>('evershell.files.f
   typeof raw === 'boolean' ? raw : fb,
 );
 
+/** 文件区进一个目录后，趁空闲预读它下面的子文件夹（core/file-browser.ts；所有者 2026-12-08 定，默认开） */
+export const preloadSubfolders = new PersistentStore<boolean>('evershell.files.preload', true, (raw, fb) =>
+  typeof raw === 'boolean' ? raw : fb,
+);
+
 /** 终端下面的底栏（文件 / 命令）显示着没有，命令栏右边的箭头切换 */
 export const bottomPanelOpen = new PersistentStore<boolean>('evershell.bottom-open', true, (raw, fb) =>
   typeof raw === 'boolean' ? raw : fb,

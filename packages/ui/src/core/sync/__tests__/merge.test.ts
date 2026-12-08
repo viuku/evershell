@@ -262,6 +262,19 @@ describe('第一次登录的合并：同一个 id 两边都有', () => {
     expect(plan.downloaded).toMatchObject({ history: 1, recents: 1 });
   });
 
+  it('历史里 AI 执行的带着标记合进来，另算上限，不挤掉本机用户自己的 300 条', () => {
+    const own = Array.from({ length: 300 }, (_, i) => ({ id: `h_${i}`, at: 1000 + i, cmd: `own ${i}`, target: 'a' }));
+    const cloudAi = Array.from({ length: 120 }, (_, i) =>
+      rec('history', `ai_${i}`, { id: `ai_${i}`, at: 5000 + i, cmd: `ai ${i}`, target: 'a', by: 'ai' }),
+    );
+    const plan = planFirstMerge(local({ history: own }), cloudAi, ME);
+    expect(plan.history.filter((h) => !h.by)).toHaveLength(300);
+    const ai = plan.history.filter((h) => h.by === 'ai');
+    expect(ai).toHaveLength(100);
+    expect(ai[0]).toEqual({ id: 'ai_119', at: 5119, cmd: 'ai 119', target: 'a', by: 'ai' });
+    expect(ai.at(-1)?.id).toBe('ai_20');
+  });
+
   it('known_hosts 同一行 id 一样，不重复加', () => {
     const plan = planFirstMerge(
       local({ knownHosts: new Map([['k1', 'a.example ssh-ed25519 AAAA']]) }),

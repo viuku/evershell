@@ -195,6 +195,23 @@
   }
 }
 
+/* 正在向服务器核对列表：「刷新」图标顺着箭头方向（顺时针）转，绕圆弧的圆心（图标 24 格里的 12, 11.1）转，不晃
+   （所有者 2026-12-08 定：不要另画圆圈，像下载进度）。减少动态效果时不转，只换成强调色 */
+.files__refresh--spin svg {
+  transform-origin: 50% 46.25%;
+  animation: files-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .files__refresh--spin {
+    color: var(--accent);
+  }
+
+  .files__refresh--spin svg {
+    animation: none;
+  }
+}
+
 .files__inner {
   min-width: 560px;
 }

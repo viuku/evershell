@@ -29,6 +29,7 @@ import { connectStatusStore, recordConnectFail, recordConnectOk, type ConnectSta
 import { getServer, hostsStore } from './hosts-store';
 import { cleanRequest } from './keyboard-interactive';
 import { FileBrowser } from './file-browser';
+import { preloadSubfolders } from './settings';
 import { pushHistory } from './history-store';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce, type AskableHostKeyProblem, type HostKeyDecision } from './known-hosts';
 import { hasOpenModal } from './modal-stack';
@@ -977,7 +978,7 @@ export class SessionManager {
       entry.sysInfo.set({ status: 'idle' });
       entry.stopMonitor = session.watchMonitor((s) => entry.monitor.push(s), MONITOR_INTERVAL);
       if (entry.detail.procs || entry.detail.sockets) session.setMonitorDetail(entry.detail);
-      entry.files = new FileBrowser(session);
+      entry.files = new FileBrowser(session, { preload: () => preloadSubfolders.get() });
       void entry.files.init();
       // AI 标签页：每次连上（含重连）都重新装钩子
       entry.ai?.attach((text) => session.write(encoder.encode(text)));

@@ -106,6 +106,8 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   const state = useMaybeStore(files ? files.store : null);
   // 网络慢时进目录要等一会儿，不提示的话像没点上（所有者 2026-10-23 报的）
   const slowLoading = useLingering(!!state?.loading, LOADING_DELAY_MS);
+  // 进了记住的目录、或者刷新时，列表照常显示，向服务器核对超过同样的时间才让「刷新」按钮转圈（所有者 2026-12-08 定）
+  const slowRefresh = useLingering(!!state?.refreshing, LOADING_DELAY_MS);
   const dialogs = useDialogs();
   const remoteEdit = useRemoteEdit();
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -350,7 +352,7 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
     }
     let items = got.items;
     if (items.length === 0) return;
-    const existing = dest === files.store.get().cwd ? files.store.get().entries : await files.peek(dest);
+    const existing = await files.existing(dest);
     const clashes = findClashes(items, existing);
     if (clashes.length > 0) {
       const choice = await dialogs.choose({
@@ -618,7 +620,13 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
           <button type="button" className="tb tb--sm" aria-label="新建文件夹" onClick={() => void newFolder(here())}>
             <NewFolderIcon size={14} />
           </button>
-          <button type="button" className="tb tb--sm" aria-label="刷新" onClick={() => files.refresh()}>
+          <button
+            type="button"
+            className={`tb tb--sm${slowRefresh ? ' files__refresh--spin' : ''}`}
+            aria-label="刷新"
+            aria-busy={slowRefresh || undefined}
+            onClick={() => files.refresh()}
+          >
             <RefreshIcon size={14} />
           </button>
           <button

@@ -1,9 +1,19 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { CopyItem, FileEntry, PermScope, SshSession, TransferProgress } from '../../types';
-import { chmodTargets, FileBrowser, packedLocation, removeFastCommand, renameTarget } from '../file-browser';
+import {
+  CACHE_DIR_ENTRIES_MAX,
+  CACHE_ENTRIES_MAX,
+  chmodTargets,
+  FileBrowser,
+  packedLocation,
+  PRELOAD_MAX,
+  removeFastCommand,
+  renameTarget,
+  type FileBrowserOptions,
+} from '../file-browser';
 import { fileClipboard, type ClashChoice } from '../file-clipboard';
 import { selectOnly } from '../selection';
-import { cancelTransfer, localLocation, transfersStore } from '../transfers-store';
+import { cancelTransfer, localLocation, queueTransfers, transfersStore } from '../transfers-store';
 
 const entry = (name: string, kind: FileEntry['kind'] = 'file', size = 10): FileEntry => ({
   name,
@@ -29,6 +39,10 @@ class FakeSession {
   gates = new Map<string, Promise<void>>();
   failList = new Set<string>();
   calls: string[] = [];
+  /** 列过哪些目录，按先后 */
+  lists: string[] = [];
+  /** 每次列目录时调用（测试里拨时钟） */
+  onList: (path: string) => void = () => {};
   /** 会话断开：之后一切调用都报错 */
   dead = false;
   /** 第几次上传开始断开（从 1 数） */
@@ -47,6 +61,8 @@ class FakeSession {
 
   listDir = async (path: string) => {
     this.check();
+    this.lists.push(path);
+    this.onList(path);
     await this.gates.get(path);
     if (this.failList.has(path)) throw new Error('权限不足');
     return this.dirs.get(path) ?? [];
@@ -111,12 +127,24 @@ class FakeSession {
   }
 }
 
-async function ready(fake = new FakeSession()) {
-  const files = new FileBrowser(fake.asSession());
+async function ready(fake = new FakeSession(), options?: FileBrowserOptions) {
+  const files = new FileBrowser(fake.asSession(), options);
   await files.init();
   await settle();
   return { fake, files };
 }
+
+/** 卡住 path 的下一次列目录，返回放行函数 */
+function hold(fake: FakeSession, path: string): () => void {
+  let release!: () => void;
+  fake.gates.set(
+    path,
+    new Promise<void>((r) => (release = r)).then(() => void fake.gates.delete(path)),
+  );
+  return () => release();
+}
+
+const names = (files: FileBrowser) => files.store.get().entries.map((e) => e.name);
 
 beforeEach(() => {
   transfersStore.set([]);
@@ -563,5 +591,231 @@ describe('剪切、复制、粘贴', () => {
     };
     await files.rename('/home/me', entry('a.txt'), 'b.txt');
     expect(files.store.get().opError).toBe('重命名失败：目标已存在或权限不足');
+  });
+});
+
+describe('记住进过的目录（所有者 2026-12-08 定）', () => {
+  it('再进进过的目录：立刻显示上次的列表，向服务器核对完换成新的，期间选中的保留', async () => {
+    const { fake, files } = await ready();
+    await files.open('/srv');
+    fake.dirs.set('/home/me', [entry('a.txt'), entry('new.txt'), entry('logs', 'dir')]);
+    const release = hold(fake, '/home/me');
+    const opening = files.open('/home/me');
+    expect(files.store.get()).toMatchObject({ cwd: '/home/me', loading: false, refreshing: true, error: null });
+    expect(names(files)).toEqual(['logs', 'a.txt']);
+    files.setSelection(selectOnly('a.txt'));
+    release();
+    await opening;
+    expect(files.store.get()).toMatchObject({ loading: false, refreshing: false });
+    expect(names(files)).toEqual(['logs', 'a.txt', 'new.txt']);
+    expect(files.selectedEntries().map((e) => e.name)).toEqual(['a.txt']);
+  });
+
+  it('没进过的目录照旧清空等列表；刷新当前目录时列表照常显示，只标记正在核对', async () => {
+    const { fake, files } = await ready();
+    const release = hold(fake, '/srv');
+    const opening = files.open('/srv');
+    expect(files.store.get()).toMatchObject({ cwd: '/srv', loading: true, refreshing: false, entries: [] });
+    release();
+    await opening;
+    const again = hold(fake, '/srv');
+    files.refresh();
+    expect(files.store.get()).toMatchObject({ loading: false, refreshing: true });
+    expect(names(files)).toEqual(['a.txt', 'b.txt']);
+    again();
+    await settle();
+    expect(files.store.get().refreshing).toBe(false);
+  });
+
+  it('核对失败（目录删了、没有权限）：换成失败原因，并忘掉记住的列表', async () => {
+    const { fake, files } = await ready();
+    await files.open('/srv');
+    fake.failList.add('/home/me');
+    await files.open('/home/me');
+    expect(files.store.get()).toMatchObject({ cwd: '/home/me', error: '权限不足', entries: [], refreshing: false });
+    expect(files.hasCached('/home/me')).toBe(false);
+  });
+
+  it('核对中又换了目录：旧的核对结果不覆盖新目录', async () => {
+    const { fake, files } = await ready();
+    await files.open('/srv');
+    const release = hold(fake, '/home/me');
+    const back = files.open('/home/me');
+    await files.open('/srv');
+    release();
+    await back;
+    expect(files.store.get()).toMatchObject({ cwd: '/srv', refreshing: false });
+    expect(names(files)).toEqual(['a.txt', 'b.txt']);
+  });
+
+  it('删除、重命名、移动文件夹后，它和下面各层记住的都忘掉；改动了的别的目录也忘掉', async () => {
+    const fake = new FakeSession();
+    fake.dirs.set('/home/me/logs', [entry('old', 'dir')]);
+    const { files } = await ready(fake);
+    await files.open('/home/me/logs');
+    await files.open('/home/me/logs/old');
+    await files.open('/srv');
+    await files.open('/home/me');
+    expect(['/home/me/logs', '/home/me/logs/old', '/srv'].map((d) => files.hasCached(d))).toEqual([true, true, true]);
+
+    await files.rename('/home/me', entry('logs', 'dir'), 'logs2');
+    expect(files.hasCached('/home/me/logs')).toBe(false);
+    expect(files.hasCached('/home/me/logs/old')).toBe(false);
+
+    await files.moveMany('/home/me', [entry('a.txt')], '/srv', answer('overwrite').ask);
+    expect(files.hasCached('/srv')).toBe(false);
+
+    await files.open('/home/me/logs');
+    await files.open('/home/me');
+    await files.removeMany('/home/me', [entry('logs', 'dir')]);
+    expect(files.hasCached('/home/me/logs')).toBe(false);
+  });
+
+  it('编辑器保存了别的目录里的文件：那个目录忘掉，下次进去重新列', async () => {
+    const { files } = await ready();
+    await files.open('/srv');
+    await files.open('/home/me');
+    files.refreshIfShowing('/srv');
+    expect(files.hasCached('/srv')).toBe(false);
+  });
+
+  it('查同名时，列表还没核对完就去服务器列一次，不用记住的', async () => {
+    const { fake, files } = await ready();
+    await files.open('/srv');
+    fake.dirs.set('/home/me', [entry('a.txt'), entry('fresh.txt')]);
+    const release = hold(fake, '/home/me');
+    void files.open('/home/me');
+    fake.gates.delete('/home/me');
+    expect((await files.existing('/home/me')).map((e) => e.name)).toEqual(['a.txt', 'fresh.txt']);
+    release();
+    await settle();
+    // 核对完以后直接用列好的
+    fake.lists = [];
+    expect((await files.existing('/home/me')).map((e) => e.name)).toEqual(['a.txt', 'fresh.txt']);
+    expect(fake.lists).toEqual([]);
+  });
+
+  it('上限：特别大的目录不记；合计超了丢掉最久没用到的', async () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => entry(`f${i}`));
+    const fake = new FakeSession();
+    fake.dirs.set('/huge', many(CACHE_DIR_ENTRIES_MAX + 1));
+    const third = Math.floor(CACHE_ENTRIES_MAX / 2.5);
+    for (const d of ['/a', '/b', '/c']) fake.dirs.set(d, many(third));
+    const { files } = await ready(fake);
+    await files.open('/huge');
+    expect(files.hasCached('/huge')).toBe(false);
+    await files.open('/a');
+    await files.open('/b');
+    await files.open('/a');
+    await files.open('/c');
+    expect(['/a', '/b', '/c'].map((d) => files.hasCached(d))).toEqual([true, false, true]);
+  });
+
+  it('连接断开、关标签（dispose）后全部扔掉', async () => {
+    const { files } = await ready();
+    await files.open('/srv');
+    files.dispose();
+    expect(files.hasCached('/srv')).toBe(false);
+    expect(files.hasCached('/home/me')).toBe(false);
+  });
+});
+
+describe('预读子文件夹（所有者 2026-12-08 定）', () => {
+  /** 列过的目录，不算左边树为了显示当前目录而列的 / 和 /home */
+  const lists = (fake: FakeSession) => fake.lists.filter((p) => p !== '/' && p !== '/home');
+
+  function tree() {
+    const fake = new FakeSession();
+    fake.dirs.set('/', [entry('home', 'dir')]);
+    fake.dirs.set('/home', [entry('me', 'dir')]);
+    fake.dirs.set('/home/me', [entry('a.txt'), entry('logs', 'dir'), entry('www', 'dir'), entry('.cache', 'dir'), entry('cur', 'link')]);
+    fake.dirs.set('/home/me/logs', [entry('app.log')]);
+    fake.dirs.set('/home/me/www', [entry('index.html'), entry('img', 'dir')]);
+    return fake;
+  }
+
+  it('进目录后一个一个预读下面的子文件夹，跳过隐藏的和链接；点进去、在树上展开都不用等', async () => {
+    const fake = tree();
+    const { files } = await ready(fake, { preload: () => true, preloadDelayMs: 0 });
+    await settle(10);
+    expect(lists(fake)).toEqual(['/home/me', '/home/me/logs', '/home/me/www']);
+    expect(files.hasCached('/home/me/www')).toBe(true);
+    fake.lists = [];
+    await files.toggleNode('/home/me');
+    await files.toggleNode('/home/me/www');
+    expect(fake.lists).toEqual([]);
+    const me = files.store.get().root.children?.[0]?.children?.[0];
+    expect(me?.children?.find((n) => n.name === 'www')?.children?.map((n) => n.name)).toEqual(['img']);
+    const release = hold(fake, '/home/me/www');
+    void files.open('/home/me/www');
+    expect(files.store.get()).toMatchObject({ loading: false, refreshing: true });
+    expect(names(files)).toEqual(['img', 'index.html']);
+    release();
+  });
+
+  it('开关关着不预读；预读途中关掉就停', async () => {
+    const off = tree();
+    await ready(off, { preload: () => false, preloadDelayMs: 0 });
+    await settle(10);
+    expect(lists(off)).toEqual(['/home/me']);
+
+    let on = true;
+    const fake = tree();
+    const release = hold(fake, '/home/me/logs');
+    await ready(fake, { preload: () => on, preloadDelayMs: 0 });
+    on = false;
+    release();
+    await settle(10);
+    expect(lists(fake)).toEqual(['/home/me', '/home/me/logs']);
+  });
+
+  it('用户一换目录就停：进行中的那一个读完也不记，剩下的不再读', async () => {
+    const fake = tree();
+    const release = hold(fake, '/home/me/logs');
+    const { files } = await ready(fake, { preload: () => true, preloadDelayMs: 0 });
+    await settle();
+    expect(lists(fake)).toEqual(['/home/me', '/home/me/logs']);
+    await files.open('/srv');
+    release();
+    await settle(10);
+    expect(lists(fake)).toEqual(['/home/me', '/home/me/logs', '/srv']);
+    expect(files.hasCached('/home/me/logs')).toBe(false);
+  });
+
+  it('有上传、下载在排队或进行时不预读', async () => {
+    queueTransfers('down', [{ name: 'big.iso', route: '/srv → 本机', total: 1 }]);
+    const fake = tree();
+    await ready(fake, { preload: () => true, preloadDelayMs: 0 });
+    await settle(10);
+    expect(lists(fake)).toEqual(['/home/me']);
+  });
+
+  it('/proc、/sys、/dev 下面不预读；一次最多预读 PRELOAD_MAX 个', async () => {
+    const fake = new FakeSession();
+    fake.dirs.set('/', ['proc', 'sys', 'dev', 'etc', 'srv'].map((n) => entry(n, 'dir')));
+    fake.dirs.set('/home/me', Array.from({ length: PRELOAD_MAX + 5 }, (_, i) => entry(`d${String(i).padStart(2, '0')}`, 'dir')));
+    const { files } = await ready(fake, { preload: () => true, preloadDelayMs: 0 });
+    await settle(40);
+    expect(lists(fake)).toHaveLength(1 + PRELOAD_MAX);
+    fake.lists = [];
+    await files.open('/');
+    await settle(10);
+    expect(fake.lists).toEqual(['/', '/etc', '/srv']);
+  });
+
+  it('服务器慢：预读慢了两次，这个连接就不再预读', async () => {
+    let t = 0;
+    const fake = tree();
+    fake.dirs.set('/srv', [entry('x', 'dir'), entry('y', 'dir')]);
+    fake.onList = (path) => {
+      if (path.startsWith('/home/me/')) t += 2000;
+    };
+    const { files } = await ready(fake, { preload: () => true, preloadDelayMs: 0, now: () => t });
+    await settle(10);
+    expect(lists(fake)).toEqual(['/home/me', '/home/me/logs', '/home/me/www']);
+    fake.lists = [];
+    await files.open('/srv');
+    await settle(10);
+    expect(fake.lists).toEqual(['/srv']);
   });
 });

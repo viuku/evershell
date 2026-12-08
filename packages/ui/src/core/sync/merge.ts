@@ -1,7 +1,7 @@
 import type { FolderRecord, HostsData, ServerRecord } from '../hosts-store';
 import type { KeyRecord, KeysData } from '../key-library';
 import type { Snippet } from '../snippets-store';
-import { HISTORY_MAX, type HistoryEntry } from '../history-store';
+import { capHistory, type HistoryEntry } from '../history-store';
 import { RECENTS_MAX, type RecentEntry } from '../recents-store';
 import { META_GROUPS, belowMark, isLive, stripServer } from './collections';
 import { digest } from './digest';
@@ -312,10 +312,9 @@ export function planFirstMerge(local: LocalData, remote: CloudRecord[], deviceId
     if (!l) fromCloudHistory.add(c.id);
     if (!l || (digest(l) !== digest(v) && formatHlc(l.at, 0, deviceId) <= c.hlc)) historyById.set(c.id, v);
   }
-  const history = [...historyById.values()]
-    .filter((h) => !belowMark('history', h, marks))
-    .sort((a, b) => b.at - a.at)
-    .slice(0, HISTORY_MAX);
+  const history = capHistory(
+    [...historyById.values()].filter((h) => !belowMark('history', h, marks)).sort((a, b) => b.at - a.at),
+  );
   downloaded.history = history.filter((h) => fromCloudHistory.has(h.id)).length;
 
   // ---------- 最近连接：服务器 id 跟着去重改；同一台留新的 ----------

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { commandBarText, commandBoxMaxHeight } from '../../core/command-bar';
-import { clearHistory, historyStore, historyText, recentCommands } from '../../core/history-store';
+import { clearHistory, historyItems, historyStore, historyText } from '../../core/history-store';
 import { isImeKey, shiftEnterLabel, shortcutLabel } from '../../core/platform';
 import type { SessionStatus } from '../../core/session-manager';
 import { useStore } from '../../core/store';
@@ -47,7 +47,7 @@ export function CommandBar(props: Props) {
   const noticeTimer = useRef(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const history = useStore(historyStore);
-  const commands = useMemo(() => recentCommands(history), [history]);
+  const historyList = useMemo(() => historyItems(history), [history]);
   const dialogs = useDialogs();
 
   useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
@@ -131,7 +131,7 @@ export function CommandBar(props: Props) {
         direction="up"
         panel={(close) => (
           <HistoryMenu
-            commands={commands}
+            items={historyList}
             onClose={close}
             onEscape={focusInput}
             onPick={(c) => {

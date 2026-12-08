@@ -45,10 +45,47 @@ export class AiError extends Error {}
 
 export type BusyReason = '上一条命令仍在运行' | '终端中有命令正在执行' | '终端中有尚未发送的输入';
 
+/**
+ * done、running 里的 earlier：这条 AI 命令发出之前，所有者执行了、AI 还没被告知的命令（只有钩子模式分得出）；
+ * 没有时不带这一项
+ */
 export type RunOutcome =
   | { kind: 'busy'; reason: BusyReason; recent: string[] }
-  | { kind: 'done'; exitCode: number | null; output: string[]; scrolledOut: boolean }
-  | { kind: 'running'; output: string[]; scrolledOut: boolean };
+  | { kind: 'done'; exitCode: number | null; output: string[]; scrolledOut: boolean; earlier?: CommandInfo[] }
+  | { kind: 'running'; output: string[]; scrolledOut: boolean; earlier?: CommandInfo[] };
+
+// ---------- 命令记录 ----------
+
+/** 谁执行的：经 run_command 发出、或 AI 用 send_input 按的回车算 AI，其余算所有者 */
+export type CommandBy = 'owner' | 'ai';
+/** running：还没结束；done：结束了；lost：没等到结束连接就断了 */
+export type CommandState = 'running' | 'done' | 'lost';
+
+/** 命令记录里的一条（list_commands 用） */
+export interface CommandInfo {
+  /** 本标签页里从 1 起，不重复 */
+  id: number;
+  by: CommandBy;
+  /** 命令文字。所有者的从终端缓冲区取（多行命令带着续行提示符）；取不到为空串 */
+  command: string;
+  startedAt: number;
+  endedAt: number | null;
+  exitCode: number | null;
+  state: CommandState;
+}
+
+/** read_command_output 用：一条命令的输出 */
+export interface CommandOutput {
+  info: CommandInfo;
+  output: string[];
+  /** 开头一段已滚出缓冲区（或被清空），output 从缓冲区最上面取 */
+  scrolledOut: boolean;
+  /** 整段输出都已不在缓冲区里 */
+  gone: boolean;
+}
+
+/** 命令记录最多留几条，再多从最旧的丢起 */
+export const COMMAND_LOG_MAX = 100;
 
 // ---------- 发给 shell 的字 ----------
 
@@ -301,6 +338,33 @@ interface Running {
   prompt: string;
   done: Deferred<{ exitCode: number | null; output: string[]; scrolledOut: boolean }>;
   quietTimer: unknown;
+  /** 逐条标记、按安静判断时这条命令在命令记录里的那一条（钩子模式由提示符标记记，这里为 null） */
+  log: Logged | null;
+}
+
+/** 命令记录里的一条（内部）。位置都用 xterm 的 marker 记，跟着滚动走，滚出缓冲区就失效 */
+interface Logged {
+  id: number;
+  by: CommandBy;
+  /** AI 发的命令原文；所有者的为 null，从缓冲区取（取到后存进 resolved） */
+  text: string | null;
+  resolved: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  exitCode: number | null;
+  state: CommandState;
+  /** 命令文字的起点（提示符后面）；不知道时为 null，这时从 promptFrom 取、去掉提示符 */
+  line: Anchor | null;
+  /** line 为 null 时：提示符标记到达时的位置（提示符就从这里开始画） */
+  promptFrom: Anchor | null;
+  /** 命令开始执行（C 标记）的位置；没有 C 为 null */
+  exec: Anchor | null;
+  /** 输出结束的位置（下一个提示符标记、D 标记、安静判断或断开时的光标） */
+  end: Anchor | null;
+  /** 输出最后一行末尾是 zsh PROMPT_SP 补的 %，取的时候去掉 */
+  stripMark: boolean;
+  /** 没有 C 时 AI 单行命令的回显占几行（输出从 line 往下数这么多行开始）；0 表示回显和输出一起带上 */
+  echo: number;
 }
 
 /** 状态变化时通知（界面不用；控制器的测试和以后的状态显示用） */
@@ -338,12 +402,32 @@ export class AiShell {
   private draft = false;
   private running: Running | null = null;
 
+  // 命令记录（list_commands、read_command_output）
+  private readonly now: () => number;
+  private log: Logged[] = [];
+  private nextId = 1;
+  /** 还没结束的那条（钩子模式：回车之后、下一个提示符之前） */
+  private open: Logged | null = null;
+  /** 钩子模式：最近一个提示符标记到达时的位置 */
+  private promptMark: Anchor | null = null;
+  /** 钩子模式：提示符后面第一次有输入时的光标位置，也就是命令文字的起点 */
+  private lineStart: Anchor | null = null;
+  /** 最近一次认出来的提示符（起点那一行光标前面的文字），用来从没有起点的命令文字里去掉提示符 */
+  private promptText = '';
+  /** 一次敲进去好几个回车（粘贴多行、AI 的多行命令）时，后面几条命令算谁的 */
+  private extra: { by: CommandBy; left: number } | null = null;
+  /** AI 上次读取或执行命令时终端写到了哪里（read_terminal 的 since） */
+  private seen: Anchor | null = null;
+  /** 告诉过 AI 的命令记录编号到几（run_command 末尾提醒所有者执行过的命令） */
+  private noticed = 0;
+
   constructor(
     private readonly term: Terminal,
-    opts: { token?: string; clock?: AiClock } = {},
+    opts: { token?: string; clock?: AiClock; now?: () => number } = {},
   ) {
     this.token = opts.token ?? newAiToken();
     this.clock = opts.clock ?? realClock;
+    this.now = opts.now ?? Date.now;
     this.osc = term.parser.registerOscHandler(AI_OSC, (data) => {
       const m = parseMarker(data, this.token);
       if (m) this.onMarker(m);
@@ -395,6 +479,7 @@ export class AiShell {
     this.sawOutput = false;
     this.offReason = reason;
     this.phaseValue = 'off';
+    this.loseOpen();
     this.failWaiters(reason);
   }
 
@@ -435,7 +520,7 @@ export class AiShell {
       this.queuedInput += text;
       return;
     }
-    this.track(text);
+    this.track(text, 'owner');
     this.send?.(text);
   }
 
@@ -482,19 +567,19 @@ export class AiShell {
     const input = mode === 'marker' ? markerInput(cmd, this.token, this.statusVar) : hookInput(cmd);
     const multi = mode === 'marker' ? tailOnOwnLine(cmd) : cmd.includes('\n');
     const typed = input.replace(/\r$/, '');
-    const running: Running = {
-      start,
-      exec: null,
-      echo: multi ? 0 : echoRows(start.col, typed, this.term.cols),
-      prompt,
-      done: deferred(),
-      quietTimer: null,
-    };
+    const echo = multi ? 0 : echoRows(start.col, typed, this.term.cols);
+    const running: Running = { start, exec: null, echo, prompt, done: deferred(), quietTimer: null, log: null };
+    const earlier = this.unseenOwnerCommands();
+    const enters = input.split('\r').length - 1;
+    // 命令记录：钩子模式由提示符标记记（一次敲进去的几条命令也分得开），另两档在这里记、结束时一起收
+    if (mode === 'hook') this.submit('ai', cmd, this.anchor(), echo, enters);
+    else running.log = this.addEntry({ by: 'ai', text: cmd, line: this.anchor(), echo });
     this.running = running;
     if (mode === 'hook') this.atPrompt = false;
     send(input);
     onSent?.();
     if (mode === 'quiet') this.armQuiet(running);
+    const extra = earlier.length > 0 ? { earlier } : {};
 
     let timer: unknown = null;
     const timeout = new Promise<'timeout'>((r) => {
@@ -502,7 +587,10 @@ export class AiShell {
     });
     try {
       const result = await Promise.race([running.done.promise, timeout]);
-      if (result !== 'timeout') return { kind: 'done', ...result };
+      if (result !== 'timeout') {
+        this.markSeen();
+        return { kind: 'done', ...result, ...extra };
+      }
     } finally {
       this.clock.clearTimeout(timer);
     }
@@ -510,42 +598,92 @@ export class AiShell {
     this.ensureLive();
     const { from, scrolledOut } = this.outputStart(running);
     const end = this.cursor();
-    return { kind: 'running', output: extractLines(this.term.buffer.active, from, end), scrolledOut };
+    this.markSeen();
+    return { kind: 'running', output: extractLines(this.term.buffer.active, from, end), scrolledOut, ...extra };
   }
 
   /** 最后 lines 行。waitMs > 0 时先等这么久（AI 命令提前结束就不再等） */
   async read(lines: number, waitMs: number): Promise<string[]> {
-    this.ensureLive();
-    if (waitMs > 0) {
-      const r = this.running;
-      let timer: unknown = null;
-      await Promise.race([
-        new Promise<void>((res) => {
-          timer = this.clock.setTimeout(res, waitMs);
-        }),
-        r ? r.done.promise.then(() => {}, () => {}) : new Promise<void>(() => {}),
-      ]);
-      this.clock.clearTimeout(timer);
-    }
-    await this.flush();
-    this.ensureLive();
-    return tailLines(this.term.buffer.active, lines);
+    const { lines: all } = await this.readText({ since: false, waitMs, markSeen: true });
+    return all.slice(-lines);
   }
 
-  /** AI 送一段文字或按键。和所有者敲字一样算进“有未发送的输入” */
+  /**
+   * read_terminal 的新读法：since 为 true 时取 AI 上次读取或执行命令之后新出现的内容（含所有者敲的命令），
+   * 否则取整个缓冲区。markSeen 为 true 时把“上次读到哪里”挪到现在（按关键字查找不挪：AI 没看全）。
+   * 上次的位置已滚出缓冲区时从最上面取，scrolledOut 为 true
+   */
+  async readText(opts: { since: boolean; waitMs: number; markSeen: boolean }): Promise<{ lines: string[]; scrolledOut: boolean }> {
+    this.ensureLive();
+    await this.waitOutput(opts.waitMs);
+    await this.flush();
+    this.ensureLive();
+    const buf = this.term.buffer.active;
+    let from: BufferPos = { row: 0, col: 0 };
+    let scrolledOut = false;
+    if (opts.since && this.seen) {
+      const row = this.rowOf(this.seen);
+      if (row < 0) scrolledOut = true;
+      else from = { row, col: this.seen.col };
+    }
+    const last = buf.length - 1;
+    const lines = extractLines(buf, from, { row: last, col: buf.getLine(last)?.length ?? 0 });
+    if (opts.markSeen) this.markSeen();
+    return { lines, scrolledOut };
+  }
+
+  /** AI 送一段文字或按键。和所有者敲字一样算进“有未发送的输入”；在提示符后面按的回车，这条命令记成 AI 执行的 */
   async input(bytes: string): Promise<void> {
     await this.whenReady();
     this.ensureLive();
     const send = this.send;
     if (!send) throw new AiError(this.offReason);
-    this.track(bytes);
+    this.track(bytes, 'ai');
     send(bytes);
+  }
+
+  /** 命令记录，最旧的在前。调用后算作已告知 AI，之后 run_command 不再提醒这些命令 */
+  async listCommands(): Promise<CommandInfo[]> {
+    this.ensureLive();
+    await this.flush();
+    this.noticed = this.nextId - 1;
+    return this.log.map((e) => this.infoOf(e));
+  }
+
+  /** 一条命令的输出；编号不在记录里返回 null。还在运行的取到目前为止 */
+  async commandOutput(id: number): Promise<CommandOutput | null> {
+    this.ensureLive();
+    await this.flush();
+    const e = this.log.find((x) => x.id === id);
+    if (!e) return null;
+    return { info: this.infoOf(e), ...this.outputOf(e) };
   }
 
   // ---------- 内部 ----------
 
   private ensureLive(): void {
     if (this.disposed) throw new AiError(this.disposed);
+  }
+
+  /** read_terminal 的 wait_seconds：等这么久，AI 命令提前结束就不再等 */
+  private async waitOutput(waitMs: number): Promise<void> {
+    if (waitMs <= 0) return;
+    const r = this.running;
+    let timer: unknown = null;
+    await Promise.race([
+      new Promise<void>((res) => {
+        timer = this.clock.setTimeout(res, waitMs);
+      }),
+      r ? r.done.promise.then(() => {}, () => {}) : new Promise<void>(() => {}),
+    ]);
+    this.clock.clearTimeout(timer);
+  }
+
+  /** AI 看过终端了：since 从这里算起，之前的命令记录不再提醒 */
+  private markSeen(): void {
+    disposeAnchor(this.seen);
+    this.seen = this.anchor();
+    this.noticed = this.nextId - 1;
   }
 
   /** 等 xterm 把已经收到的输出都解析完，光标位置、缓冲区才是最新的 */
@@ -560,10 +698,21 @@ export class AiShell {
   }
 
   private anchor(): Anchor {
-    const pos = this.cursor();
+    return this.anchorAt(this.cursor());
+  }
+
+  /** 缓冲区里某个位置的锚点（marker 按和光标所在行的距离建） */
+  private anchorAt(pos: BufferPos): Anchor {
+    const buf = this.term.buffer.active;
     // 备用屏幕上建不了 marker（xterm 返回 undefined），就记行号
-    const marker = this.term.buffer.active.type === 'normal' ? this.term.registerMarker(0) : undefined;
+    const marker = buf.type === 'normal' ? this.term.registerMarker(pos.row - (buf.baseY + buf.cursorY)) : undefined;
     return { marker, ...pos };
+  }
+
+  /** 锚点现在的位置；已经滚出缓冲区返回 null */
+  private posOf(a: Anchor): BufferPos | null {
+    const row = this.rowOf(a);
+    return row < 0 ? null : { row, col: a.col };
   }
 
   /** 锚点现在在第几行；已经滚出缓冲区返回 -1 */
@@ -590,29 +739,36 @@ export class AiShell {
       this.atPrompt = true;
       this.draft = false;
       if (this.running) this.complete(this.running, exitCodeOf(m.param), true);
+      this.logPrompt(exitCodeOf(m.param));
     } else if (m.event === 'C') {
       this.atPrompt = false;
       if (this.running && !this.running.exec) this.running.exec = this.anchor();
+      this.logExec();
     } else if (m.event === 'D') {
       if (this.running) this.complete(this.running, exitCodeOf(m.param), false);
     }
   }
 
+  /**
+   * 提示符标记到达时输出的终点。zsh 在显示提示符前（precmd 之前）先输出 PROMPT_SP：输出没以换行结尾时，
+   * 在行尾补一个反白的 % 并折到下一行。这时光标在折出来的空行开头，输出的最后一行末尾多了那个 %（root 是 #）
+   */
+  private promptEnd(fromRow: number): { end: BufferPos; stripMark: boolean } {
+    const end = this.cursor();
+    const line = this.term.buffer.active.getLine(end.row);
+    if (end.row > fromRow && line?.isWrapped && line.translateToString(true, 0, end.col).trim() === '') {
+      return { end: { row: end.row - 1, col: this.term.cols }, stripMark: true };
+    }
+    return { end, stripMark: false };
+  }
+
   /** 命令结束：就在标记到达的这一刻取输出（这时之前的输出都已进了缓冲区，之后的还没进） */
   private complete(r: Running, exitCode: number | null, prompt: boolean): void {
-    const buf = this.term.buffer.active;
     const { from, scrolledOut } = this.outputStart(r);
-    let end = this.cursor();
-    let stripMark = false;
-    // zsh 在显示提示符前（precmd 之前）先输出 PROMPT_SP：输出没以换行结尾时，在行尾补一个反白的 % 并折到下一行。
-    // 这时光标在折出来的空行开头，输出的最后一行末尾多了那个 %（root 是 #）
-    const line = buf.getLine(end.row);
-    if (prompt && end.row > from.row && line?.isWrapped && line.translateToString(true, 0, end.col).trim() === '') {
-      end = { row: end.row - 1, col: this.term.cols };
-      stripMark = true;
-    }
-    const output = extractLines(buf, from, end);
+    const { end, stripMark } = prompt ? this.promptEnd(from.row) : { end: this.cursor(), stripMark: false };
+    const output = extractLines(this.term.buffer.active, from, end);
     if (stripMark && output.length > 0) output[output.length - 1] = output[output.length - 1]!.replace(/[%#]$/, '');
+    if (r.log) this.closeEntry(r.log, exitCode, end, stripMark);
     this.finish(r, { exitCode, output, scrolledOut });
   }
 
@@ -638,26 +794,217 @@ export class AiShell {
     let end = this.cursor();
     const current = buf.getLine(end.row)?.translateToString(true, 0, end.col) ?? '';
     if (r.prompt.trim() && current.trim() === r.prompt.trim() && end.row > from.row) end = { row: end.row, col: 0 };
+    if (r.log) this.closeEntry(r.log, null, end, false);
     this.finish(r, { exitCode: null, output: extractLines(buf, from, end), scrolledOut });
   }
 
-  /** 按键怎么影响“忙不忙”。AI 命令在跑、或钩子模式下有命令在跑时，敲的字是给那个程序的，不算 */
-  private track(text: string): void {
+  /**
+   * 按键怎么影响“忙不忙”。AI 命令在跑、或钩子模式下有命令在跑时，敲的字是给那个程序的，不算。
+   * 钩子模式下顺带记命令：提示符后面第一次有输入时记下命令文字的起点，回车时记一条命令（by 是按回车的一方）
+   */
+  private track(text: string, by: CommandBy): void {
     if (this.running) return;
     if (this.modeValue === 'hook' && !this.atPrompt) return;
-    if (text.includes('\r')) {
-      this.draft = false;
-      if (this.modeValue === 'hook') this.atPrompt = false;
-      return;
-    }
-    // Ctrl-C、Ctrl-U：丢掉这一行
-    if (/[\x03\x15]/.test(text)) {
-      this.draft = false;
-      return;
-    }
     // 焦点、鼠标上报不是输入
     if (/^\x1b\[(?:I|O|M[\s\S]{3}|<[\d;]+[mM])$/.test(text)) return;
+    const hook = this.modeValue === 'hook';
+    // Ctrl-C、Ctrl-U：丢掉这一行
+    if (!text.includes('\r') && /[\x03\x15]/.test(text)) {
+      this.draft = false;
+      if (hook) this.resetLineStart();
+      return;
+    }
+    if (hook && !this.lineStart) this.captureLineStart();
+    if (text.includes('\r')) {
+      this.draft = false;
+      if (hook) {
+        this.atPrompt = false;
+        this.submit(by, null, null, 0, text.split('\r').length - 1);
+      }
+      return;
+    }
     this.draft = true;
+  }
+
+  // ---------- 命令记录 ----------
+
+  private resetLineStart(): void {
+    disposeAnchor(this.lineStart);
+    this.lineStart = null;
+  }
+
+  /** 提示符后面第一次有输入：这时回显还没回来，光标就在提示符后面 */
+  private captureLineStart(): void {
+    const a = this.anchor();
+    this.lineStart = a;
+    this.promptText = this.term.buffer.active.getLine(a.row)?.translateToString(true, 0, a.col) ?? '';
+  }
+
+  private addEntry(p: { by: CommandBy; text: string | null; line: Anchor | null; echo: number; promptFrom?: Anchor | null }): Logged {
+    const e: Logged = {
+      id: this.nextId++,
+      by: p.by,
+      text: p.text,
+      resolved: null,
+      startedAt: this.now(),
+      endedAt: null,
+      exitCode: null,
+      state: 'running',
+      line: p.line,
+      promptFrom: p.promptFrom ?? null,
+      exec: null,
+      end: null,
+      stripMark: false,
+      echo: p.echo,
+    };
+    this.log.push(e);
+    while (this.log.length > COMMAND_LOG_MAX) disposeEntry(this.log.shift()!);
+    return e;
+  }
+
+  /** 钩子模式下按了回车（所有者、AI 的 send_input，或 run_command）：记一条，等 C 或下一个 P */
+  private submit(by: CommandBy, text: string | null, line: Anchor | null, echo: number, enters: number): void {
+    // 上一条没等到提示符标记就又回车了（不该发生）：当它结束在这里
+    if (this.open) this.closeEntry(this.open, null, this.cursor(), false);
+    const start = line ?? this.lineStart;
+    if (line) disposeAnchor(this.lineStart);
+    this.lineStart = null;
+    this.open = this.addEntry({ by, text, line: start, echo });
+    this.extra = enters > 1 ? { by, left: enters - 1 } : null;
+  }
+
+  /** C 标记：命令开始执行。没有回车就开始的（一次敲进去的第二条起、上一条运行时提前敲的）另记一条 */
+  private logExec(): void {
+    let e = this.open;
+    if (!e || e.exec) {
+      if (e) this.closeEntry(e, null, this.cursor(), false);
+      let by: CommandBy = 'owner';
+      if (this.extra && this.extra.left > 0) {
+        by = this.extra.by;
+        this.extra.left--;
+      }
+      const promptFrom = this.promptMark ? this.anchorAt(this.posOf(this.promptMark) ?? this.cursor()) : null;
+      e = this.addEntry({ by, text: null, line: null, echo: 0, promptFrom });
+      this.open = e;
+    }
+    e.exec = this.anchor();
+    if (e.text === null) e.resolved = this.commandText(e);
+  }
+
+  /**
+   * P 标记：上一条命令结束（参数是它的退出码），新的提示符要显示了。
+   * 没有 C 的 shell（bash 4.4 以前）回车后直接等到 P：命令文字是起点那一行，是空的（空回车）就不算一条命令
+   */
+  private logPrompt(exitCode: number | null): void {
+    const e = this.open;
+    this.open = null;
+    if (e) {
+      if (!e.exec && e.text === null) e.resolved = this.commandText(e);
+      // 有 C 的说明命令确实执行了，文字取不到也留着
+      if (!e.exec && e.text === null && !e.resolved) this.removeEntry(e);
+      else {
+        const start = e.exec ?? e.line ?? e.promptFrom;
+        const { end, stripMark } = this.promptEnd((start && this.posOf(start)?.row) ?? 0);
+        this.closeEntry(e, exitCode, end, stripMark);
+      }
+    }
+    disposeAnchor(this.promptMark);
+    this.promptMark = this.anchor();
+    this.resetLineStart();
+  }
+
+  private closeEntry(e: Logged, exitCode: number | null, end: BufferPos, stripMark: boolean, state: CommandState = 'done'): void {
+    if (e.state !== 'running') return;
+    e.state = state;
+    e.exitCode = exitCode;
+    e.endedAt = this.now();
+    e.end = this.anchorAt(end);
+    e.stripMark = stripMark;
+    if (this.open === e) this.open = null;
+  }
+
+  private removeEntry(e: Logged): void {
+    disposeEntry(e);
+    this.log = this.log.filter((x) => x !== e);
+    // 最后一条被撤掉时编号收回，免得编号无故跳号
+    if (e.id === this.nextId - 1) this.nextId--;
+  }
+
+  /** 连接断了：没结束的命令都记成「连接断开」 */
+  private loseOpen(): void {
+    const end = this.cursor();
+    for (const e of this.log) if (e.state === 'running') this.closeEntry(e, null, end, false, 'lost');
+    this.open = null;
+    this.extra = null;
+    this.resetLineStart();
+    disposeAnchor(this.promptMark);
+    this.promptMark = null;
+  }
+
+  /**
+   * 命令文字。AI 的用原文；所有者的从缓冲区取：从起点取到 C 标记（多行命令连续行提示符一起），
+   * 没有 C 时只取起点那一行；没有起点时从提示符开始取，去掉提示符。取过的存下来，之后滚出缓冲区也还在
+   */
+  private commandText(e: Logged): string {
+    if (e.text !== null) return e.text;
+    if (e.resolved !== null) return e.resolved;
+    const start = e.line ?? e.promptFrom;
+    const from = start ? this.posOf(start) : null;
+    if (!from) return '';
+    const to = (e.exec && this.posOf(e.exec)) || this.cursor();
+    const lines = extractLines(this.term.buffer.active, from, to);
+    if (!e.line && lines.length > 0 && this.promptText.trim() && lines[0]!.startsWith(this.promptText.trimEnd())) {
+      lines[0] = lines[0]!.slice(this.promptText.trimEnd().length);
+    }
+    const text = (e.exec ? lines : lines.slice(0, 1)).join('\n').trim();
+    return text;
+  }
+
+  /** 输出：有 C 从 C 取；AI 的单行命令跳过回显；所有者没有 C 的去掉第一行（命令本身）。还没结束的取到光标 */
+  private outputOf(e: Logged): { output: string[]; scrolledOut: boolean; gone: boolean } {
+    const gone = { output: [], scrolledOut: false, gone: true };
+    const end = e.end ? this.posOf(e.end) : this.cursor();
+    if (!end) return gone;
+    const top = { row: 0, col: 0 };
+    let from: BufferPos;
+    let scrolledOut = false;
+    let skipFirst = false;
+    if (e.exec) {
+      const p = this.posOf(e.exec);
+      from = p ?? top;
+      scrolledOut = !p;
+    } else if (e.line) {
+      const p = this.posOf(e.line);
+      if (!p) {
+        from = top;
+        scrolledOut = true;
+      } else if (e.text !== null) from = e.echo > 0 ? { row: p.row + e.echo, col: 0 } : p;
+      else {
+        from = p;
+        skipFirst = true;
+      }
+    } else return gone;
+    let output = extractLines(this.term.buffer.active, from, end);
+    if (skipFirst) output = output.slice(1);
+    if (e.stripMark && output.length > 0) output[output.length - 1] = output[output.length - 1]!.replace(/[%#]$/, '');
+    return { output, scrolledOut, gone: false };
+  }
+
+  private infoOf(e: Logged): CommandInfo {
+    return {
+      id: e.id,
+      by: e.by,
+      command: this.commandText(e),
+      startedAt: e.startedAt,
+      endedAt: e.endedAt,
+      exitCode: e.exitCode,
+      state: e.state,
+    };
+  }
+
+  /** 所有者执行的、还没告诉过 AI 的命令 */
+  private unseenOwnerCommands(): CommandInfo[] {
+    return this.log.filter((e) => e.by === 'owner' && e.id > this.noticed).map((e) => this.infoOf(e));
   }
 
   private armSettle(): void {
@@ -728,6 +1075,8 @@ export class AiShell {
     this.modeValue = mode;
     this.atPrompt = false;
     this.draft = false;
+    // read_terminal 的 since 第一次从这里算起：登录时的欢迎信息之类不算新内容
+    this.seen ??= this.anchor();
     const queued = this.queuedInput;
     this.queuedInput = '';
     const wait = this.readyWait;
@@ -756,6 +1105,14 @@ export class AiShell {
     this.clock.clearTimeout(this.windowTimer);
     this.settleTimer = this.settleMaxTimer = this.windowTimer = null;
   }
+}
+
+function disposeAnchor(a: Anchor | null): void {
+  a?.marker?.dispose();
+}
+
+function disposeEntry(e: Logged): void {
+  for (const a of [e.line, e.promptFrom, e.exec, e.end]) disposeAnchor(a);
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {

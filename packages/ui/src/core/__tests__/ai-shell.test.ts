@@ -26,7 +26,7 @@ const TOKEN = '0123456789abcdef';
 const enc = new TextEncoder();
 
 /** 手动拨的钟：状态机的计时器都走它，xterm 自己的计时照常 */
-function manualClock(): AiClock & { advance(ms: number): void; pending(): number } {
+function manualClock(): AiClock & { advance(ms: number): void; pending(): number; time(): number } {
   let now = 0;
   let seq = 0;
   const timers = new Map<number, { at: number; fn: () => void }>();
@@ -52,6 +52,7 @@ function manualClock(): AiClock & { advance(ms: number): void; pending(): number
       now = target;
     },
     pending: () => timers.size,
+    time: () => now,
   };
 }
 
@@ -61,7 +62,7 @@ function setup(opts: { cols?: number; rows?: number; scrollback?: number } = {})
   const term = new Terminal({ cols: opts.cols ?? 80, rows: opts.rows ?? 24, scrollback: opts.scrollback ?? 5000, allowProposedApi: true });
   const clock = manualClock();
   const sent: string[] = [];
-  const shell = new AiShell(term, { token: TOKEN, clock });
+  const shell = new AiShell(term, { token: TOKEN, clock, now: () => 1_000_000 + clock.time() });
   const flush = () => new Promise<void>((r) => term.write('', r));
   let acked = 0;
   const out = async (data: string | Uint8Array) => {
@@ -202,6 +203,19 @@ describe('录下来的真实 shell', () => {
     expect(done(r.results.get('echo $status'))).toMatchObject({ exitCode: 0, output: ['0'] });
     expect(done(r.results.get('printf abc'))).toMatchObject({ exitCode: 0, output: ['abc'] });
     expect(done(r.results.get('foreach i (1 2 3)\necho "line $i"\nend')).output).toContain('line 3');
+  });
+
+  it('命令记录：每条都记成 AI 的，退出码、输出和 run_command 拿到的一样', async () => {
+    for (const name of ['bash-3.2', 'zsh', 'dash', 'tcsh']) {
+      const r = await replay(name);
+      const list = await r.shell.listCommands();
+      expect(list.map((c) => c.command)).toEqual([...r.results.keys()]);
+      for (const c of list) {
+        const res = done(r.results.get(c.command));
+        expect(c).toMatchObject({ by: 'ai', exitCode: res.exitCode, state: 'done' });
+        expect((await r.shell.commandOutput(c.id))?.output, `${name}: ${c.command}`).toEqual(res.output);
+      }
+    }
   });
 
   it('样例里的探测行、安装行就是现在的写法（改了写法要重录）', () => {
@@ -438,5 +452,187 @@ describe('状态机', () => {
     const read = t.shell.read(5, 30_000);
     await t.out(`make\r\nbuilt\r\n\x1b]7797;${TOKEN};P;0\x07$ `);
     expect(await read).toEqual(['Welcome', '$ make', 'built', '$']);
+  });
+});
+
+describe('命令记录（list_commands、read_command_output）', () => {
+  const P = (code: number) => `\x1b]7797;${TOKEN};P;${code}\x07`;
+  const C = `\x1b]7797;${TOKEN};C\x07`;
+
+  it('有 C 标记：所有者逐字敲的、命令栏整行发的，分得出命令、退出码、输出', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('l');
+    t.shell.ownerInput('s');
+    await t.out('ls');
+    t.clock.advance(2000);
+    t.shell.ownerInput('\r');
+    await t.out(`\r\n${C}a.txt  b.txt\r\n`);
+    t.clock.advance(500);
+    await t.out(`${P(0)}$ `);
+    t.shell.ownerInput('false\r');
+    await t.out(`false\r\n${C}${P(1)}$ `);
+    const list = await t.shell.listCommands();
+    expect(list).toEqual([
+      { id: 1, by: 'owner', command: 'ls', startedAt: 1_002_400, endedAt: 1_002_900, exitCode: 0, state: 'done' },
+      { id: 2, by: 'owner', command: 'false', startedAt: 1_002_900, endedAt: 1_002_900, exitCode: 1, state: 'done' },
+    ]);
+    expect(await t.shell.commandOutput(1)).toMatchObject({ output: ['a.txt  b.txt'], scrolledOut: false, gone: false });
+    expect(await t.shell.commandOutput(2)).toMatchObject({ output: [], gone: false });
+    expect(await t.shell.commandOutput(9)).toBeNull();
+  });
+
+  it('AI 的命令也记，记成 AI；发命令前所有者执行过、还没告诉 AI 的命令随结果一起给出，只给一次', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('uptime\r');
+    await t.out(`uptime\r\n${C} 10:00 up 3 days\r\n${P(0)}$ `);
+    t.sent.splice(0);
+    const run = t.shell.run('echo hi', 5000);
+    expect(await t.nextSent()).toBe('echo hi\r');
+    await t.out(`echo hi\r\n${C}hi\r\n${P(0)}$ `);
+    const r = done(await run);
+    expect(r.output).toEqual(['hi']);
+    expect(r.earlier).toEqual([expect.objectContaining({ id: 1, by: 'owner', command: 'uptime', exitCode: 0 })]);
+    t.sent.splice(0);
+    const again = t.shell.run('echo 2', 5000);
+    await t.nextSent();
+    await t.out(`echo 2\r\n${C}2\r\n${P(0)}$ `);
+    expect(done(await again).earlier).toBeUndefined();
+    expect((await t.shell.listCommands()).map((c) => [c.id, c.by, c.command])).toEqual([
+      [1, 'owner', 'uptime'],
+      [2, 'ai', 'echo hi'],
+      [3, 'ai', 'echo 2'],
+    ]);
+    expect(await t.shell.commandOutput(2)).toMatchObject({ output: ['hi'] });
+  });
+
+  it('AI 用 send_input 在提示符后面按的回车，这条命令算 AI 的', async () => {
+    const t = await hookedShell();
+    await t.shell.input('whoami');
+    await t.out('whoami');
+    await t.shell.input('\r');
+    await t.out(`\r\n${C}root\r\n${P(0)}$ `);
+    expect(await t.shell.listCommands()).toEqual([expect.objectContaining({ by: 'ai', command: 'whoami', exitCode: 0 })]);
+  });
+
+  it('空回车、Ctrl-C 丢掉的一行不算命令，编号不跳', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('\r');
+    await t.out(`\r\n${P(0)}$ `);
+    t.shell.ownerInput('rm -rf /tmp/x');
+    await t.out('rm -rf /tmp/x');
+    t.shell.ownerInput('\x03');
+    await t.out(`^C\r\n${P(130)}$ `);
+    t.shell.ownerInput('id\r');
+    await t.out(`id\r\n${C}uid=0\r\n${P(0)}$ `);
+    expect((await t.shell.listCommands()).map((c) => [c.id, c.command])).toEqual([[1, 'id']]);
+  });
+
+  it('一次粘贴两行：第二条没有回车记录，从提示符后面取文字，仍算所有者的', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('pwd\rid\r');
+    await t.out(`pwd\r\n${C}/root\r\n${P(0)}$ id\r\n${C}uid=0\r\n${P(0)}$ `);
+    const list = await t.shell.listCommands();
+    expect(list.map((c) => [c.by, c.command, c.exitCode])).toEqual([
+      ['owner', 'pwd', 0],
+      ['owner', 'id', 0],
+    ]);
+    expect(await t.shell.commandOutput(2)).toMatchObject({ output: ['uid=0'] });
+  });
+
+  it('没有 C 标记的 bash：回车到下一个提示符算一条，第一行是命令，其余是输出；空回车不算', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('ls\r');
+    await t.out(`ls\r\na.txt\r\nb.txt\r\n${P(0)}$ `);
+    t.shell.ownerInput('\r');
+    await t.out(`\r\n${P(0)}$ `);
+    t.sent.splice(0);
+    const run = t.shell.run('echo hi', 5000);
+    await t.nextSent();
+    await t.out(`echo hi\r\nhi\r\n${P(0)}$ `);
+    expect(done(await run).output).toEqual(['hi']);
+    expect((await t.shell.listCommands()).map((c) => [c.id, c.by, c.command])).toEqual([
+      [1, 'owner', 'ls'],
+      [2, 'ai', 'echo hi'],
+    ]);
+    expect(await t.shell.commandOutput(1)).toMatchObject({ output: ['a.txt', 'b.txt'] });
+    expect(await t.shell.commandOutput(2)).toMatchObject({ output: ['hi'] });
+  });
+
+  it('还在运行的取到目前为止；连接断开记成「连接断开」', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('tail -f log\r');
+    await t.out(`tail -f log\r\n${C}line 1\r\n`);
+    expect(await t.shell.commandOutput(1)).toMatchObject({ info: { state: 'running', endedAt: null }, output: ['line 1'] });
+    t.shell.detach('连接已断开');
+    expect(await t.shell.listCommands()).toEqual([expect.objectContaining({ command: 'tail -f log', state: 'lost', exitCode: null })]);
+  });
+
+  it('逐条标记：只记 AI 的命令', async () => {
+    const t = setup();
+    t.shell.attach((s) => t.sent.push(s));
+    await t.out('$ ');
+    t.clock.advance(AI_TIMING.settleQuiet);
+    await t.nextSent();
+    await t.out(`\x1b]7797;${TOKEN};S;/bin/sh\x07`);
+    await t.nextSent();
+    await t.out(`\x1b]7797;${TOKEN};N\x07$ `);
+    expect(t.shell.mode).toBe('marker');
+    t.shell.ownerInput('ls\r');
+    await t.out('ls\r\na.txt\r\n$ ');
+    t.sent.splice(0);
+    const run = t.shell.run('false', 5000);
+    await t.nextSent();
+    await t.out(`false; printf …\r\n\x1b]7797;${TOKEN};D;1\x07$ `);
+    expect(done(await run).exitCode).toBe(1);
+    expect(await t.shell.listCommands()).toEqual([expect.objectContaining({ id: 1, by: 'ai', command: 'false', exitCode: 1, state: 'done' })]);
+  });
+
+  it('终端被清空：输出注明已不在缓冲区，命令文字还在', async () => {
+    const t = await hookedShell();
+    t.shell.ownerInput('ls\r');
+    await t.out(`ls\r\n${C}a.txt\r\n${P(0)}$ `);
+    t.term.clear();
+    await t.flush();
+    const out = await t.shell.commandOutput(1);
+    expect(out?.gone || out?.scrolledOut).toBe(true);
+    expect((await t.shell.listCommands())[0]?.command).toBe('ls');
+  });
+});
+
+describe('read_terminal 只取新内容', () => {
+  const P = `\x1b]7797;${TOKEN};P;0\x07`;
+  const C = `\x1b]7797;${TOKEN};C\x07`;
+
+  it('从 AI 上次读取或执行命令之后算起，含所有者敲的命令；读完就挪到现在', async () => {
+    const t = await hookedShell();
+    expect(await t.shell.readText({ since: true, waitMs: 0, markSeen: true })).toEqual({ lines: [], scrolledOut: false });
+    t.shell.ownerInput('ls\r');
+    await t.out(`ls\r\n${C}a.txt\r\n${P}$ `);
+    expect(await t.shell.readText({ since: true, waitMs: 0, markSeen: true })).toEqual({ lines: ['ls', 'a.txt', '$'], scrolledOut: false });
+    expect((await t.shell.readText({ since: true, waitMs: 0, markSeen: true })).lines).toEqual([]);
+    t.sent.splice(0);
+    const run = t.shell.run('echo hi', 5000);
+    await t.nextSent();
+    await t.out(`echo hi\r\n${C}hi\r\n${P}$ `);
+    await run;
+    await t.out('background job done\r\n');
+    expect((await t.shell.readText({ since: true, waitMs: 0, markSeen: false })).lines).toEqual(['background job done']);
+    // markSeen 为 false（按关键字查找）不挪
+    expect((await t.shell.readText({ since: true, waitMs: 0, markSeen: true })).lines).toEqual(['background job done']);
+  });
+
+  it('上次的位置已滚出缓冲区：从最上面取，并说明', async () => {
+    const t = setup({ scrollback: 20, rows: 5 });
+    t.shell.attach((s) => t.sent.push(s));
+    await t.out('$ ');
+    t.clock.advance(AI_TIMING.settleQuiet);
+    await t.nextSent();
+    await t.out(`\x1b]7797;${TOKEN};S;/bin/bash\x07`);
+    await t.nextSent();
+    await t.out(`${P}$ `);
+    await t.out(`${SEQ.slice(0, 100).join('\r\n')}\r\n`);
+    const r = await t.shell.readText({ since: true, waitMs: 0, markSeen: true });
+    expect(r.scrolledOut).toBe(true);
+    expect(r.lines.at(-1)).toBe('100');
   });
 });

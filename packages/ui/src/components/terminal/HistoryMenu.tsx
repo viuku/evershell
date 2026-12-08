@@ -1,11 +1,12 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { filterCommands, historyLine, historyText } from '../../core/history-store';
+import { filterCommands, historyLine, historyText, type HistoryItem } from '../../core/history-store';
 import { isImeKey } from '../../core/platform';
+import { AiBadge } from '../ai/AiBadge';
 import { markTruncated } from '../common/Menu';
 
 interface Props {
-  /** 去重后的全部历史命令，最近的在前（core/history-store.ts 的 recentCommands） */
-  commands: string[];
+  /** 全部历史，按执行顺序、最近的在前，重复执行的各占一行（core/history-store.ts 的 historyItems） */
+  items: HistoryItem[];
   /** 选中一条：给的是原始全文 */
   onPick(cmd: string): void;
   /** 「清空历史…」：菜单已经关了，由调用方弹确认框 */
@@ -18,14 +19,18 @@ interface Props {
 
 /**
  * 命令栏「历史 ▾」弹出的内容（所有者 2026-12-08 选的方案 B）：顶部搜索框，中间是可滚动的全部历史，底部「清空历史…」。
+ * AI 执行的命令行首有「AI」徽标（同日选的方案 A）：只要历史里有 AI 执行的，每行行首都留出同样宽的一格，命令左边对齐；
+ * 一条都没有时不留。
  * 焦点一直在搜索框里，边打字边筛；↑↓ 在结果里移动、回车选中、Esc 关闭（aria-activedescendant 标出当前项）。
  * 每行用 historyLine 显示成一行，放不下省略，将指针悬停在该项上可看到完整命令
  */
-export function HistoryMenu({ commands, onPick, onClear, onClose, onEscape }: Props) {
+export function HistoryMenu({ items, onPick, onClear, onClose, onEscape }: Props) {
   const [query, setQuery] = useState('');
   /** 当前项是第几条；-1 表示没有（鼠标移到了「清空历史…」上） */
   const [active, setActive] = useState(0);
-  const shown = useMemo(() => filterCommands(commands, query), [commands, query]);
+  const shown = useMemo(() => filterCommands(items, query), [items, query]);
+  /** 按全部历史定，不按搜索结果定：边打字边筛时命令不左右跳 */
+  const byColumn = useMemo(() => items.some((h) => h.ai), [items]);
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -40,10 +45,10 @@ export function HistoryMenu({ commands, onPick, onClear, onClose, onEscape }: Pr
   }, []);
 
   useLayoutEffect(() => {
-    const items = listRef.current?.children;
-    if (!items) return;
+    const rows = listRef.current?.children;
+    if (!rows) return;
     // 悬停提示里多行命令分行显示
-    shown.forEach((c, i) => markTruncated((items[i] as HTMLElement | undefined) ?? null, historyText(c)));
+    shown.forEach((h, i) => markTruncated((rows[i] as HTMLElement | undefined) ?? null, historyText(h.cmd)));
   });
 
   useLayoutEffect(() => {
@@ -76,7 +81,7 @@ export function HistoryMenu({ commands, onPick, onClear, onClose, onEscape }: Pr
     }
   };
 
-  if (commands.length === 0)
+  if (items.length === 0)
     return (
       <div ref={rootRef} className="menu histmenu--empty" role="dialog" aria-label="历史命令" tabIndex={-1} onKeyDown={onKeyDown}>
         <div className="menu__label">暂无历史命令</div>
@@ -109,8 +114,8 @@ export function HistoryMenu({ commands, onPick, onClear, onClose, onEscape }: Pr
           // 输入法用回车上屏时不选
           if (e.key !== 'Enter' || isImeKey(e.nativeEvent)) return;
           e.preventDefault();
-          const cmd = shown[current];
-          if (cmd !== undefined) pick(cmd);
+          const h = shown[current];
+          if (h !== undefined) pick(h.cmd);
         }}
       />
       {shown.length === 0 ? (
@@ -129,9 +134,9 @@ export function HistoryMenu({ commands, onPick, onClear, onClose, onEscape }: Pr
             if (row) setActive(Number(row.dataset.index));
           }}
         >
-          {shown.map((c, i) => (
+          {shown.map((h, i) => (
             <div
-              key={c}
+              key={h.id}
               id={`${listId}-${i}`}
               role="option"
               aria-selected={i === current}
@@ -139,9 +144,10 @@ export function HistoryMenu({ commands, onPick, onClear, onClose, onEscape }: Pr
               className={`histmenu__item${i === current ? ' histmenu__item--on' : ''}`}
               // 焦点留在搜索框里
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => pick(c)}
+              onClick={() => pick(h.cmd)}
             >
-              <span className="menu__text">{historyLine(c)}</span>
+              {byColumn && <span className="histmenu__by">{h.ai && <AiBadge tip="由 AI 执行" />}</span>}
+              <span className="menu__text">{historyLine(h.cmd)}</span>
             </div>
           ))}
         </div>

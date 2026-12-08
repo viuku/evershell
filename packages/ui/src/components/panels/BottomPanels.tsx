@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SessionInfo, SessionManager } from '../../core/session-manager';
-import { followTerminalDir } from '../../core/settings';
+import { followTerminalDir, preloadSubfolders } from '../../core/settings';
 import { PersistentStore } from '../../core/storage';
 import { useStore } from '../../core/store';
 import type { SshBackend } from '../../types';
@@ -26,6 +26,7 @@ interface Props {
 /** 终端下方的两个分页：文件 / 命令 */
 export function BottomPanels({ manager, session, backend, tab, onTab }: Props) {
   const follow = useStore(followTerminalDir);
+  const preload = useStore(preloadSubfolders);
   const height = useStore(bottomHeight);
   const files = manager.getFiles(session.status === 'connected' ? session.id : null);
 
@@ -43,10 +44,19 @@ export function BottomPanels({ manager, session, backend, tab, onTab }: Props) {
           ]}
         />
         {tab === 'files' && (
-          <label className="check bottom__follow muted">
-            <input type="checkbox" checked={follow} onChange={(e) => followTerminalDir.set(e.target.checked)} />
-            跟随终端目录
-          </label>
+          <>
+            <label className="check bottom__follow muted">
+              <input type="checkbox" checked={follow} onChange={(e) => followTerminalDir.set(e.target.checked)} />
+              跟随终端目录
+            </label>
+            <label
+              className="check muted"
+              data-tip="进入目录后，在后台预先读取其中的子文件夹，之后打开这些子文件夹无需等待。服务器响应较慢时自动停止预读。"
+            >
+              <input type="checkbox" checked={preload} onChange={(e) => preloadSubfolders.set(e.target.checked)} />
+              预加载子文件夹
+            </label>
+          </>
         )}
       </div>
       {tab === 'files' && (
