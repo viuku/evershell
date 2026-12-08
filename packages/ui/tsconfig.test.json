@@ -3,5 +3,7 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "include": ["src/**/__tests__/**/*", "vitest.config.ts"]
+  "include": ["src/**/__tests__/**/*", "vitest.config.ts"],
+  // tsconfig.json 为了不让测试混进正式构建排除了 __tests__；exclude 会被继承，这里要清空，否则测试文件不做类型检查
+  "exclude": []
 }

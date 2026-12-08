@@ -8,14 +8,18 @@ function snap(net: Record<string, [rx: number, tx: number]>): MonitorSnapshot {
     uptimeSecs: 0,
     load: [0, 0, 0],
     cpuPercent: 0,
+    cpuDetail: null,
     cpuCores: 1,
     memTotal: 0,
     memUsed: 0,
     swapTotal: 0,
     swapUsed: 0,
     net: Object.entries(net).map(([iface, [rxPerSec, txPerSec]]) => ({ iface, rxPerSec, txPerSec })),
+    ifaces: [],
     procs: [],
     disks: [],
+    allProcs: null,
+    sockets: null,
     latencyMs: 10,
   };
 }

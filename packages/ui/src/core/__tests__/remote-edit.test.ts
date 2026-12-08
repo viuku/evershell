@@ -69,7 +69,7 @@ class FakeSession {
   stat = async (path: string): Promise<FileEntry> => {
     const f = this.files.get(path);
     if (!f) throw new Error('文件不存在');
-    return { name: path.split('/').pop()!, kind: 'file', size: f.data.length, mtime: f.mtime, perm: '-rw-r--r--', owner: 'root' };
+    return { name: path.split('/').pop()!, kind: 'file', size: f.data.length, mtime: f.mtime, perm: '-rw-r--r--', owner: 'root', group: 'root' };
   };
 
   readFile = async (path: string, max: number, onProgress?: (p: TransferProgress) => void): Promise<Uint8Array> => {

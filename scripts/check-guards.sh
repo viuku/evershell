@@ -39,6 +39,10 @@ rule "styles/sidebar.css 里用了 transform 的过渡或动画（改用脚本�
 rule "组件里判断回车前没先判断输入法（同一行或前两行加 isImeKey(e.nativeEvent)，见 core/platform.ts）" \
   sh -c "find packages/ui/src/components -name '*.tsx' -o -name '*.ts' | xargs awk 'FNR == 1 { p1 = \"\"; p2 = \"\" } /key [!=]== .Enter./ && !(/isImeKey/ || p1 ~ /isImeKey/ || p2 ~ /isImeKey/) { print FILENAME \":\" FNR \": \" \$0 } { p2 = p1; p1 = \$0 }'"
 
+# 坑：tsconfig.json 排除了 __tests__，测试用的那份不清空 exclude 就会继承下来，测试文件一条都不做类型检查
+rule "packages/ui/tsconfig.test.json 里没有 \"exclude\": []（测试文件会被排除在类型检查外，见 quality.md「什么必须有测试」）" \
+  sh -c "grep -q '\"exclude\": *\[\]' packages/ui/tsconfig.test.json || echo packages/ui/tsconfig.test.json"
+
 # 坑：内核起后台任务要用 crate::spawn，否则 WASM 跑不起来
 rule "内核里直接起了 tokio / 系统线程（用 crate::spawn，见 pitfalls.md）" \
   sh -c "grep -rn -E 'tokio::spawn|thread::spawn' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src | grep -v 'crates/ssh-core/src/lib.rs:.*tokio::spawn(fut)'"

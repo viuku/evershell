@@ -18,6 +18,9 @@ function session(id: string, name = id): SessionInfo {
     rows: 24,
     cwd: null,
     cancelled: false,
+    termType: 'xterm-256color',
+    encoding: 'UTF-8',
+    ai: null,
   };
 }
 

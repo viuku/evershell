@@ -98,9 +98,11 @@
 
 界面目前没有自动化测试，靠网页版 `?mock` 看。终端显示的手测清单在 [compatibility.md](compatibility.md#终端显示)。
 
+`packages/ui` 的测试文件也做类型检查：`check.sh ui` 的「ui 类型检查」先用 `tsconfig.json` 查正式代码（排除了 `__tests__`，测试不进正式构建），再用 `tsconfig.test.json` 查测试文件。后者的 `exclude` 必须清空，否则会继承上一份的排除，测试文件一条都不查（2026-12-08 发现此前一直如此，补查出 12 条错误，都是测试里的假数据没跟上接口新加的字段）。产品接口加了必填字段，测试里手写的假数据要一起补上。
+
 ## 守则的自动检查
 
-`scripts/check-guards.sh`（`check.sh ui`、`core` 和 `sync` 会跑）把能机械判断的规矩变成检查：`packages/ui` 不准 import Tauri、不准直接读写浏览器存储、组件里不准写死 ⌘、判断回车前要先用 `isImeKey` 判断输入法；内核里不准直接起 tokio 或系统线程、不准直接用 `std::time::Instant` 或 `tokio::time`；同步服务管理后台的页面（`services/sync/src/admin/`）不准出现 `innerHTML`；同步服务只在 `limit.ts`、`node.ts` 里读取客户端 IP 的请求头；依赖里不准出现 aws-lc。
+`scripts/check-guards.sh`（`check.sh ui`、`core` 和 `sync` 会跑）把能机械判断的规矩变成检查：`packages/ui` 不准 import Tauri、不准直接读写浏览器存储、组件里不准写死 ⌘、判断回车前要先用 `isImeKey` 判断输入法；`packages/ui/tsconfig.test.json` 必须清空 `exclude`；内核里不准直接起 tokio 或系统线程、不准直接用 `std::time::Instant` 或 `tokio::time`；同步服务管理后台的页面（`services/sync/src/admin/`）不准出现 `innerHTML`；同步服务只在 `limit.ts`、`node.ts` 里读取客户端 IP 的请求头；依赖里不准出现 aws-lc。
 
 AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩能用 grep 判断的，都加进这个脚本**，照脚本里的样子写一条，违反时提示怎么改（调研附录 A 第 3.3 节，参照 Clash Verge Rev 的做法）。
 
