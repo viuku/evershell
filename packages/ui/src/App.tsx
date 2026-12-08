@@ -46,7 +46,7 @@ import { closeTopModal, hasOpenModal, onModalsClosed } from './core/modal-stack'
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
 import { SessionManager, type SessionInfo, type TerminalLook } from './core/session-manager';
-import { duplicateSessionLabel, isAppShortcut, shortcutLabel, tabKeyAction } from './core/platform';
+import { duplicateSessionLabel, isAppShortcut, isClearTerminalKey, shortcutLabel, tabKeyAction, terminalMenuLabels } from './core/platform';
 import { closeConfirm, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
 import { appearanceClass, appearanceMode, sidebarOpen, useEffectiveScheme } from './core/settings';
 import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
@@ -373,7 +373,16 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   /** 选中的是会话标签（不是信息页、新标签页）时它的会话 id：≡ 菜单的「复制当前会话」、快捷键用 */
   const activeSessionTab = active && !active.info ? (active.session?.id ?? null) : null;
 
-  // 快捷键：连接管理器、新标签页、关闭标签、搜索、切标签、复制会话，按键见 core/platform.ts
+  /** 清空当前会话的终端内容（≡ 菜单、快捷键），焦点回到终端 */
+  const clearActiveTerminal = useCallback(() => {
+    const { tabs, activeId } = manager.getSnapshot();
+    const tab = tabs.find((t) => t.id === activeId);
+    if (!tab?.session || tab.info) return;
+    manager.clearTerminal(tab.session.id);
+    manager.focus(tab.session.id);
+  }, [manager]);
+
+  // 快捷键：连接管理器、新标签页、关闭标签、搜索、切标签、复制会话、清空终端内容，按键见 core/platform.ts
   // （浏览器里 ⌘T、⌘W、⌘ 数字这些可能被浏览器自己接管）
   // ⌘W 问“确定要关闭吗”还没答时，连按的那几下不再问一遍（确认框弹出来之前就按了第二下）
   const closingByKey = useRef(false);
@@ -387,8 +396,19 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         if (isAppShortcut(e, 'w')) {
           e.preventDefault();
           closeTopModal();
-        } else if (isAppShortcut(e, 'o') || isAppShortcut(e, 't') || isAppShortcut(e, 'f') || tabKey) {
+        } else if (isAppShortcut(e, 'o') || isAppShortcut(e, 't') || isAppShortcut(e, 'f') || isClearTerminalKey(e) || tabKey) {
           e.preventDefault();
+        }
+        return;
+      }
+      if (isClearTerminalKey(e)) {
+        const { tabs, activeId } = manager.getSnapshot();
+        const tab = tabs.find((t) => t.id === activeId);
+        if (tab?.session && !tab.info) {
+          // 不再交给终端（xterm 不看 preventDefault）
+          e.preventDefault();
+          e.stopPropagation();
+          clearActiveTerminal();
         }
         return;
       }
@@ -433,7 +453,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [manager, closeTab, openFind, openManager, duplicateSession]);
+  }, [manager, closeTab, openFind, openManager, duplicateSession, clearActiveTerminal]);
 
   const menuItems: MenuItem[] = [
     { label: '连接管理器…', hint: shortcutLabel('o'), onSelect: () => openManager() },
@@ -445,6 +465,14 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       onSelect: () => {
         if (activeSessionTab) void duplicateSession(activeSessionTab);
       },
+    },
+    { type: 'separator' },
+    {
+      label: '清空终端内容',
+      hint: terminalMenuLabels().clear,
+      // 全屏程序（vim、htop 等）开着时不能清
+      disabled: !activeSessionTab || !!active?.session?.altScreen,
+      onSelect: clearActiveTerminal,
     },
     { type: 'separator' },
     {
@@ -539,6 +567,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               onBottomTab={setBottomTab}
               findSeq={find?.id === session.id ? find.seq : null}
               onToggleFind={() => (find?.id === session.id ? setFind(null) : openFind(session.id))}
+              onOpenFind={() => openFind(session.id)}
               onReconnect={() => void reconnect(session)}
               onEditConnection={editableServer ? () => setEditing(editableServer) : null}
             />

@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { isImeKey } from '../../core/platform';
 import { useStore } from '../../core/store';
 import {
   DEVICE_NAME_MAX,
@@ -394,7 +395,7 @@ function PanelView({
               onChange={(e) => setName(e.target.value)}
               onBlur={saveName}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Enter' && !isImeKey(e.nativeEvent)) e.currentTarget.blur();
               }}
             />
             {nameError && <span className="dialog-error">{nameError}</span>}

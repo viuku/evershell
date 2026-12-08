@@ -35,6 +35,7 @@ import { hasOpenModal } from './modal-stack';
 import { AckBatcher } from './output-ack';
 import { normalizePath } from './paths';
 import { Store } from './store';
+import { clearTerminal, keepScrollbackOnClear } from './terminal-clear';
 
 export type SessionStatus = 'connecting' | 'connected' | 'closed' | 'error';
 
@@ -65,6 +66,8 @@ export interface SessionInfo {
    * 普通会话为 null；停止 AI 使用、AI 结束使用后也变回 null，标签和终端照旧
    */
   ai: { client: string } | null;
+  /** 终端在备用屏幕上（vim、htop、less 这类全屏程序开着）：这时不能「清空终端内容」 */
+  altScreen: boolean;
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -372,6 +375,7 @@ export class SessionManager {
       termType: settings.termType,
       encoding: settings.encoding,
       ai: ai ? { client: ai.client } : null,
+      altScreen: false,
     };
     const entry: Entry = {
       info,
@@ -400,6 +404,9 @@ export class SessionManager {
     };
     this.entries.set(id, entry);
 
+    // clear 之后之前的内容留在回滚区（core/terminal-clear.ts）
+    keepScrollbackOnClear(term);
+    term.buffer.onBufferChange((buf) => this.update(id, { altScreen: buf.type === 'alternate' }));
     term.parser.registerOscHandler(7, (data) => {
       const osc = parseOsc7(data);
       if (osc) {
@@ -525,6 +532,8 @@ export class SessionManager {
       entry.connecting?.abort();
       entry.connecting = null;
       entry.session?.close();
+      // 文件区的剪贴板只在这个连接里有效，跟着清掉
+      entry.files?.dispose();
       entry.term.dispose();
       entry.container.remove();
       this.entries.delete(id);
@@ -708,6 +717,44 @@ export class SessionManager {
   /** 终端里选中的文字（只取第一行），打开搜索时拿来当默认关键字 */
   selectedText(id: string): string {
     return this.entries.get(id)?.term.getSelection().split('\n')[0]?.trim() ?? '';
+  }
+
+  // ---------- 终端右键菜单、≡ 菜单 ----------
+
+  /**
+   * 终端里的程序（开了鼠标的 tmux、vim 等）在接收鼠标点击：这时右键交给程序，不弹右键菜单，
+   * 按住 Shift 再右键才弹（和 xterm 按住 Shift 选文字的规矩一样）
+   */
+  mouseTracking(id: string): boolean {
+    const mode = this.entries.get(id)?.term.modes.mouseTrackingMode;
+    return !!mode && mode !== 'none';
+  }
+
+  /** 终端里有没有选中的文字 */
+  hasSelection(id: string): boolean {
+    return this.entries.get(id)?.term.hasSelection() ?? false;
+  }
+
+  /** 选中的文字原样（多行），和按 ⌘C 复制的一样 */
+  selection(id: string): string {
+    return this.entries.get(id)?.term.getSelection() ?? '';
+  }
+
+  /**
+   * 把剪贴板里的文字粘贴进终端。经过 xterm 的粘贴处理（换行换成回车、shell 开了括号粘贴模式就包上），
+   * 和在终端里按 ⌘V 一样，再按所有者的输入送出。没连上返回 false
+   */
+  paste(id: string, text: string): boolean {
+    const entry = this.entries.get(id);
+    if (!entry?.session || entry.info.status !== 'connected' || !entry.term.element) return false;
+    entry.term.paste(text);
+    return true;
+  }
+
+  /** 清空终端内容（屏幕和回滚区，留下光标所在的那一行）。全屏程序开着时不做，返回 false */
+  clearTerminal(id: string): boolean {
+    const entry = this.entries.get(id);
+    return entry ? clearTerminal(entry.term) : false;
   }
 
   // ---------- 命令 ----------
@@ -1025,6 +1072,8 @@ export class SessionManager {
     entry.stopMonitor?.();
     entry.stopMonitor = null;
     entry.session = null;
+    // 连接断开：文件区的剪贴板只在这个连接里有效，跟着清掉
+    entry.files?.dispose();
     entry.files = null;
     // 正在取的系统信息不会再回来了（attempt 变了，结果会被丢掉），别一直显示「正在读取…」
     if (entry.sysInfo.get().status === 'loading') entry.sysInfo.set({ status: 'idle' });

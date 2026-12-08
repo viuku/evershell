@@ -104,10 +104,12 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 某块界面 | 界面上的中文文字是最好的线索 | `grep -rn "快速连接" packages/ui/src/components` |
 | 颜色 | `packages/ui/src/styles/base.css` 的变量，含义见下表；**改一个颜色常常要改好几处**（[pitfalls.md](pitfalls.md#颜色要一起改的几处)） | `grep -rn "var(--muted)" packages/ui/src/styles` 看谁在用 |
 | 终端配色、背景预设 | `packages/ui/src/core/terminal-appearance.ts` | |
+| `clear` 保留之前的内容、清空终端内容、终端右键菜单 | `packages/ui/src/core/terminal-clear.ts`；右键菜单在 `components/terminal/TerminalView.tsx`，快捷键和按键文字在 `core/platform.ts`；说明见 [compatibility.md](compatibility.md#终端显示) | |
 | 某个区域的样式 | `packages/ui/src/styles/` 下同名文件（sidebar、terminal、panels、commands、editor、newtab、manager） | 组件里的 `className` 搜到 CSS |
 | 快捷键、按键文字、拖动区域 | `packages/ui/src/core/platform.ts`；文件区的快捷键是其中的 `fileKeyAction` | |
 | 列表多选（连接管理器、文件区） | `packages/ui/src/core/selection.ts`；文件区按住拖动连选是 `components/panels/use-drag-select.ts` | |
 | 文件区上传（选文件、拖进来、同名判断） | `packages/ui/src/core/upload-items.ts` + `core/file-browser.ts` 的 `upload` | |
+| 文件区剪切、复制、粘贴、移动 | 剪贴板、副本起名、能不能放、同名提示在 `packages/ui/src/core/file-clipboard.ts`；执行在 `core/file-browser.ts` 的 `moveMany`、`copyMany`；拖到文件夹上是 `components/panels/use-move-drag.ts`，「移动到…」是 `MoveDialog.tsx`；服务器上的复制脚本在 `crates/ssh-core/src/remote_cmd.rs`；规格 [file-ops.md](../specs/file-ops.md#移动和复制2026-12-08) | |
 | 本地保存的设置和数据 | `packages/ui/src/core/storage.ts` 的 `PersistentStore`；全部清单见 [data.md](data.md) | `grep -rn "new PersistentStore" packages/ui/src` |
 | 连接列表、最近连接、快捷命令、历史 | `packages/ui/src/core/*-store.ts` | `ls packages/ui/src/core` |
 | 云同步 | 引擎 `packages/ui/src/core/sync/`，界面 `components/sync/`，加密 `crates/vault/src/sync.rs`，桌面端命令 `apps/desktop/src-tauri/src/sync.rs`，服务 `services/sync/`；规格 [docs/specs/sync.md](../specs/sync.md) | 新加一种要同步的数据：在引擎里加集合适配器 |
@@ -147,7 +149,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 ## 约定
 
 - 弹窗、确认框用 `packages/ui/src/components/common/Dialogs.tsx`，菜单用 `Menu.tsx`，分段控件用 `Segmented.tsx`，图标在 `Icons.tsx`。新做之前先看这里有没有。
-- 模态窗都用 `Modal.tsx`，它打开时登记在 `core/modal-stack.ts`：有模态窗开着时，关闭标签的快捷键改为关掉最上面的模态窗（同 Esc），新建标签、搜索、连接管理器、切标签、复制会话的快捷键不作用于后面的标签；新显示的终端不抢焦点（不然密码框里输的字会进终端），模态窗全部关掉后焦点没处去时还给当前终端。不经过 `Modal.tsx` 做的模态窗没有这些保护。
+- 模态窗都用 `Modal.tsx`，它打开时登记在 `core/modal-stack.ts`：有模态窗开着时，关闭标签的快捷键改为关掉最上面的模态窗（同 Esc），新建标签、搜索、连接管理器、切标签、复制会话、清空终端内容的快捷键不作用于后面的标签；新显示的终端不抢焦点（不然密码框里输的字会进终端），模态窗全部关掉后焦点没处去时还给当前终端。不经过 `Modal.tsx` 做的模态窗没有这些保护。
 - 按钮的悬停说明写在 `data-tip` 上（`Tooltip.tsx` 负责显示），不要用 `title`，原因见 [pitfalls.md](pitfalls.md#系统的-title-悬停提示在-mac-桌面端靠不住2026-10-23)。
 - 注释和界面文字用中文；注释只写“为什么”，不复述代码在做什么。
 - 生成的文件不手改：`crates/ssh-wasm/pkg/` 下除了 `package.json` 都是 `scripts/build-wasm.sh` 生成的。

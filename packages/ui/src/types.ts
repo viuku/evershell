@@ -282,6 +282,12 @@ export interface DownloadDirResult {
   renamed: LocalRename[];
 }
 
+/** 服务器上复制的一项：都是绝对路径，to 是复制出来的那一项自己的路径（不是它所在的文件夹） */
+export interface CopyItem {
+  from: string;
+  to: string;
+}
+
 export interface SshSession {
   readonly hostKeyFingerprint: string | null;
   /**
@@ -327,6 +333,11 @@ export interface SshSession {
   chmod(path: string, mode: number, scope: PermScope): Promise<void>;
   /** 快速删除：服务器上执行一条 rm -rf 删掉 paths（绝对路径）。命令由内核拼，路径加引号 */
   removeFast(paths: string[]): Promise<void>;
+  /**
+   * 复制：服务器上用 cp -R -P -p 把每项的 from 复制成 to。目标已存在时停下报错、不覆盖（要覆盖先删掉）；
+   * 一项失败后面的不再复制，报错写明是哪一项。命令由内核拼，路径加引号（docs/specs/file-ops.md「移动和复制」）
+   */
+  copy(items: CopyItem[]): Promise<void>;
   /**
    * 下载整个文件夹到“下载”目录，返回本机路径和因重名自动编号的项；列文件夹内容时进度的 total 为 0。
    * signal 中止时停下并删掉本机建了一半的文件夹。网页端没有这项（浏览器存不了文件夹）

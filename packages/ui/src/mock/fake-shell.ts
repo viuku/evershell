@@ -320,7 +320,8 @@ export class FakeShell {
         }
         return `docker: '${args[0] ?? ''}' is not a docker command（Mock）\n`;
       case 'clear':
-        return `${ESC}[2J${ESC}[H`;
+        // 照 Linux 上较新的 clear：清屏后再清回滚区（EverShell 拦下后者，之前的内容留在回滚区）
+        return `${ESC}[H${ESC}[2J${ESC}[3J`;
       case 'exit':
       case 'logout':
         this.write('logout\r\n');

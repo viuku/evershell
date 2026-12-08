@@ -37,9 +37,9 @@ export function StatusBar({
   }
 
   const where = `${session.user}@${session.host}${session.port === 22 ? '' : `:${session.port}`}`;
-  // 用户取消的连接（主机密钥、密码框点了取消）是“未连接”，不是“连接已断开”
+  // 用户取消的连接（主机密钥、密码框点了取消）写“未连接”，不是“连接已断开”；圆点照样是断开的红色
   const label = session.cancelled ? '未连接' : STATUS_TEXT[session.status];
-  const dot = session.cancelled ? 'footer__dot' : `footer__dot footer__dot--${session.status}`;
+  const dot = `footer__dot footer__dot--${session.status}`;
   const detail =
     (session.status === 'error' || session.status === 'closed') && session.error
       ? session.error

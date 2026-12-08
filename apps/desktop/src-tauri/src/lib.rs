@@ -79,6 +79,7 @@ pub fn run() {
             commands::reveal_in_folder,
             commands::sftp_chmod,
             commands::ssh_remove_fast,
+            commands::ssh_copy,
             commands::save_download,
             commands::import_find_local,
             commands::import_find_local_commands,

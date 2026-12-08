@@ -25,7 +25,7 @@ export function clearHistory(): void {
   historyStore.set([]);
 }
 
-/** 命令编辑器发出的多行命令，放进单行的命令栏时用“; ”连起来 */
+/** 历史菜单里每行显示的文字：多行命令用「; 」连成一行。只用于显示，选中后放回输入框的是 historyText */
 export function historyLine(cmd: string): string {
   return cmd
     .split(/\r\n?|\n/)
@@ -33,12 +33,22 @@ export function historyLine(cmd: string): string {
     .join('; ');
 }
 
-/** 命令栏“历史 ▾”用：去重后的最近命令 */
-export function recentCommands(list: HistoryEntry[], limit = 15): string[] {
-  const out: string[] = [];
-  for (const h of list) {
-    if (!out.includes(h.cmd)) out.push(h.cmd);
-    if (out.length >= limit) break;
-  }
-  return out;
+/**
+ * 选中一条历史后放回命令栏输入框的文字：原始全文，多行的保留换行。
+ * 存进历史的多行命令经过 toTerminalInput（core/commands-panel.ts），行与行之间是回车（\r），这里换回换行
+ */
+export function historyText(cmd: string): string {
+  return cmd.replace(/\r\n?/g, '\n');
+}
+
+/** 命令栏「历史 ▾」用：去重后的全部历史命令，最近的在前（本机最多存 HISTORY_MAX 条） */
+export function recentCommands(list: HistoryEntry[]): string[] {
+  return [...new Set(list.map((h) => h.cmd))];
+}
+
+/** 历史菜单的搜索：不区分大小写，按原始全文的子串匹配；搜索词只有空格时不筛 */
+export function filterCommands(commands: string[], query: string): string[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return commands;
+  return commands.filter((c) => c.toLowerCase().includes(q));
 }

@@ -583,6 +583,65 @@ async fn chmod_remove_fast_and_pack() {
     conn.disconnect().await.unwrap();
 }
 
+/// 复制（cp -R -P -p）和移动（SFTP rename 收完整路径）：名字里的引号、`$(…)` 只当字；
+/// 权限和修改时间保留，符号链接照原样；目标已存在时停下、什么都不覆盖，报错写明是哪一项
+#[tokio::test]
+async fn copy_and_move_on_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((conn, _user)) = connect().await else { return };
+    let sftp = conn.sftp().await.unwrap();
+
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_str().unwrap().trim_end_matches('/');
+    let dir = format!("{tmp}/ssh-core-copy-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = format!("{dir}/it's a $(touch {dir}/pwned)");
+    std::fs::create_dir_all(format!("{src}/sub")).unwrap();
+    std::fs::write(format!("{src}/sub/b.txt"), b"b").unwrap();
+    std::fs::set_permissions(format!("{src}/sub/b.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink("sub/b.txt", format!("{src}/link")).unwrap();
+    let file = format!("{dir}/nginx.conf");
+    std::fs::write(&file, b"conf").unwrap();
+    std::fs::create_dir_all(format!("{dir}/dest")).unwrap();
+
+    let copied = format!("{dir}/dest/copy");
+    let file_copy = format!("{dir}/nginx 副本.conf");
+    conn.copy(&[(src.clone(), copied.clone()), (file.clone(), file_copy.clone())]).await.unwrap();
+    assert_eq!(std::fs::read(format!("{copied}/sub/b.txt")).unwrap(), b"b");
+    let mode = std::fs::metadata(format!("{copied}/sub/b.txt")).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o640, "权限应保留");
+    assert!(std::fs::symlink_metadata(format!("{copied}/link")).unwrap().file_type().is_symlink(), "链接应照原样复制");
+    assert_eq!(std::fs::read(&file_copy).unwrap(), b"conf");
+    assert!(std::path::Path::new(&src).exists(), "源不动");
+    assert!(!std::path::Path::new(&format!("{dir}/pwned")).exists(), "文件名里的命令不能被执行");
+
+    // 目标已存在：第一项照常复制，第二项停下，不覆盖也不复制进已有的文件夹
+    let first = format!("{dir}/dest/first");
+    let err = conn.copy(&[(file.clone(), first.clone()), (src.clone(), copied.clone())]).await.err().unwrap();
+    // 名字里的 {dir}/pwned 带斜杠，src 其实是几层文件夹，报错里写的是最后一层
+    let leaf = src.rsplit('/').next().unwrap();
+    assert_eq!(err.to_string(), format!("复制「{leaf}」失败：目标位置已存在同名项目"));
+    assert!(std::path::Path::new(&first).exists());
+    assert!(!std::path::Path::new(&format!("{copied}/{leaf}")).exists(), "不能复制进已有的文件夹");
+    // 复制进自己里面、不合格的路径：不执行
+    assert!(conn.copy(&[(src.clone(), format!("{src}/sub/again"))]).await.is_err());
+    assert!(conn.copy(&[(format!("{dir}/../x"), format!("{dir}/y"))]).await.is_err());
+    // 源不存在：报 cp 的原因
+    let err = conn.copy(&[(format!("{dir}/没有这个"), format!("{dir}/z"))]).await.err().unwrap();
+    assert!(err.to_string().starts_with("复制「没有这个」失败："), "{err}");
+
+    // 移动：换目录 rename；目标已存在时失败，原样留着
+    sftp.rename(&file_copy, &format!("{dir}/dest/nginx 副本.conf")).await.unwrap();
+    assert!(!std::path::Path::new(&file_copy).exists());
+    assert_eq!(std::fs::read(format!("{dir}/dest/nginx 副本.conf")).unwrap(), b"conf");
+    let err = sftp.rename(&file, &first).await.err().unwrap();
+    assert_eq!(err.to_string(), "目标已存在或权限不足");
+    assert!(std::path::Path::new(&file).exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    conn.disconnect().await.unwrap();
+}
+
 /// 命令超时：关掉 channel、报中文错误，连接还能接着用
 #[tokio::test]
 async fn exec_timeout_gives_up_and_connection_survives() {

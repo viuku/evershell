@@ -273,6 +273,15 @@ impl WebSession {
         self.conn.remove_fast(&paths).await.map_err(js_err)
     }
 
+    /// 复制：服务器上执行 cp -R -P -p，`froms[i]` 复制成 `tos[i]`（两个数组一一对应）。目标已存在时停下报错、不覆盖
+    pub async fn copy(&self, froms: Vec<String>, tos: Vec<String>) -> Result<(), JsError> {
+        if froms.len() != tos.len() {
+            return Err(JsError::new("复制的源和目标数量不一致"));
+        }
+        let pairs: Vec<(String, String)> = froms.into_iter().zip(tos).collect();
+        self.conn.copy(&pairs).await.map_err(js_err)
+    }
+
     /// 返回 FileEntry（见 types.ts），跟着符号链接走
     pub async fn stat(&self, path: String) -> Result<JsValue, JsError> {
         let entry = self.sftp().await?.stat(&path).await.map_err(js_err)?;

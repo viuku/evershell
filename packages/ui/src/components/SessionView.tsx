@@ -20,6 +20,8 @@ interface Props {
   /** 搜索框开着时是第几次打开（快捷键每按一次加一），关着为 null */
   findSeq: number | null;
   onToggleFind(): void;
+  /** 打开搜索框（已经开着就重新选中输入框）：终端右键菜单的「搜索…」 */
+  onOpenFind(): void;
   onReconnect(): void;
   onEditConnection: (() => void) | null;
 }
@@ -32,7 +34,7 @@ export function SessionView(props: Props) {
   return (
     <>
       <section aria-label="终端" className="term-section">
-        <TerminalView manager={manager} session={session} />
+        <TerminalView manager={manager} session={session} onFind={props.onOpenFind} />
         {findSeq !== null && (
           <TerminalSearch
             key={session.id}

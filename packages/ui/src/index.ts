@@ -4,6 +4,7 @@ export type {
   AiWindowHost,
   AuthConfig,
   ConnectOptions,
+  CopyItem,
   DownloadDirResult,
   EditorWindowHost,
   FileEntry,

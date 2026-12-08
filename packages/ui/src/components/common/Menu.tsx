@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { isImeKey } from '../../core/platform';
 import { CheckIcon, ChevronRightIcon } from './Icons';
 
 export type MenuItem =
@@ -22,8 +23,8 @@ export type MenuItem =
 /** 悬停提示最多显示这么多字，几千字的命令也不会铺满屏幕 */
 const TIP_MAX = 500;
 
-/** 菜单项的文字被省略了才给悬停提示，没省略的不出提示 */
-function markTruncated(button: HTMLButtonElement | null, full: string): void {
+/** 菜单项的文字（.menu__text）被省略了才给悬停提示，没省略的不出提示 */
+export function markTruncated(button: HTMLElement | null, full: string): void {
   const text = button?.querySelector<HTMLElement>('.menu__text');
   if (!button || !text) return;
   if (text.scrollWidth > text.clientWidth) button.dataset.tip = full.length > TIP_MAX ? `${full.slice(0, TIP_MAX)}…` : full;
@@ -43,8 +44,14 @@ interface ListProps {
 /** 菜单项列表，Dropdown、ContextMenu 和二级菜单共用 */
 function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListProps) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const rootRef = useRef<HTMLDivElement>(null);
   /** 打开着的二级菜单是第几项，keyboard：是按键打开的（焦点要进去） */
   const [sub, setSub] = useState<{ index: number; keyboard: boolean } | null>(null);
+  /**
+   * 菜单比窗口可用空间高（styles/app.css 的 .menu 有最大高度）时才能滚动。
+   * 不一直开着滚动：开了以后伸到菜单外面的二级菜单会被裁掉
+   */
+  const [scroll, setScroll] = useState(false);
 
   const enabled = () => refs.current.filter((b): b is HTMLButtonElement => !!b && !b.disabled);
 
@@ -57,6 +64,12 @@ function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListP
       if (item.type === undefined || item.type === 'item') markTruncated(refs.current[i] ?? null, item.tip ?? item.label);
       else if (item.type === 'submenu') markTruncated(refs.current[i] ?? null, item.label);
     });
+    // 二级菜单开着时不量：它伸到菜单外面，也会算进超出的高度
+    const el = rootRef.current;
+    if (el && sub === null) {
+      const over = el.scrollHeight > el.clientHeight;
+      if (over !== scroll) setScroll(over);
+    }
   });
 
   const move = (dir: 1 | -1) => {
@@ -68,9 +81,10 @@ function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListP
 
   return (
     <div
+      ref={rootRef}
       role="menu"
       aria-label={ariaLabel}
-      className="menu"
+      className={`menu${scroll ? ' menu--scroll' : ''}`}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.stopPropagation();
@@ -112,6 +126,7 @@ function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListP
                 onMouseEnter={(e) => !item.disabled && e.currentTarget.focus()}
                 onClick={() => setSub(open ? null : { index: i, keyboard: false })}
                 onKeyDown={(e) => {
+                  if (isImeKey(e.nativeEvent)) return;
                   if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     e.stopPropagation();
@@ -206,20 +221,35 @@ function useDismiss(onClose: () => void, ignore?: React.RefObject<HTMLElement | 
 
 interface DropdownProps {
   /** 触发按钮；菜单贴在它下方 */
-  trigger: (props: { onClick(): void; 'aria-expanded': boolean; 'aria-haspopup': 'menu'; ref: React.RefObject<HTMLButtonElement | null> }) => ReactNode;
-  items: MenuItem[];
+  trigger: (props: {
+    onClick(): void;
+    'aria-expanded': boolean;
+    'aria-haspopup': 'menu' | 'dialog';
+    ref: React.RefObject<HTMLButtonElement | null>;
+  }) => ReactNode;
+  items?: MenuItem[];
+  /**
+   * 不用 items，自己画弹出的内容（如命令栏的历史菜单，顶上带搜索框）。close 关掉它。
+   * 内容的最外层要带 .menu：点在它里面不算点在外面；最大高度用 CSS 变量 --menu-max-h
+   */
+  panel?: (close: () => void) => ReactNode;
   align?: 'left' | 'right';
   /** 向上弹（命令栏在底部时用） */
   direction?: 'down' | 'up';
   ariaLabel?: string;
 }
 
-export function Dropdown({ trigger, items, align = 'left', direction = 'down', ariaLabel }: DropdownProps) {
+/** 菜单离窗口边至少留多少（含和按钮之间 4px 的空隙） */
+const EDGE = 12;
+
+export function Dropdown({ trigger, items = [], panel, align = 'left', direction = 'down', ariaLabel }: DropdownProps) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   /** 菜单伸出窗口时往回挪的距离（正数往左） */
   const [shift, setShift] = useState(0);
+  /** 按钮到窗口上边（向上弹）或下边的空间，菜单最高这么高，超出可以滚动 */
+  const [room, setRoom] = useState<number | null>(null);
   const close = () => setOpen(false);
   useDismiss(close, btnRef);
 
@@ -227,6 +257,11 @@ export function Dropdown({ trigger, items, align = 'left', direction = 'down', a
     if (!open) {
       setShift(0);
       return;
+    }
+    const b = btnRef.current?.getBoundingClientRect();
+    if (b) {
+      const nextRoom = Math.floor(direction === 'up' ? b.top - EDGE : window.innerHeight - b.bottom - EDGE);
+      if (nextRoom !== room) setRoom(nextRoom);
     }
     const r = popRef.current?.getBoundingClientRect();
     if (!r) return;
@@ -240,14 +275,19 @@ export function Dropdown({ trigger, items, align = 'left', direction = 'down', a
 
   return (
     <div className="dropdown">
-      {trigger({ onClick: () => setOpen((o) => !o), 'aria-expanded': open, 'aria-haspopup': 'menu', ref: btnRef })}
+      {trigger({ onClick: () => setOpen((o) => !o), 'aria-expanded': open, 'aria-haspopup': panel ? 'dialog' : 'menu', ref: btnRef })}
       {open && (
         <div
           ref={popRef}
           className={`dropdown__pop dropdown__pop--${align} dropdown__pop--${direction}`}
-          style={shift ? { transform: `translateX(${-shift}px)` } : undefined}
+          style={
+            {
+              transform: shift ? `translateX(${-shift}px)` : undefined,
+              '--menu-max-h': room !== null ? `${Math.max(room, 0)}px` : undefined,
+            } as React.CSSProperties
+          }
         >
-          <MenuList items={items} onClose={close} ariaLabel={ariaLabel} />
+          {panel ? panel(close) : <MenuList items={items} onClose={close} ariaLabel={ariaLabel} />}
         </div>
       )}
     </div>

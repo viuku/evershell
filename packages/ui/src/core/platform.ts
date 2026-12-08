@@ -8,18 +8,23 @@
 export const isMac =
   typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
-/** 按下的是不是应用级快捷键 key（小写字母） */
-export function isAppShortcut(e: KeyboardEvent, key: string): boolean {
+/** 按下的是不是应用级快捷键 key（小写字母）。mac 参数给测试用 */
+export function isAppShortcut(e: Mods & { key: string }, key: string, mac: boolean = isMac): boolean {
   if (e.altKey || e.key.toLowerCase() !== key) return false;
-  return isMac ? e.metaKey && !e.ctrlKey && !e.shiftKey : e.ctrlKey && e.shiftKey && !e.metaKey;
+  return mac ? e.metaKey && !e.ctrlKey && !e.shiftKey : e.ctrlKey && e.shiftKey && !e.metaKey;
 }
 
-/** 应用级快捷键在界面上的写法：⌘O / Ctrl+Shift+O */
-export function shortcutLabel(key: string): string {
-  return isMac ? `⌘${key.toUpperCase()}` : `Ctrl+Shift+${key.toUpperCase()}`;
+/** 应用级快捷键在界面上的写法：⌘O / Ctrl+Shift+O。mac 参数给测试用 */
+export function shortcutLabel(key: string, mac: boolean = isMac): string {
+  return mac ? `⌘${key.toUpperCase()}` : `Ctrl+Shift+${key.toUpperCase()}`;
 }
 
 export const modEnterLabel = isMac ? '⌘⏎' : 'Ctrl+Enter';
+
+/** Shift+回车的写法：⇧⏎ / Shift+Enter（命令栏里 Shift+回车换行）。mac 参数给测试用 */
+export function shiftEnterLabel(mac: boolean = isMac): string {
+  return mac ? '⇧⏎' : 'Shift+Enter';
+}
 
 /** 编辑器里的快捷键写法：⌘S / Ctrl+S（编辑器里没有终端，不用让着 Ctrl+字母） */
 export function editorShortcutLabel(key: string): string {
@@ -38,6 +43,17 @@ type Mods = { metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boo
 export function isModEnter(e: Mods & { key: string }): boolean {
   if (e.key !== 'Enter' || e.altKey || e.shiftKey) return false;
   return isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
+/**
+ * 这次按键是不是给输入法的：正在选字，或者输入法刚用这个键把字上屏。
+ * 用中文输入法打英文字母时，按回车是让字母上屏，不能当成「发送」「跳转」。
+ * 只看 isComposing 不够：Safari / WKWebView 先结束选字、再发这个回车，那时 isComposing 已经是 false，
+ * 但 keyCode 是 229（输入法处理过的按键）。按回车就触发动作的输入框都要先过这一关。
+ * React 的事件传 e.nativeEvent。
+ */
+export function isImeKey(e: { isComposing: boolean; keyCode: number }): boolean {
+  return e.isComposing || e.keyCode === 229;
 }
 
 // 列表多选的按键照各系统的文件管理器：Mac 同访达，其他系统同资源管理器。
@@ -62,7 +78,18 @@ export function isDeleteSelectedKey(e: Mods & { key: string }): boolean {
 // 文件区的快捷键：只在文件列表有焦点时生效，不和终端抢键。Mac 照访达，其他系统照资源管理器；
 // 列表见 docs/design/README.md。上下移动、全选、Esc、Home / End 这类各系统一样的键由列表自己处理
 
-export type FileKeyAction = 'open' | 'up' | 'rename' | 'delete' | 'newFolder' | 'refresh' | 'copyPath' | 'focusPath';
+export type FileKeyAction =
+  | 'open'
+  | 'up'
+  | 'rename'
+  | 'delete'
+  | 'newFolder'
+  | 'refresh'
+  | 'copyPath'
+  | 'focusPath'
+  | 'cut'
+  | 'copy'
+  | 'paste';
 
 /** 文件列表里按下的是哪个快捷键；不是快捷键时返回 null */
 export function fileKeyAction(e: Mods & { key: string; code?: string }): FileKeyAction | null {
@@ -81,12 +108,29 @@ export function fileKeyAction(e: Mods & { key: string; code?: string }): FileKey
   // ⌥⌘C 时 key 是 ç，按物理键位认
   if (isMac ? mod && e.altKey && !e.shiftKey && e.code === 'KeyC' : mod && e.shiftKey && !e.altKey && k === 'c') return 'copyPath';
   if (mod && !e.shiftKey && !e.altKey && k === 'l') return 'focusPath';
+  // 剪切、复制、粘贴文件：Mac ⌘X / ⌘C / ⌘V，其他系统 Ctrl+X / C / V（只在文件列表里，终端照旧）。
+  // 和复制路径（⌥⌘C / Ctrl+Shift+C）靠有没有按 ⌥、Shift 分开
+  if (mod && !e.shiftKey && !e.altKey && k === 'x') return 'cut';
+  if (mod && !e.shiftKey && !e.altKey && k === 'c') return 'copy';
+  if (mod && !e.shiftKey && !e.altKey && k === 'v') return 'paste';
   return null;
 }
 
 /** 文件区快捷键在右键菜单上的写法 */
 export const fileKeyLabels: Record<FileKeyAction, string> = isMac
-  ? { open: '⏎', up: '⌘↑', rename: 'F2', delete: '⌘⌫', newFolder: '⇧⌘N', refresh: '⌘R', copyPath: '⌥⌘C', focusPath: '⌘L' }
+  ? {
+      open: '⏎',
+      up: '⌘↑',
+      rename: 'F2',
+      delete: '⌘⌫',
+      newFolder: '⇧⌘N',
+      refresh: '⌘R',
+      copyPath: '⌥⌘C',
+      focusPath: '⌘L',
+      cut: '⌘X',
+      copy: '⌘C',
+      paste: '⌘V',
+    }
   : {
       open: 'Enter',
       up: 'Alt+↑',
@@ -96,6 +140,9 @@ export const fileKeyLabels: Record<FileKeyAction, string> = isMac
       refresh: 'F5',
       copyPath: 'Ctrl+Shift+C',
       focusPath: 'Ctrl+L',
+      cut: 'Ctrl+X',
+      copy: 'Ctrl+C',
+      paste: 'Ctrl+V',
     };
 
 /**
@@ -128,6 +175,22 @@ export function tabKeyAction(e: Mods & { key: string; code?: string }, mac: bool
 /** 复制会话的快捷键写法：⇧⌘D / Ctrl+Shift+D */
 export function duplicateSessionLabel(mac: boolean = isMac): string {
   return mac ? '⇧⌘D' : 'Ctrl+Shift+D';
+}
+
+// 终端的右键菜单和「清空终端内容」。Mac 照「终端」：⌘C、⌘V、⌘F、⌘K（⌘K 原先留给命令面板，所有者 2026-12-08 定为清空）。
+// 其他系统的搜索、清空和别的应用级快捷键一样用 Ctrl+Shift；复制、粘贴照 Windows Terminal、GNOME 终端写成
+// Ctrl+Shift+C / V，这两个键还没接上，做 Windows 版时一起做
+
+/** 按下的是不是「清空终端内容」：Mac ⌘K，其他系统 Ctrl+Shift+K。mac 参数给测试用 */
+export function isClearTerminalKey(e: Mods & { key: string }, mac: boolean = isMac): boolean {
+  return isAppShortcut(e, 'k', mac);
+}
+
+/** 终端右键菜单上各项的快捷键写法 */
+export function terminalMenuLabels(mac: boolean = isMac): { copy: string; paste: string; find: string; clear: string } {
+  return mac
+    ? { copy: '⌘C', paste: '⌘V', find: shortcutLabel('f', true), clear: shortcutLabel('k', true) }
+    : { copy: 'Ctrl+Shift+C', paste: 'Ctrl+Shift+V', find: shortcutLabel('f', false), clear: shortcutLabel('k', false) };
 }
 
 // 下载完成后在系统的文件管理器里选中这个文件（传输列表里的放大镜按钮）。各系统的文件管理器名字不同

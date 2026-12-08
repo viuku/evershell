@@ -260,11 +260,8 @@
   animation: pulse 1s ease-in-out infinite;
 }
 
+/* 断开后不管什么原因（服务器断线、连接失败、会话结束、主动断开、取消连接）一律红色，只有正在连接是黄色（所有者 2026-11-29 定） */
 .tab__dot--closed,
-.tab__dot--error {
-  background: var(--warn);
-}
-
 .tab__dot--error {
   background: var(--danger);
 }
@@ -337,11 +334,12 @@
   background: var(--ok);
 }
 
-.footer__dot--connecting,
-.footer__dot--closed {
+.footer__dot--connecting {
   background: var(--warn);
 }
 
+/* 同标签的指示灯：断开一律红色 */
+.footer__dot--closed,
 .footer__dot--error {
   background: var(--danger);
 }
@@ -386,15 +384,22 @@
   min-width: 160px;
 }
 
-/* 最宽不超过窗口；放不下的项单行省略，悬停看全文（Menu.tsx 的 markTruncated） */
+/* 最宽不超过窗口；放不下的项单行省略，悬停看全文（Menu.tsx 的 markTruncated）。
+   最高不超过窗口可用空间：下拉菜单由 Dropdown 按按钮到窗口边的距离设 --menu-max-h，右键菜单是整个窗口高。
+   超出时 Menu.tsx 加上 .menu--scroll 才能滚动（一直能滚动的话，伸到外面的二级菜单会被裁掉） */
 .menu {
   max-width: min(520px, calc(100vw - 16px));
+  max-height: var(--menu-max-h, calc(100vh - 8px));
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bar);
   box-shadow: var(--shadow);
   font-size: 12.5px;
+}
+
+.menu--scroll {
+  overflow-y: auto;
 }
 
 .menu__item {

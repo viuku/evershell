@@ -1,4 +1,14 @@
 import type { DownloadDirResult, FileEntry, PermScope, SshSession } from '../types';
+import {
+  blockedReason,
+  clashMessage,
+  copyNames,
+  fileClipboard,
+  nameClashes,
+  selfOverwrite,
+  type AskClash,
+  type ClipMode,
+} from './file-clipboard';
 import { ancestors, basename, joinPath, normalizePath, parentPath } from './paths';
 import { emptySelection, pruneSelection, type Selection } from './selection';
 import { Store } from './store';
@@ -310,7 +320,228 @@ export class FileBrowser {
 
   rename(dir: string, entry: FileEntry, newName: string): Promise<boolean> {
     if (newName === entry.name) return Promise.resolve(false);
-    return this.op(dir, () => this.session.rename(joinPath(dir, entry.name), joinPath(dir, newName)));
+    return this.op(dir, async () => {
+      try {
+        await this.session.rename(joinPath(dir, entry.name), joinPath(dir, newName));
+      } catch (err) {
+        throw new Error(`重命名失败：${errorText(err)}`);
+      }
+    });
+  }
+
+  // ---- 剪切、复制、粘贴、移动（docs/specs/file-ops.md「移动和复制」）----
+
+  /** 剪切 / 复制 dir 里的 list，记进剪贴板（core/file-clipboard.ts），换掉原来的 */
+  clip(mode: ClipMode, dir: string, list: readonly FileEntry[]): void {
+    if (list.length === 0) return;
+    fileClipboard.set({ mode, owner: this, dir, entries: [...list] });
+  }
+
+  /** 取消剪切（Esc）：剪贴板里是这个文件区剪切的就清掉，返回清了没有 */
+  cancelCut(): boolean {
+    const clip = fileClipboard.get();
+    if (clip?.owner !== this || clip.mode !== 'cut') return false;
+    fileClipboard.set(null);
+    return true;
+  }
+
+  /** 连接断开、标签关掉：剪贴板里是这个文件区的就清掉（剪贴板只在同一个连接里有效） */
+  dispose(): void {
+    if (fileClipboard.get()?.owner === this) fileClipboard.set(null);
+  }
+
+  /** 剪贴板里的能不能粘贴到 dest：是这个连接剪切 / 复制的，而且不是放进它自己里面、不是剪切到原来的文件夹 */
+  canPaste(dest: string): boolean {
+    const clip = fileClipboard.get();
+    return clip?.owner === this && blockedReason(clip.mode, clip.dir, clip.entries, dest) === null;
+  }
+
+  /** 粘贴到 dest：剪切的移动过去（成功后清空剪贴板），复制的在服务器上复制一份 */
+  async paste(dest: string, ask: AskClash): Promise<void> {
+    const clip = fileClipboard.get();
+    if (clip?.owner !== this) return;
+    if (clip.mode === 'copy') {
+      await this.copyMany(clip.dir, clip.entries, dest, ask);
+      return;
+    }
+    const done = await this.moveMany(clip.dir, clip.entries, dest, ask);
+    if (done && fileClipboard.get() === clip) fileClipboard.set(null);
+  }
+
+  /** dest 里现有的项目：就是当前目录的话用列好的，否则去列一次（列不了当作空的） */
+  private async existing(dest: string): Promise<FileEntry[]> {
+    const { cwd, entries } = this.store.get();
+    return dest === cwd ? entries : this.peek(dest);
+  }
+
+  /**
+   * 同名的问一次（和上传一样，全部覆盖或全部跳过）。返回要做的项和要先删掉的目标；取消、或者覆盖会删掉源自己时返回 null
+   */
+  private async settleClashes(
+    mode: ClipMode,
+    dir: string,
+    list: readonly FileEntry[],
+    dest: string,
+    ask: AskClash,
+  ): Promise<{ items: FileEntry[]; replace: Map<string, FileEntry> } | null> {
+    const clashes = nameClashes(list, await this.existing(dest));
+    if (clashes.length === 0) return { items: [...list], replace: new Map() };
+    const choice = await ask(clashMessage(mode, dest, clashes, list.length));
+    if (choice === 'cancel') return null;
+    const names = new Set(clashes.map((c) => c.name));
+    if (choice === 'skip') return { items: list.filter((e) => !names.has(e.name)), replace: new Map() };
+    const self = selfOverwrite(dir, dest, clashes);
+    if (self !== null) {
+      this.patch({ opError: `无法覆盖「${self}」：要${mode === 'cut' ? '移动' : '复制'}的项目位于其中` });
+      return null;
+    }
+    return { items: [...list], replace: new Map(clashes.map((c) => [c.name, c])) };
+  }
+
+  /**
+   * 覆盖前先把原有的同名项目改名挪到一边（同一文件夹里的隐藏名字，rename 一步完成），返回新路径。
+   * 移动、复制成功后再删掉它；失败了改回原名，原有的不会因为这次失败而丢（不先删目标）
+   */
+  private async setAside(path: string): Promise<string> {
+    const tag = `${Date.now().toString(36)}${Math.floor(Math.random() * 46656).toString(36)}`;
+    const aside = joinPath(parentPath(path) ?? '/', `.${basename(path)}.evershell-old-${tag}`);
+    await this.session.rename(path, aside);
+    return aside;
+  }
+
+  /** 移动、复制失败后把挪开的原有项目改回原名，再报原来的错；改不回去时一并说明它现在叫什么 */
+  private async restoreAside(aside: string, path: string, err: unknown): Promise<never> {
+    try {
+      await this.session.rename(aside, path);
+    } catch {
+      throw new Error(`${errorText(err)}。原有的同名项目未能恢复，现名为「${basename(aside)}」，请手动改回原名`);
+    }
+    throw err;
+  }
+
+  /** 覆盖完成后挪开的原有项目没删掉：报出来，免得留下看不见的隐藏文件 */
+  private static leftoverText(asides: readonly string[]): string {
+    return `覆盖已完成，但原有的同名项目未能删除，现名为${asides.map((a) => `「${basename(a)}」`).join('、')}，请手动删除`;
+  }
+
+  /**
+   * 移动：SFTP rename 换到 dest 里，名字不变。不能移动到原来的文件夹、自己或自己里面（报在文件表上方）；
+   * 同名的问 ask，覆盖时原有的先挪开（setAside），移好了再删，移失败了改回去。一项失败不影响其他项，最后报第一个失败的。
+   * 返回是否动手做了（取消、不允许时为 false）
+   */
+  async moveMany(dir: string, list: readonly FileEntry[], dest: string, ask: AskClash): Promise<boolean> {
+    if (list.length === 0) return false;
+    const blocked = blockedReason('cut', dir, list, dest);
+    if (blocked) {
+      this.patch({ opError: blocked });
+      return false;
+    }
+    const plan = await this.settleClashes('cut', dir, list, dest, ask);
+    if (!plan) return false;
+    // 覆盖文件夹最后要删掉整个原有的文件夹，可能要一阵子
+    const slow = [...plan.replace.values()].some((e) => e.kind === 'dir');
+    if (slow) this.patch({ busy: '正在移动…' });
+    let failed: string | null = null;
+    const leftovers: string[] = [];
+    for (const entry of plan.items) {
+      const from = joinPath(dir, entry.name);
+      const to = joinPath(dest, entry.name);
+      try {
+        const old = plan.replace.get(entry.name);
+        if (!old) {
+          await this.session.rename(from, to);
+          continue;
+        }
+        const aside = await this.setAside(to);
+        await this.session.rename(from, to).catch((err: unknown) => this.restoreAside(aside, to, err));
+        await this.session.remove(aside, old.kind === 'dir').catch(() => leftovers.push(aside));
+      } catch (err) {
+        failed ??= `移动「${entry.name}」失败：${errorText(err)}`;
+      }
+    }
+    if (!failed && leftovers.length > 0) failed = FileBrowser.leftoverText(leftovers);
+    this.patch({ busy: null, opError: failed });
+    this.refreshAfter([dir, dest]);
+    return true;
+  }
+
+  /**
+   * 复制：服务器上 cp -R -P -p（SshSession.copy，路径交给内核，不拼命令）。复制到原来的文件夹时自动起名
+   * 「名称 副本」，不问；复制到别处时同名的问 ask。不同名的一次复制完；要覆盖的一项一项来：原有的先挪开（setAside），
+   * 复制好了再删（removeFast），复制失败了删掉复制到一半的、把原有的改回去。返回是否动手做了
+   */
+  async copyMany(dir: string, list: readonly FileEntry[], dest: string, ask: AskClash): Promise<boolean> {
+    if (list.length === 0) return false;
+    const blocked = blockedReason('copy', dir, list, dest);
+    if (blocked) {
+      this.patch({ opError: blocked });
+      return false;
+    }
+    let items: { from: string; to: string }[];
+    let replace = new Set<string>();
+    if (normalizePath(dest) === normalizePath(dir)) {
+      const names = copyNames(list, await this.existing(dest));
+      items = list.map((e, i) => ({ from: joinPath(dir, e.name), to: joinPath(dest, names[i]!) }));
+    } else {
+      const plan = await this.settleClashes('copy', dir, list, dest, ask);
+      if (!plan) return false;
+      items = plan.items.map((e) => ({ from: joinPath(dir, e.name), to: joinPath(dest, e.name) }));
+      replace = new Set([...plan.replace.keys()].map((name) => joinPath(dest, name)));
+    }
+    if (items.length === 0) return true;
+    this.patch({ busy: '正在复制…' });
+    let failed: string | null = null;
+    const asides: string[] = [];
+    try {
+      const plain = items.filter((i) => !replace.has(i.to));
+      if (plain.length > 0) await this.session.copy(plain);
+      for (const item of items.filter((i) => replace.has(i.to))) {
+        const aside = await this.setAside(item.to);
+        try {
+          await this.session.copy([item]);
+        } catch (err) {
+          await this.session.removeFast([item.to]).catch(() => undefined);
+          await this.restoreAside(aside, item.to, err);
+        }
+        asides.push(aside);
+      }
+    } catch (err) {
+      failed = errorText(err);
+    }
+    if (asides.length > 0) {
+      const removed = await this.session.removeFast(asides).then(
+        () => true,
+        () => false,
+      );
+      if (!removed && !failed) failed = FileBrowser.leftoverText(asides);
+    }
+    this.patch({ busy: null, opError: failed });
+    this.refreshAfter([dest]);
+    return true;
+  }
+
+  /** 移动到 target 行不行（「移动到…」对话框按「移动」时查）：不行时返回原因 */
+  async moveTargetError(dir: string, list: readonly FileEntry[], target: string): Promise<string | null> {
+    const blocked = blockedReason('cut', dir, list, target);
+    if (blocked) return blocked;
+    const there = await this.statTarget(target);
+    if (!there) return `无法移动：「${target}」不存在或无法访问`;
+    if (there.kind !== 'dir') return `无法移动：「${target}」不是文件夹`;
+    return null;
+  }
+
+  /** dir 里的文件夹，按名称排好（「移动到…」对话框里列出来选）；列不了当作没有 */
+  async listFolders(dir: string): Promise<FileEntry[]> {
+    return sortEntries((await this.peek(dir)).filter((e) => e.kind === 'dir'));
+  }
+
+  /** 移动、复制完：涉及的目录正开着就刷新；左边树上已经展开过的那一层重新列，新来的、搬走的文件夹跟着变 */
+  private refreshAfter(dirs: readonly string[]): void {
+    const { cwd, root } = this.store.get();
+    for (const dir of new Set(dirs.map(normalizePath))) {
+      if (dir === cwd) this.refresh();
+      else if (findNode(root, dir)?.children) void this.loadChildren(dir);
+    }
   }
 
   /**
