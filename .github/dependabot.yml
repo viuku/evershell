@@ -1,0 +1,52 @@
+# Dependabot：每周一查一次依赖有没有新版本，有就开 PR。合不合由所有者定，处理办法见 docs/handbook/quality.md「Dependabot 的 PR」。
+# 这里管的是“版本更新”。依赖出了安全公告时的“安全更新”不受每周节奏和冷静期限制，在 GitHub 仓库设置里单独开关。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # 新版本发布后等几天再提：被盗号发布的带毒版本通常几天内就会被发现、撤下（调研附录 B 第 12.2 节）。大版本多等几天
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    open-pull-requests-limit: 5
+    ignore:
+      # russh 用的是 vendor/ 里打过补丁的拷贝，升级要照 vendor/README.md 手动重新打补丁；它的安全公告由 cargo-deny 盯着
+      - dependency-name: russh
+    groups:
+      # 小版本、补丁版本合成一个 PR；大版本各开各的，要单独看改了什么
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    # 根目录是 npm 工作区（apps/*、packages/*、crates/ssh-wasm/pkg），一份锁文件管全部，不用逐个列；
+    # services/ 下三个各有自己的锁文件，要单独列
+    directories:
+      - /
+      - /services/relay-node
+      - /services/relay-worker
+      - /services/sync
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    # 写 / 就是查 .github/workflows/ 下的所有 workflow；升级时连提交 SHA 和后面的版本号注释一起改
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ["*"]

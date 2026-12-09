@@ -2,7 +2,7 @@
 
 > **管什么**：怎么把新版交给所有者用；版本号；更新日志；签名和密钥放在哪；以后对外发布的流程。
 > **什么时候更新**：交付方式变了、加了新的密钥或证书、第一次给别人装之前（写“对外发布”一节）。
-> **上次复核**：2026-10-18
+> **上次复核**：2026-12-09
 
 现在是自用阶段，没有对外发布。依据见调研 [附录 B](../research/2026-10-appendix-b-lifecycle.md) 第 6~8 节。
 
@@ -43,12 +43,14 @@
 |---|---|---|---|
 | Developer ID Application 证书 | 正式版签名（`tauri.macos.conf.json` 的 `signingIdentity`）、开发版签名（`scripts/macos-dev-run`） | 所有者这台 Mac 的登录钥匙串 | 在 Apple 开发者后台重新申请；换证书后，钥匙串里保存的钥匙可能要重新点一次“始终允许” |
 | Apple 开发者账号 | 证书、以后的公证、TestFlight | 所有者 | |
+| Cloudflare 账号（EverShell 专用）和 wrangler 登录档案 `evershell`（2026-10-28 起） | 从这台 Mac 手动部署同步服务 `services/sync` | 账号在所有者手里；登录档案在这台 Mac 的 wrangler 配置里，绑在仓库文件夹上，做法见 [sync-service.md](sync-service.md#部署到-cloudflare) | 档案失效了按 sync-service.md 重新建 |
+| 同步服务的 secret：`PEPPER`、`ADMIN_PASSWORD`、`INVITE_CODE` | 登录凭据加盐、管理后台登录、注册邀请码的初始值 | Cloudflare 上用 `wrangler secret put` 设的；PEPPER 是直接从 `openssl rand` 管道进去的，谁都没见过；管理密码所有者自己保管 | PEPPER 不能换，换了所有账号都登不进去；管理密码忘了重新 `wrangler secret put` 一个；邀请码在管理后台改。见 [sync-service.md](sync-service.md#配置项) |
 
 以后会有的（到时候补进上表）：
 
 - **公证用的 App Store Connect API 密钥**：CI 里公证用它，不用所有者的 Apple ID 密码。
 - **自动更新的签名私钥**：**丢了无法挽回**，已经装了的用户再也收不到更新，所以生成后离线备份两份。泄露了还能用旧私钥签一版过渡版换新钥匙。只放在 GitHub 的受保护环境里，每次发布要所有者在网页上批准（附录 B 第 7、12 节）。
-- Cloudflare API 令牌（同步服务、中转部署）、Windows 签名证书。
+- CI 里自动部署用的 Cloudflare API 令牌（同步服务、中转；现在是上表的登录档案在本机手动部署）、Windows 签名证书。
 
 ## 对外发布（第一次给别人装之前写）
 
