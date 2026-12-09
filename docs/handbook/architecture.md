@@ -2,7 +2,7 @@
 
 > **管什么**：代码分几层、各层的边界（跨平台守则）、运行时的约定、加依赖的门槛、怎么在代码里找东西。
 > **什么时候更新**：加了新的层或目录、定了新的运行时约定、加了新的守则；守则能机械判断的，同时加进 `scripts/check-guards.sh`。
-> **上次复核**：2026-10-18
+> **上次复核**：2026-12-09
 
 代码结构还在快速变，这里只写不太会变的分层和“怎么查”，不列文件清单。
 
@@ -10,7 +10,7 @@
 
 ```
 packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页端共用，以后手机版也用
-   │  只通过 packages/ui/src/types.ts 的 SshBackend / SecretStore 接口要平台能力
+   │  只通过 packages/ui/src/types.ts 的接口要平台能力（主入口 SshBackend）
    ├─ apps/desktop/src/tauri-backend.ts ──invoke──▶ apps/desktop/src-tauri（Tauri 命令，薄包装）──▶ crates/ssh-core
    ├─ apps/web/src/wasm-backend.ts ──▶ crates/ssh-wasm（WASM 包装）──▶ crates/ssh-core ──WebSocket──▶ services/relay-*
    └─ packages/ui/src/mock ── 假后端，网页版 ?mock 预览用
@@ -22,12 +22,12 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | `packages/ui/src/core` | 状态和逻辑，手机版要直接复用，不放界面代码 | TS |
 | `packages/ui/src/core/sync` | 云同步引擎：账本、合并、调度、接口调用；界面只用 `index.ts` 导出的 | TS |
 | `packages/ui/src/styles` | 样式，一个区域一个文件；颜色变量在 `base.css` | CSS |
-| `packages/ui/src/mock` | 假后端：假终端、假文件系统、假监控 | TS |
+| `packages/ui/src/mock` | 假后端：假终端、假文件系统、假监控、假同步服务 | TS |
 | `apps/desktop/src` | 桌面端入口和 Tauri 后端实现 | TS |
-| `apps/desktop/src-tauri` | Tauri 外壳：命令、会话管理、保险箱存取、窗口配置 | Rust |
+| `apps/desktop/src-tauri` | Tauri 外壳：命令、会话管理、保险箱存取、窗口配置，以及传输、同步、AI 接入在本机的那部分（`ls src` 看） | Rust |
 | `apps/web/src` | 网页端入口、WASM 后端、中转设置 | TS |
 | `crates/ssh-core` | SSH 内核：连接、认证、终端、监控采集、SFTP | Rust |
-| `crates/vault` | 保险箱的加密 | Rust |
+| `crates/vault` | 保险箱和云同步的加密 | Rust |
 | `crates/ssh-wasm` | 把内核包装成浏览器能调的类 | Rust |
 | `services/relay-node`、`services/relay-worker` | 网页端的中转，只搬字节 | JS / TS |
 | `services/sync` | 云同步服务（Hono，一套代码跑在 Workers + D1 或 Node + SQLite 上），只存密文；部署见 [sync-service.md](sync-service.md) | TS |
@@ -37,7 +37,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 
 现在只做 Mac 版，但写 Mac 版时不能把网页、Windows、手机堵死。第 1、3、5 条和两条内核规矩已经写成自动检查（`scripts/check-guards.sh`，`scripts/check.sh ui` / `core` 会跑），违反会直接报错。
 
-1. **平台差异只走接口。** 界面和业务逻辑放 `packages/ui`，SSH、文件传输、钥匙串、保存文件都通过 `packages/ui/src/types.ts` 里的 `SshBackend` / `SecretStore` 注入。桌面端实现在 `apps/desktop/src/tauri-backend.ts`，网页端在 `apps/web/src/wasm-backend.ts`，预览用的假后端在 `packages/ui/src/mock`。`packages/ui` 里不要 import `@tauri-apps/*`。加新的平台能力时先在接口上加方法，三个实现都补上，暂时做不了的返回明确的“不支持”。
+1. **平台差异只走接口。** 界面和业务逻辑放 `packages/ui`，SSH、文件传输、钥匙串、保存文件都通过 `packages/ui/src/types.ts` 里的接口注入：主入口是 `SshBackend`，钥匙串（`SecretStore`）、同步（`SyncPlatform`）、AI 接入、独立窗口都挂在它上面；独立窗口自己那一头另有 `*WindowHost` 接口。桌面端实现在 `apps/desktop/src/tauri-backend.ts`，网页端在 `apps/web/src/wasm-backend.ts`，预览用的假后端在 `packages/ui/src/mock`。`packages/ui` 里不要 import `@tauri-apps/*`。加新的平台能力时先在接口上加方法，三个实现都补上，暂时做不了的返回明确的“不支持”。（2026-12-09 复核：现有代码对某个平台根本没有的能力，多是把这项设成可选的、那个平台不提供，界面没有这项就不显示入口，比如网页端的一键导入、独立窗口、AI 接入。）
 2. **协议和数据逻辑写进 Rust 内核，内核要能编成 WASM。** SSH、SFTP、监控采集、加密、同步放 `crates/ssh-core`（或新的内核 crate），Tauri 命令只做薄包装。只能在本机跑的东西（本地文件、系统钥匙串、子进程）放 `apps/desktop/src-tauri`，或用 `cfg` 隔开。改完内核跑 `scripts/check.sh core`，它包含 WASM 编译检查。新的内核 crate 要加进 `scripts/check.sh` 的 core 一档。**例外：云同步的合并和调度在 `packages/ui/src/core/sync`**，因为要合并的数据全在前端的存储里，放进 Rust 就得把每份数据来回搬；加解密仍在 Rust（`crates/vault/src/sync.rs`），机密原文不经过前端（[sync.md](../specs/sync.md#同步引擎packagesuisrccoresync)）。
 3. **Mac 专属的东西单独放。** 窗口外观、菜单、打包格式写进 `apps/desktop/src-tauri/tauri.macos.conf.json` 或 `#[cfg(target_os = "macos")]`，不改各平台共用的配置。界面里不写死 ⌘，快捷键和按键文字走 `packages/ui/src/core/platform.ts`。
 4. **逻辑放 `core/`，组件只管显示。** 手机版会换一套布局，`packages/ui/src/core` 里的状态和逻辑要能直接拿去用。重要操作要有能点的入口，不能只靠鼠标悬停或右键，手机上没有这两样。
@@ -62,7 +62,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 - **按键顺序靠两层队列**：前端把 invoke 串成一条链，Rust 每个会话一个写入队列。不要为了简化拿掉。
 - **机密的流向**：现在三个平台都是前端通过 `SecretStore` 取出密码，放进连接参数交给后端。以后要收紧（前端只传连接编号，后端自己取），是 [security.md](security.md) 里的待办，改之前要三个后端一起改。
 - **终端输出回压**：内核读 shell 输出的任务在“界面还没回执的字节 ≥ 256KB”（`OUTPUT_HIGH_WATER`）时停读；界面在 xterm 的 write 回调里确认画完，攒够 32KB（`OUTPUT_ACK_BATCH`）回执一次（`packages/ui/src/core/output-ack.ts`）。回执不能走按键队列，否则两边互相等：桌面端单独一个 `ssh_ack` 命令，网页端是 WASM 的 `ack()`。关会话前先 `OutputAck::release()`，不然暂停中的 russh 处理不了断开请求。暂停时整条连接都会慢，原因见 [pitfalls.md](pitfalls.md#终端输出暂停时整条-ssh-连接都会跟着慢2026-10-18)。
-- **心跳和断线原因**：`ConnectConfig::new` 默认每 15 秒一次、3 次没回应判断断线（和 OpenSSH 一样，实际约 60 秒）。界面按连接“高级”页的心跳间隔连（默认 30 秒，约 2 分钟判断断线；0 不发心跳），经 `ConnectConfig::set_keepalive_secs` 设置（2026-11-24，[advanced-options.md](../specs/advanced-options.md)）。断线原因由内核写进 `ShellEvent::Exit` 的 `reason`，一路传到界面（标签上的橙点、终端里一行原因、状态栏）；正常退出、自己关闭时 `reason` 为空。
+- **心跳和断线原因**：`ConnectConfig::new` 默认每 15 秒一次、3 次没回应判断断线（和 OpenSSH 一样，实际约 60 秒）。界面按连接“高级”页的心跳间隔连（默认 15 秒，约 1 分钟判断断线；0 不发心跳；默认值原来是 30 秒，所有者 2026-11-24 定改成 15 秒，旧的 30 秒由 `core/hosts-store.ts` 的 `migrateKeepAliveDefault` 改过来），经 `ConnectConfig::set_keepalive_secs` 设置（[advanced-options.md](../specs/advanced-options.md)）。断线原因由内核写进 `ShellEvent::Exit` 的 `reason`，一路传到界面（标签上的橙点、终端里一行原因、状态栏）；正常退出、自己关闭时 `reason` 为空。
 - **主机密钥校验**：正式连接一律 `HostKeyCheck::KnownHosts`，`AcceptAny` 只给连本机测试服务器的测试用。没通过在认证之前就中止（`Error::HostKey`），界面收到 `HostKeyError` 后由 `session-manager.ts` 的 `resolveHostKey` 弹框，用户接受就记下再重连。记录是 OpenSSH known_hosts 格式的文本：桌面端存保险箱条目 `known_hosts`，网页端存浏览器本地存储 `evershell.knownHosts`，连接时整段传给内核（`crates/ssh-core/src/known_hosts.rs` 校验，不用 russh 自带的，原因见 [pitfalls.md](pitfalls.md#russh-自带的-known_hosts-不能用2026-10-18)）。用户选“只接受本次”时，这把密钥只在这次连接里有效（`trustOnce`），之后弹框要密码再重连也会带上，同一次连接不会问两遍主机密钥。
 - **不需要密码的服务器**：没存密码时先不带密码连（SSH 的 none 认证），通过了就不发密码；没通过就报「认证失败：服务器要求输入密码」，界面按这句认出来（`core/connect.ts` 的 `needsPassword`），由 `session-manager.ts` 弹框要密码再重连（带上上面的 `trustOnce`）；一轮连接只问一次，输了密码还失败就报错停下，重连时再问。不发空密码，免得服务器的防暴力破解（比如 fail2ban）记一次失败。规格见 [docs/specs/none-auth.md](../specs/none-auth.md)。
 - **认证报错**（2026-11-24）：密码、私钥、验证码不对是 `Error::AuthFailed`，文字以「认证失败」开头；服务器不接受这种方式、或者通过一种后还要求我们给不了的（多重认证）是 `Error::AuthUnsupported`，文字不以「认证失败」开头。服务器在 none 那一步列出的可用方式里没有我们要用的，就直接报后一类，不白发一次密码。界面只在「认证失败：服务器要求输入密码」（不带密码试过）和 `Error::KeyNeedsPassword`「私钥已通过验证，服务器还要求输入密码」时弹密码框，验证码答错不弹。认证代码在 `crates/ssh-core/src/auth.rs`，各种情况的文字见 `crates/ssh-core/tests/shell.rs` 里认证、键盘交互那两组测试。
@@ -92,7 +92,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 2. **三个实现**：`grep -n "watchMonitor" apps/desktop/src/tauri-backend.ts apps/web/src/wasm-backend.ts packages/ui/src/mock/mock-backend.ts`
 3. **桌面端命令名**：tauri-backend.ts 里调的是 `call('ssh_monitor_start', …)` 或 `invoke('…')`。
 4. **Rust 命令**：`grep -rn "fn ssh_monitor_start" apps/desktop/src-tauri/src`，在 `commands.rs`；新命令还要登记到 `lib.rs` 的 `generate_handler!`。
-5. **会话层和内核**：命令调 `session.rs` 的 `SessionManager`，再进 `crates/ssh-core`（监控在 `monitor.rs`，SFTP 在 `sftp.rs`，其余在 `lib.rs`）。
+5. **会话层和内核**：命令调 `session.rs` 的 `SessionManager`，再进 `crates/ssh-core`（监控在 `monitor.rs`，SFTP 在 `sftp.rs`，连接、终端、执行命令在 `lib.rs`；认证、网络、编码、报错文字等各有单独的文件，`ls crates/ssh-core/src` 看）。
 6. **网页端那条线**：wasm-backend.ts 调 `crates/ssh-wasm/src/lib.rs` 导出的方法，再进同一个 ssh-core。
 
 反过来从 Rust 找界面：命令名在前端是同一个字符串，`grep -rn --exclude-dir={node_modules,dist,target} "ssh_monitor_start" apps packages`。搜索时一定排除这三个目录，不然会扫进打包产物，输出几十 KB。
@@ -105,7 +105,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 颜色 | `packages/ui/src/styles/base.css` 的变量，含义见下表；**改一个颜色常常要改好几处**（[pitfalls.md](pitfalls.md#颜色要一起改的几处)） | `grep -rn "var(--muted)" packages/ui/src/styles` 看谁在用 |
 | 终端配色、背景预设 | `packages/ui/src/core/terminal-appearance.ts` | |
 | `clear` 保留之前的内容、清空终端内容、终端右键菜单 | `packages/ui/src/core/terminal-clear.ts`；右键菜单在 `components/terminal/TerminalView.tsx`，快捷键和按键文字在 `core/platform.ts`；说明见 [compatibility.md](compatibility.md#终端显示) | |
-| 某个区域的样式 | `packages/ui/src/styles/` 下同名文件（sidebar、terminal、panels、commands、editor、newtab、manager） | 组件里的 `className` 搜到 CSS |
+| 某个区域的样式 | `packages/ui/src/styles/` 下同名文件（`ls packages/ui/src/styles` 看） | 组件里的 `className` 搜到 CSS |
 | 快捷键、按键文字、拖动区域 | `packages/ui/src/core/platform.ts`；文件区的快捷键是其中的 `fileKeyAction` | |
 | 列表多选（连接管理器、文件区） | `packages/ui/src/core/selection.ts`；文件区按住拖动连选是 `components/panels/use-drag-select.ts` | |
 | 文件区上传（选文件、拖进来、同名判断） | `packages/ui/src/core/upload-items.ts` + `core/file-browser.ts` 的 `upload` | |
@@ -121,14 +121,14 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 报错文字（中文说明） | 连接、SSH 协议、本机读写的错误翻译在 `crates/ssh-core/src/text.rs`；认证的在 `auth.rs`；服务器给的文字先过 `text::untrusted`（日志、报错）或 `text::untrusted_multiline`（二次验证的提示） | `grep -rn "fn describe_" crates/ssh-core/src` |
 | 二次验证（键盘交互认证） | 内核 `crates/ssh-core/src/auth.rs`；桌面端转交提问在 `apps/desktop/src-tauri/src/session.rs` 的 `forward_questions`；界面的弹框是 `Dialogs.tsx` 的 `VerifyDialog`，接线在 `session-manager.ts` 的 `setKeyboardInteractivePrompt`；假后端的主机名含 `otp` 能触发 | `grep -rln --exclude-dir={node_modules,dist,target} "KeyboardInteractive" crates apps packages` |
 | 终端的字符编码 | `crates/ssh-core/src/charset.rs`（`encoding_rs`） | |
-| 导入导出 | `packages/ui/src/core/importers/<来源>.ts`，样例在 `__fixtures__`，测试在 `__tests__`；一键导入查的默认位置在 `apps/desktop/src-tauri/src/local_import.rs` | 新来源照现有的抄一份，补样例和测试；有固定配置位置的，在位置表里加一行 |
-| 窗口大小、标题栏、红绿灯 | `apps/desktop/src-tauri/tauri.macos.conf.json`（Mac 专属）、`tauri.conf.json`（共用）；编辑器、连接管理器这两个独立窗口是 Rust 建的，在 `apps/desktop/src-tauri/src/windows.rs`；前端按窗口标签决定显示哪个界面（`apps/desktop/src/main.tsx`） | |
+| 导入导出 | `packages/ui/src/core/importers/<来源>.ts`，样例在 `__fixtures__`，测试在 `__tests__`；快捷命令的导入在 `importers/commands/`（规格 [command-import.md](../specs/command-import.md)）；一键导入查的默认位置在 `apps/desktop/src-tauri/src/local_import.rs` | 新来源照现有的抄一份，补样例和测试；有固定配置位置的，在位置表里加一行 |
+| 窗口大小、标题栏、红绿灯 | `apps/desktop/src-tauri/tauri.macos.conf.json`（Mac 专属）、`tauri.conf.json`（共用）；编辑器、连接管理器、「AI 接入」这几个独立窗口是 Rust 建的，在 `apps/desktop/src-tauri/src/windows.rs`；前端按窗口标签决定显示哪个界面（`apps/desktop/src/main.tsx`） | |
 | 窗口权限（拖动等） | `apps/desktop/src-tauri/capabilities/` 下一个窗口一份：`default.json` 是主窗口，`editor.json` 是编辑窗口，`manager.json` 是连接管理器，`ai.json` 是「AI 接入」窗口 | |
 | 几个窗口之间同步本地数据 | `packages/ui/src/core/storage.ts` 的 `connectStorageSync`，桌面端在 `apps/desktop/src/main.tsx` 接上（Tauri 事件 `store-sync`），规格 [docs/specs/manager-window.md](../specs/manager-window.md) | |
 | 双击远程文件编辑 | 主窗口这头 `packages/ui/src/core/remote-edit.ts`，编辑窗口这头 `core/editor-docs.ts`，界面 `components/editor/`（CodeMirror 的配置在 `setup.ts`），规格 [docs/specs/remote-edit.md](../specs/remote-edit.md) | |
 | 编辑器的语法颜色、按文件名猜语法 | `packages/ui/src/styles/editor.css` 的 `--ed-*`、`packages/ui/src/core/edit-language.ts` | |
-| AI 接入（外部 AI 通过 EverShell 使用服务器） | 规格 [docs/specs/ai-channel.md](../specs/ai-channel.md)。转接模式（`EverShell mcp`）在 `apps/desktop/src-tauri/src/mcp.rs`，本机套接字在 `ai_channel.rs`（只转交），文件工具在服务器那一头的读写在 `ai_files.rs`；闸门、确认、操作记录在 `packages/ui/src/core/ai-channel.ts`，设置和记录的存储在 `core/ai-store.ts`，判断命令跑完的标记和输出截取在 `core/ai-shell.ts`，AI 标签页接在 `session-manager.ts` 上；「接入方法」里的命令怎么拼在 `core/ai-setup.ts`；界面在 `components/ai/`（桌面端是独立窗口 `AiAccessApp`，和主窗口之间的消息在 `core/ai-link.ts`；网页端是弹窗），确认弹框在 `Dialogs.tsx` 的 `aiConfirm`；每台服务器上次连接的结果在 `core/connect-status.ts` | `grep -rn --exclude-dir={node_modules,dist,target} "aiChannel\|7797" apps packages` |
-| 密码和私钥存哪 | `apps/desktop/src-tauri/src/secrets.rs` + `crates/vault`，规则见需求文档 3.5 | |
+| AI 接入（外部 AI 通过 EverShell 使用服务器） | 规格 [docs/specs/ai-channel.md](../specs/ai-channel.md)。转接模式（`EverShell mcp`）在 `apps/desktop/src-tauri/src/mcp.rs`，本机套接字在 `ai_channel.rs`（只转交），文件工具在服务器那一头的读写在 `ai_files.rs`；闸门、确认、操作记录在 `packages/ui/src/core/ai-channel.ts`，哪些服务器允许 AI 用在 `core/ai-allow.ts`，设置和记录的存储在 `core/ai-store.ts`，判断命令跑完的标记和输出截取在 `core/ai-shell.ts`，AI 标签页接在 `session-manager.ts` 上；「接入方法」里的命令怎么拼在 `core/ai-setup.ts`；界面在 `components/ai/`（桌面端是独立窗口 `AiAccessApp`，和主窗口之间的消息在 `core/ai-link.ts`；网页端是弹窗），确认弹框在 `Dialogs.tsx` 的 `aiConfirm`；每台服务器上次连接的结果在 `core/connect-status.ts` | `grep -rn --exclude-dir={node_modules,dist,target} "aiChannel\|7797" apps packages` |
+| 密码和私钥存哪 | `apps/desktop/src-tauri/src/secrets.rs` + `crates/vault`，规则见需求文档 3.5；私钥库（导入一次、多台服务器共用）的清单在 `packages/ui/src/core/key-library.ts`，规格 [key-library.md](../specs/key-library.md) | |
 | 打包、签名 | `scripts/build-mac.sh`、`tauri.macos.conf.json` 的 `signingIdentity` | |
 
 ### 颜色变量
@@ -148,7 +148,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 
 ## 约定
 
-- 弹窗、确认框用 `packages/ui/src/components/common/Dialogs.tsx`，菜单用 `Menu.tsx`，分段控件用 `Segmented.tsx`，图标在 `Icons.tsx`。新做之前先看这里有没有。
+- 弹窗、确认框用 `packages/ui/src/components/common/Dialogs.tsx`，菜单用 `Menu.tsx`，分段控件用 `Segmented.tsx`，开关用 `Switch.tsx`，图标在 `Icons.tsx`。新做之前先看这里有没有（`ls packages/ui/src/components/common`）。
 - 模态窗都用 `Modal.tsx`，它打开时登记在 `core/modal-stack.ts`：有模态窗开着时，关闭标签的快捷键改为关掉最上面的模态窗（同 Esc），新建标签、搜索、连接管理器、切标签、复制会话、清空终端内容的快捷键不作用于后面的标签；新显示的终端不抢焦点（不然密码框里输的字会进终端），模态窗全部关掉后焦点没处去时还给当前终端。不经过 `Modal.tsx` 做的模态窗没有这些保护。
 - 按钮的悬停说明写在 `data-tip` 上（`Tooltip.tsx` 负责显示），不要用 `title`，原因见 [pitfalls.md](pitfalls.md#系统的-title-悬停提示在-mac-桌面端靠不住2026-10-23)。
 - 注释和界面文字用中文；注释只写“为什么”，不复述代码在做什么。

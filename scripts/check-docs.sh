@@ -16,8 +16,8 @@ def ignored(path):
             return True
     return False
 
-ROOTS = ('apps/', 'packages/', 'crates/', 'scripts/', 'docs/', 'services/', 'vendor/', '.claude/', '.cargo/')
-FILES = {'Cargo.toml', 'Cargo.lock', 'package.json', 'README.md', 'CLAUDE.md', 'LICENSE', 'CHANGELOG.md'}
+ROOTS = ('apps/', 'packages/', 'crates/', 'scripts/', 'docs/', 'services/', 'vendor/', '.claude/', '.cargo/', '.github/')
+FILES = {'Cargo.toml', 'Cargo.lock', 'package.json', 'README.md', 'CLAUDE.md', 'LICENSE', 'CHANGELOG.md', 'deny.toml'}
 
 def slug(heading):
     """GitHub 的标题锚点：去掉格式符号和标点，小写，空格换成 -"""

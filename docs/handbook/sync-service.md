@@ -2,7 +2,7 @@
 
 > **管什么**：云同步服务端 `services/sync` 怎么部署（Cloudflare、自建 Docker）、怎么配置、管理后台怎么用、怎么备份恢复、接口版本怎么演进、额度够不够。客户端的合并规则和加密方案在 [docs/specs/sync.md](../specs/sync.md)，管理后台的设计在 [docs/specs/sync-admin.md](../specs/sync-admin.md)。
 > **什么时候更新**：改了部署步骤、配置项、表结构、接口版本，或者 Cloudflare 的额度变了。
-> **上次复核**：2026-10-28
+> **上次复核**：2026-12-09
 
 ## 是什么
 
@@ -21,10 +21,10 @@ Workers 用 `wrangler secret put <名字>` 设；Node / Docker 用环境变量�
 
 | 名字 | 必填 | 含义 |
 |---|---|---|
-| `PEPPER` | 是 | 至少 32 字节的随机串（`openssl rand -base64 32`），短了服务拒绝启动。登录凭据要和它一起算 HMAC 才存进库里。**设了就不能换**：换了所有账号都登不进去 |
+| `PEPPER` | 是 | 至少 32 字节的随机串（`openssl rand -base64 32`）。没设或太短：Node / Docker 版拒绝启动；Workers 版没法拒绝启动，每个请求都回 500 并写明原因（部署后 `curl …/v1/info` 能看出来）。登录凭据要和它一起算 HMAC 才存进库里。**设了就不能换**：换了所有账号都登不进去 |
 | `ADMIN_PASSWORD` | 否 | [管理后台](#管理后台)的登录密码，至少 12 个字符。不设或不够长：后台关闭（页面能打开，登录时提示未启用）。换了它，已登录的后台全部失效 |
 | `INVITE_CODE` | 否 | 注册方式的**初始值**：不设关闭注册；设成空串开放注册；设成别的，注册时要填这个邀请码。Workers 上 `wrangler secret put` 可能存不进空串，要开放注册就在 `wrangler.jsonc` 里写 `"vars": { "INVITE_CODE": "" }` |
-| `QUOTA_MB` | 否 | 每个账号空间上限的**初始值**，默认 50 |
+| `QUOTA_MB` | 否 | 每个账号空间上限的**初始值**，默认 50。必须是正整数，填错了和 `PEPPER` 不合格一样算配置错误 |
 | `PORT`、`DB_PATH` | 否 | 只有 Node 版用：端口（默认 8790）、数据库文件（默认 `/data/sync.db`） |
 
 `INVITE_CODE`、`QUOTA_MB` 只在管理后台第一次保存“注册与空间”之前起作用；保存以后以数据库里的设置为准，这两个可以删掉。所有者自己用时：注册完自己的账号，在后台把注册方式改成「关闭注册」。
@@ -58,6 +58,7 @@ npx wrangler secret put ADMIN_PASSWORD         # 输入管理后台的密码，�
 npm run deploy                                 # 打印出 https://evershell-sync.<子域>.workers.dev
 ```
 
+- 仓库里 `wrangler.jsonc` 的 `database_id` 已经是所有者账号上那个库（2026-10-28 建的），所有者重新部署时跳过 `d1 create`；别人自己部署一份时换成自己 `d1 create` 打印出来的 id。
 - 命令行里没法交互，`wrangler secret put` 的值从管道或文件读：`npx wrangler secret put INVITE_CODE < 文件`。PEPPER 直接从 `openssl rand` 管道进去，谁都不用看到它。
 - **管理密码请所有者自己在「终端」里输入**（`npx wrangler secret put ADMIN_PASSWORD` 会提示输入），AI 不经手；忘了就再执行一遍换一个新的。
 - 部署完用一个临时账号把注册、推送、拉取、退出走一遍，再到管理后台把临时账号删掉（见下面“删除账号”）。
@@ -106,7 +107,7 @@ docker run -d --name evershell-sync -p 127.0.0.1:8790:8790 -v evershell-sync:/da
 
 ## 限流
 
-登录、注册的邀请码、清空云端数据、管理后台登录，输错的次数按“网络 + 对象”分开记：同一网络对同一账号（或邀请码、后台）15 分钟 10 次、同一网络合计 30 次、同一对象所有网络合计 100 次，到了就回 429「尝试次数过多，请 15 分钟后重试」。已经登录的设备不受影响。规则和理由见 [sync.md「限流」](../specs/sync.md#限流)。
+登录、注册的邀请码、清空云端数据、管理后台登录，输错的次数按“网络 + 对象”分开记：同一网络对同一账号（或邀请码、后台）15 分钟 10 次、同一网络合计 30 次、同一对象所有网络合计 100 次，到了就回 429，提示「登录失败次数过多，请 15 分钟后重试」（注册时的邀请码是「尝试次数过多，请 15 分钟后重试」）。已经登录的设备不受影响。规则和理由见 [sync.md「限流」](../specs/sync.md#限流)。
 
 - **被锁住了**：等 15 分钟，或者换个网络（手机热点）。急用时手动清掉那个对象的记录（账号名、`INVITE` 或 `ADMIN`）：Cloudflare 用 `npx wrangler d1 execute evershell-sync --remote --command "DELETE FROM auth_failures WHERE scope = 'ADMIN'"`，自建用 `sqlite3 /data/sync.db "DELETE FROM auth_failures WHERE scope = 'ADMIN'"`。
 - **第一次部署后实测一次 IP**：Cloudflare 的文档没有明说客户端自己带的 `CF-Connecting-IP` 会不会被覆盖。用一个不存在的账号、带一个假的头输错一次：
@@ -145,7 +146,7 @@ docker run -d --name evershell-sync -p 127.0.0.1:8790:8790 -v evershell-sync:/da
 
 - 路径带版本 `/v1`。只加字段、加接口算兼容，客户端忽略不认识的字段。
 - 不兼容的改动开 `/v2`，`/v1` 保留到所有客户端都升级（所有者自用时一个版本周期就够；开放给别人用以后至少保留半年）。
-- `GET /v1/info` 返回服务版本，客户端以后可以据此提示“请升级 EverShell”或“请升级同步服务”。
+- `GET /v1/info` 返回服务名、服务版本（`services/sync/src/common.ts` 的 `SERVICE_VERSION`，2026-12-09 是 1）和注册方式，不用登录。客户端在同步窗口里填完服务器地址时调它（`packages/ui/src/core/sync/client.ts` 的 `info()`）：服务名不对或版本不是 1 就当作问不到，照常显示邀请码一栏；问到了按注册方式决定显不显示。也就是说服务版本号一改，现有的客户端就问不到注册方式。以后可以据此提示“请升级 EverShell”或“请升级同步服务”。
 - 管理后台（`/admin`、`/admin/api/*`）没有版本号：页面和接口在同一个服务里一起部署，不会出现新页面配旧接口。它不回 CORS 头，只给同源的后台页面用。
 - 记录内容的格式（加密前的 JSON）由客户端决定，服务器不看；改它按 [data.md](data.md#格式版本和迁移) 的规则来，老客户端读到不认识的字段要原样保留。
 

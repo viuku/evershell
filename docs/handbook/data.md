@@ -2,13 +2,13 @@
 
 > **管什么**：EverShell 在用户电脑上存了哪些数据、存在哪、什么格式；格式改了怎么迁移；导入导出；以后的同步冲突和同步频率。
 > **什么时候更新**：加了新的存储项、改了任何存储格式、改了导出格式、改了同步的合并规则或频率。
-> **上次复核**：2026-10-18
+> **上次复核**：2026-12-09
 
 “数据永远带得走”是产品的核心承诺（[product.md](product.md#产品原则)），所以存储格式是对用户的承诺，不能随手改。依据见调研 [附录 C 第 5 节](../research/2026-10-appendix-c-ssh-client-concerns.md)。
 
 ## 本机存了什么
 
-桌面端和网页端的界面数据都经 `packages/ui/src/core/storage.ts` 存在 WebView 的本地存储里（守则 5）。WebKit 一个页面的本地存储一共约 5 MB，所有键共用；写不进去时 `writeText` / `writeJson` 返回 false 并通知 `onStorageWriteFailure`，主窗口弹一次「无法保存设置」（同一种原因只弹一次），因为没写进去的修改重启后就没了。全部清单用 `grep -rn "'evershell\." packages/ui/src apps/web/src` 现查，下表是 2026-10-23 的样子：
+桌面端和网页端的界面数据都经 `packages/ui/src/core/storage.ts` 存在 WebView 的本地存储里（守则 5；唯一的例外是网页端的中转设置，见 [architecture.md](architecture.md#跨平台守则)）。WebKit 一个页面的本地存储一共约 5 MB，所有键共用；写不进去时 `writeText` / `writeJson` 返回 false 并通知 `onStorageWriteFailure`，主窗口弹一次「无法保存设置」（同一种原因只弹一次），因为没写进去的修改重启后就没了。全部清单用 `grep -rn "'evershell\." packages/ui/src apps/web/src` 现查，下表是 2026-12-09 的样子：
 
 | 数据 | 存储键或位置 | 格式版本 | 云同步（集合名见 [sync.md](../specs/sync.md#同步什么)） |
 |---|---|---|---|
@@ -19,7 +19,7 @@
 | 历史命令 | `evershell.history.v1`；AI 接入执行的带 `by: 'ai'`（2026-12-08 起，旧版本原样保留、不显示徽标） | 键名里的 v1 | 按条同步（`history`）；用户自己的留 300 条、AI 执行的另留 100 条，挤出去的不算删除，「清空」写水位线 |
 | 最近连接 | `evershell.recents.v1` | 键名里的 v1 | 按服务器 id 同步（`recent`），清空同上 |
 | 终端外观 | `evershell.terminal-appearance.v1`、背景图 `evershell.terminal-bg-image`（data URL；2026-11-23 起选图后先在本机缩到长边 2560、压成 JPEG，不超过约 1 MB，之前存的原图不动） | 键名里的 v1 | 本机偏好，不同步 |
-| 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、文件区「预加载子文件夹」`evershell.files.preload`、`evershell.manager.*`；「AI 接入」里收起的文件夹 `evershell.ai-access.collapsed`；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
+| 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、文件区「预加载子文件夹」`evershell.files.preload`、`evershell.manager.*`；「AI 接入」里收起的文件夹 `evershell.ai-access.collapsed`；表格选过的排法：左边状态栏进程表 `evershell.sidebar.proc-sort`（`core/procs.ts`）、进程页和网络页 `evershell.procs-tab.sort` / `evershell.net-tab.sort`（`core/monitor-tables.ts`）；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
 | 主机密钥记录 | 桌面端：保险箱条目 `known_hosts`；网页端：`evershell.knownHosts`（`packages/ui/src/core/known-hosts.ts`） | OpenSSH known_hosts 文本格式 | 按行同步（`known-host`） |
 | 一次性改动的标记 | `evershell.migrated.keepalive-15`：已把还是旧默认 30 秒的心跳改成 15 秒（2026-11-24 所有者定，`core/hosts-store.ts` 的 `migrateKeepAliveDefault`） | 无 | 不同步，每台设备各跑一次 |
 | AI 接入的设置（2026-11-27） | `evershell.ai.v1`：总开关 `enabled`、不允许 AI 使用的服务器编号 `denied`、整个不允许的文件夹编号 `deniedFolders`（可选，没有当作空；`packages/ui/src/core/ai-store.ts`，规格 [ai-channel.md](../specs/ai-channel.md#本机数据)）。每台服务器“本次运行已确认”只在内存里，不落盘 | 数据里 `version: 1` | 本机设置，不同步 |
@@ -31,7 +31,7 @@
 | 保险箱钥匙 | 系统钥匙串：服务名 `dev.evershell.desktop`，账户 `vault-key` | | 它就是同步的数据钥匙；用同步密码另锁一份存在同步服务器上 |
 | 云同步的状态 | `evershell.sync.v1`：服务器、账号、设备 id 和名称、游标、时钟、账本、待上传、「清空」水位线、解不开的远端记录（`packages/ui/src/core/sync/state.ts`），只有主窗口写；没开同步时没有这个键 | 数据里 `version: 2`（2026-11-23 从 1 升上来，第 1 版备份在 `evershell.sync.v1.before-v2`，见[规格](../specs/sync.md#老-id-怎么迁移)；2026-11-24 加可选的 `undecryptable`，没升版本，旧版本读到会忽略，见[规格](../specs/sync.md#本机存储)） | 本机状态，不同步 |
 
-桌面端的主窗口、编辑窗口、连接管理器各有一份内存里的数据，共用上面这些存储：一个窗口写了，`core/storage.ts` 会通知其他窗口换成新内容（Tauri 事件 `store-sync`；浏览器多开页签靠自带的 storage 事件），不然另一个窗口下次写会拿旧数据盖掉。两个窗口几乎同时改同一个键时后写的赢（[docs/specs/manager-window.md](../specs/manager-window.md)）。
+桌面端的主窗口、编辑窗口、连接管理器、「AI 接入」窗口各有一份内存里的数据，共用上面这些存储：一个窗口写了，`core/storage.ts` 会通知其他窗口换成新内容（Tauri 事件 `store-sync`；浏览器多开页签靠自带的 storage 事件），不然另一个窗口下次写会拿旧数据盖掉。两个窗口几乎同时改同一个键时后写的赢（[docs/specs/manager-window.md](../specs/manager-window.md)）。
 
 调试版和正式版的应用标识相同，所以上面这些两边共用（[pitfalls.md](pitfalls.md#调试版和正式版共用所有者的真实数据)）。
 
@@ -39,7 +39,7 @@
 
 所有持久化的格式都要有版本号，改格式时守三条规则：
 
-1. **读到比自己新的版本：只读或拒绝，绝不覆盖写回。** 防止老版本软件把新数据毁掉。保险箱已经这样做（读到更高版本直接拒绝）；同步状态 `evershell.sync.v1` 读到更高版本不同步、不写回；连接清单和私钥库清单用 `packages/ui/src/core/versioned-store.ts` 的 `VersionedStore`：照常显示，但改动只留在内存里、不写回，修改的入口提示「由更新版本的 EverShell 保存，当前为只读」，也不搬私钥、不清理回收站。
+1. **读到比自己新的版本：只读或拒绝，绝不覆盖写回。** 防止老版本软件把新数据毁掉。保险箱已经这样做（读到更高版本直接拒绝）；同步状态 `evershell.sync.v1` 读到更高版本不同步、不写回；数据里带 `version` 的几个键（连接清单、私钥库清单、AI 接入的设置和操作记录、上次连接的结果）用 `packages/ui/src/core/versioned-store.ts` 的 `VersionedStore`（`grep -rn "new VersionedStore" packages/ui/src` 现查）：照常显示，但改动只留在内存里、不写回；连接、私钥库、AI 接入设置的修改入口提示「由更新版本的 EverShell 保存，当前为只读」，连接清单、私钥库只读时也不搬私钥、不清理回收站。
 2. **读到旧版本：按迁移链一级一级升上来，升级前先备份原数据。**
 3. **每个版本留一份样例做测试**，迁移代码有单元测试（[quality.md](quality.md#什么必须有测试)）。
 
@@ -54,14 +54,14 @@
 连接和文件夹的 `deletedAt` 是回收站（界面上能恢复），不是同步用的墓碑。规则在 `packages/ui/src/core/hosts-store.ts`（2026-11-23 所有者定 30 天）：
 
 - 删文件夹时，里面还没删的子文件夹和连接用同一个 `deletedAt` 一起进回收站，之前单独删的保持原来的时间；恢复文件夹只恢复 `deletedAt` 和它相同的那些。恢复连接或子文件夹时，还在回收站里的上级文件夹一并恢复（只恢复文件夹本身），不然列表里找不到它。已经是那个状态的记录不改，`updatedAt` 不动，同步不会当成新改动。
-- 进回收站满 30 天的不再列出、不能恢复；`purgeExpiredTrash` 删掉这台服务器在保险箱里的密码、私钥、口令（`<id>.password` 等三条），记录本身留着，`deletedAt` 照常同步给其他设备。连接管理器打开时和之后每小时跑一次。
+- 进回收站满 30 天的不再列出、不能恢复；`purgeExpiredTrash` 删掉这台服务器在保险箱里的密码、私钥、口令（`<id>.password` 等三条），记录本身留着，`deletedAt` 照常同步给其他设备。主窗口启动时、连接管理器打开时各跑一次，窗口开着时每小时再跑。
 
 新加一种要同步的数据时，在 `packages/ui/src/core/sync/` 里加一个集合适配器，并在 [sync.md](../specs/sync.md#同步什么) 的表里加一行。
 
 ## 导入导出
 
-- **导入**：来源和规则见需求文档 3.4，代码在 `packages/ui/src/core/importers/`。只导入白名单字段，导入的“会执行的东西”要用户确认（[security.md](security.md#红线)）。
-- **一键导入**：桌面端去各软件默认存配置的位置读文件，位置表在 `apps/desktop/src-tauri/src/local_import.rs`，前端不能传路径；读到的文件交给同一套解析器。规格见 [docs/specs/one-click-import.md](../specs/one-click-import.md)。
+- **导入**：来源和规则见需求文档 3.4，代码在 `packages/ui/src/core/importers/`；快捷命令的导入在其下的 `commands/`（规格 [command-import.md](../specs/command-import.md)）。只导入白名单字段，导入的“会执行的东西”要用户确认（[security.md](security.md#红线)）。
+- **一键导入**：桌面端去各软件默认存配置的位置读文件（连接和快捷命令各一张位置表），位置表在 `apps/desktop/src-tauri/src/local_import.rs`，前端不能传路径；读到的文件交给同一套解析器。规格见 [docs/specs/one-click-import.md](../specs/one-click-import.md)。
 - **导出**：格式名 `evershell-connections`，版本 1，不含密码和私钥（`packages/ui/src/core/importers/export.ts`）。读到更高版本时提示并忽略不认识的字段。
 - **要做**：把导出格式写成一份公开的说明文档（字段含义、版本、以后的加密方式），这是“不跑路”承诺的一部分。写在 `docs/` 下，和导出格式一起改。
 - **以后**：加密导出（含密码），方案见 [security.md](security.md#加密选型)。

@@ -1,0 +1,56 @@
+# cargo-deny 的配置：查 Rust 依赖的安全公告、协议、来源。
+# 用 scripts/check.sh deny 跑（它会把 vendor/ 里打过补丁的 russh 也拿去对安全公告，直接 cargo deny check 会漏掉它）。
+# CI 每次推送、每个 PR、每周一都会跑。报了问题怎么处理见 docs/handbook/quality.md「CI」一节。
+
+[graph]
+# 只查现在真正发出去的平台：Mac（Apple 芯片和 Intel）和网页端的 WASM。
+# 做 Windows、Linux、手机版时把对应的目标加进来，不然只在那些平台用到的依赖查不到。
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "wasm32-unknown-unknown",
+]
+
+[advisories]
+# 安全公告来自 RustSec（https://rustsec.org）。有漏洞、不健全（unsound）的版本直接算失败；
+# 撤回（yanked）的版本只警告；没人维护（unmaintained）的只在我们直接依赖它时算失败。
+# 要忽略某条公告，先问所有者，写清原因和到期日：
+#   { id = "RUSTSEC-0000-0000", reason = "为什么不影响我们", expiry = "2027-01-31" }
+ignore = [
+  # 两条都要升级 russh 才能修，所有者 2026-12-09 同意升级期间暂时跳过（docs/handbook/security.md「依赖和 russh」）
+  { id = "RUSTSEC-2026-0495", reason = "russh 自带的 agent 服务端，EverShell 没用到；0.65.0 修复", expiry = "2026-12-31" },
+  { id = "RUSTSEC-2023-0071", reason = "rsa 被 russh 0.64.1 锁在 0.10.0-rc.18，只能随 russh 一起升", expiry = "2026-12-31" },
+]
+
+[licenses]
+# 和 GPL-3.0-or-later 兼容、可以用的协议，以 docs/handbook/licensing.md「依赖的协议」为准，改这里要同时改那里。
+# 一个依赖写的是「A OR B」时，只要其中一个在表里就算通过。不在表里的先问所有者，不要直接加。
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "CC0-1.0",
+  "MPL-2.0",
+  "LGPL-2.1-only",
+  "LGPL-2.1-or-later",
+  "LGPL-3.0-only",
+  "LGPL-3.0-or-later",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+]
+# 表里是规定能用的协议，暂时没有依赖用到的不必提示
+unused-allowed-license = "allow"
+
+[bans]
+# 同一个包有好几个版本很常见（Tauri 的依赖树大），不当问题
+multiple-versions = "allow"
+
+[sources]
+# 依赖只能来自 crates.io；出现 git 仓库或别的源就失败，要用的话先问所有者
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

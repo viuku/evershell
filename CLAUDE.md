@@ -58,6 +58,8 @@ FinalShell 风格的 SSH 客户端：终端、文件管理、服务器监控在�
 | 网页端 `apps/web`、`crates/ssh-wasm`、`services/relay-*` | `scripts/test-sshd.sh start`，再 `scripts/check.sh web` | 20 秒 |
 | 同步服务 `services/sync` | `scripts/check.sh sync`；部署前再用 `wrangler dev --local` 跑一遍（[sync-service.md](docs/handbook/sync-service.md#本机开发和测试)） | 5 秒 |
 | 规范体系的文档 | `scripts/check.sh docs` | 1 秒 |
+| 依赖（`Cargo.toml`、`Cargo.lock`）或 `deny.toml` | `scripts/check.sh deny`（先装 cargo-deny），再按改到的代码跑上面对应的档 | 1～2 分钟 |
+| CI 配置 `.github/` | 照 [quality.md](docs/handbook/quality.md#cigithub-actions) 的约定改，推送后看 GitHub 上那次运行的结果 | 推送后约 10～25 分钟 |
 | 所有者要用新版 | `scripts/mac-reopen.sh`，并在 `CHANGELOG.md` 记一行（[release.md](docs/handbook/release.md#给所有者用新版)） | 几分钟 |
 
 `core`、`desktop`、`web` 三档用 Bash 的 `run_in_background` 跑，第一次编译或编译目录被别的会话占着时会超过 2 分钟。耗时是 2026-10-18 在所有者的 Mac 上量的。验完说清三件事：验了什么、没验什么、哪些要所有者自己试。

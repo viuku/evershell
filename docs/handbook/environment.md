@@ -2,11 +2,11 @@
 
 > **管什么**：工具链、全部脚本、端口、Claude 环境里的怪癖。
 > **什么时候更新**：增删、改名脚本或端口，换了工具版本，又踩到一个环境上的坑。
-> **上次复核**：2026-10-18
+> **上次复核**：2026-12-09
 
 ## 工具链
 
-需要 Rust（装在 `~/.cargo/bin`，带 `wasm32-unknown-unknown` 目标和 `llvm-tools` 组件）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node.js 22 以上、Xcode 命令行工具。
+需要 Rust（装在 `~/.cargo/bin`，带 `wasm32-unknown-unknown` 目标和 `llvm-tools` 组件）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node.js 22 以上（同步服务 `services/sync` 直接运行 `.ts`，要 22.18 以上，见它 `package.json` 的 `engines`）、Xcode 命令行工具。仓库没有固定 Rust 版本（没有 `rust-toolchain` 文件），用 rustup 的 stable。
 
 **新 worktree、新克隆第一次开工先跑 `scripts/setup.sh`**：它逐项检查工具链，缺什么告诉你怎么装，再补装 node_modules、编网页端的 WASM 包（没有它网页版连 `?mock` 也打不开）、装中转服务 `services/relay-node` 的依赖（网页端到端测试要用）。已经装好的会跳过，重复跑没关系。新 worktree 第一次编 Rust 要几分钟，因为编译中间文件不共用（它们在移动硬盘上，见下一小节）。
 
@@ -25,6 +25,7 @@ Claude App 起的 shell 读 `~/.zshrc` 不读 `~/.zprofile`，而 rustup 把 PAT
 
 - `.claude/settings.json` 里配了会话启动钩子（`scripts/claude-session-start.sh`），会话一开始就把 `scripts/dev-env.sh` 加进这个会话的环境，之后每条命令都找得到 cargo，cargo 输出也不带颜色码。所有者同意长期保留（2026-10-18）。
 - 钩子管不到的地方：**子 agent**、钩子文件还没提交时的 worktree。这时命令前加 `. scripts/dev-env.sh &&`。
+- 限定在 worktree 里的会话不让执行 `. 文件`（报 `can't be verified to stay inside the worktree`，2026-12-09 子 agent 遇到）：改成命令前加 `PATH="$HOME/.cargo/bin:$PATH"`；`scripts/` 下的脚本照常能跑。
 - `scripts/` 下的脚本自己会加载它，不受影响。
 - 不要改所有者的 `~/.zshrc`、`~/.zprofile`。
 
@@ -35,14 +36,16 @@ Claude App 起的 shell 读 `~/.zshrc` 不读 `~/.zprofile`，而 rustup 把 PAT
 | 脚本 | 干什么 |
 |---|---|
 | `scripts/setup.sh` | 新文件夹初始化：查工具链、装依赖（含中转服务的）、编 WASM 包 |
-| `scripts/check.sh ui\|core\|desktop\|web\|sync\|docs\|all` | 按改动范围跑检查，选哪档见 [quality.md](quality.md#验证分级) |
+| `scripts/check.sh ui\|core\|desktop\|web\|sync\|docs\|deny\|all` | 按改动范围跑检查，选哪档见 [quality.md](quality.md#验证分级)；`deny` 要先装 cargo-deny、要联网，不在 `all` 里 |
 | `scripts/check-guards.sh` | 守则的自动检查（check.sh 会调用） |
 | `scripts/check-docs.sh` | 规范体系里写的路径、链接、锚点是否对得上（check.sh docs 会调用） |
+| `scripts/check-deny.sh` | 用 cargo-deny 查 Rust 依赖的漏洞公告、协议和来源，`vendor/` 里打过补丁的包也查（check.sh deny 和 CI 会调用；先 `cargo install --locked cargo-deny`），见 [quality.md](quality.md#cargo-deny-报了问题) |
+| `scripts/compat-matrix.sh up\|test\|down\|all` | 兼容性实测：用 Docker 起各版本的 SSH 服务器容器（Docker 可以在别的机器上，设 `DOCKER_HOST`），跑连接、认证、终端、SFTP、监控的测试；`down --images` 连基础镜像一起删。用法和注意事项见 [compatibility.md](compatibility.md#实测矩阵怎么跑) |
 | `scripts/test-sshd.sh start\|stop\|env\|status [--noisy]` | 本机临时 sshd，给连真服务器的测试用 |
 | `scripts/web-preview.sh` | 网页版预览该用哪个地址：复用本文件夹在跑的，或者告诉你开哪条 |
 | `scripts/wait-for.sh` | 等端口、日志里某句话、EverShell 窗口出现，代替手写的 sleep 循环 |
 | `scripts/mac-preview.sh` | 编调试版 .app、打开、截图，给 AI 自己看原生窗口 |
-| `scripts/mac-window.sh list\|id\|shot` | 给正在运行的 EverShell 窗口截图，可以裁剪放大 |
+| `scripts/mac-window.sh list\|id\|shot` | 给正在运行的 EverShell 窗口截图，可以裁剪放大；用到的小工具源码是 `scripts/mac/window-tool.swift`，第一次用时编到 `target/dev-tools/` |
 | `scripts/mac-reopen.sh` | 签名编译，放进主文件夹的 `build/EverShell.app`，退出旧版，打开新版给所有者用 |
 | `scripts/build-mac.sh` | 只签名编译 `build/EverShell.app`（mac-reopen 会调用） |
 | `scripts/build-wasm.sh` | 编网页端 WASM 包到 `crates/ssh-wasm/pkg` |
@@ -62,7 +65,7 @@ Claude App 起的 shell 读 `~/.zshrc` 不读 `~/.zprofile`，而 rustup 把 PAT
 | 1420 | `tauri dev` 的前端，写死不换 | 全机同一时刻只能有一个 `tauri dev`；自己看原生窗口用 `scripts/mac-preview.sh`，不用它 |
 | 2222 / 2223 | test-sshd 普通版 / `--noisy` 版 | `PORT=xxxx scripts/test-sshd.sh start` |
 | 8787 | Node 中转默认端口（`PORT` 可改） | `check.sh web` 自己用随机的 18xxx |
-| 8788 | Workers 中转本地调试（wrangler dev） | |
+| 8788 | Workers 中转本地调试：`npx wrangler dev --local --port 8788`（[m0 报告](../m0-report.md)里的用法） | 它的 `npm run dev` 没写端口，用 wrangler 默认的 8787，会和 Node 中转撞，要手动带 `--port` |
 | 8790 | 同步服务 Node 版本机调试（`PORT` 可改）；`.claude/launch.json` 的 `sync` 用它，`preview_start` 后打开 `/admin` 看管理后台 | 单元测试不占端口 |
 | 8791 | 同步服务 Workers 版本机调试（`npm run dev:worker`） | |
 
