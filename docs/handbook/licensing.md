@@ -2,14 +2,14 @@
 
 > **管什么**：EverShell 的开源协议带来的义务、加依赖时的协议门槛、vendor 里第三方代码的声明、以后上 App Store 和接受外部贡献要提前定的事。
 > **什么时候更新**：加了新协议的依赖或 vendor 代码、所有者定了附加许可或贡献规则、开始对外发布。
-> **上次复核**：2026-10-18
+> **上次复核**：2026-12-09
 
 EverShell 以 GPL-3.0-or-later 发布（[LICENSE](../../LICENSE)，2026-10-17 定），`vendor/russh` 保留 Apache-2.0。依据见调研 [附录 C 第 6 节](../research/2026-10-appendix-c-ssh-client-concerns.md) 和 [附录 B](../research/2026-10-appendix-b-lifecycle.md) 第 9.3、11 节。这里不是法律意见，对外发布、上架之前所有者可以找懂开源协议的律师确认。
 
 ## 现在就要守的
 
 1. **加依赖先看协议**（见下面“依赖的协议”），不兼容的不加。
-2. **vendor 里改过的第三方文件要标“已修改”**：Apache-2.0 要求改过的文件带上修改声明。`vendor/russh` 的改动记在 [vendor/README.md](../../vendor/README.md)，改过的源文件开头也要有一行说明（调研发现有的文件还没标，下次动 vendor 时补上）。
+2. **vendor 里改过的第三方文件要标“已修改”**：Apache-2.0 要求改过的文件带上修改声明。`vendor/russh` 的改动记在 [vendor/README.md](../../vendor/README.md)，改过的源文件开头也要有一行说明。改过哪些文件看 `vendor/russh-wasm-timers.patch` 里的 `+++` 行；2026-12-09 查，只有新增的 `src/rt_time.rs` 标了，改过的 `src/client/mod.rs`、`src/client/encrypted.rs`、`src/lib.rs`、`src/lib_inner.rs`、`Cargo.toml` 还没标，下次动 vendor 时补上。
 3. **不抄协议不明或不兼容的代码**进仓库，哪怕只是一段。参考别的项目的做法可以，照抄要先看协议，抄了照下面的[借来的代码](#借来的代码)注明。
 4. **提交里带 AI 署名**：代码由 AI 写，署名是如实说明（[ai-collaboration.md](ai-collaboration.md#分支和提交)）。
 
@@ -19,7 +19,12 @@ EverShell 以 GPL-3.0-or-later 发布（[LICENSE](../../LICENSE)，2026-10-17 �
 
 不能用：GPL-2.0-only（只认第 2 版）、AGPL、SSPL、旧版 OpenSSL 协议、没写协议的代码。拿不准的先问。
 
-查一个依赖的协议：Rust 看 crates.io 页面或 `cargo metadata`；npm 看 `node_modules/<包名>/package.json` 的 `license`。建 CI 时用 cargo-deny 自动查（[quality.md](quality.md#还没建的)）。
+查一个依赖的协议：Rust 看 crates.io 页面或 `cargo metadata`；npm 看 `node_modules/<包名>/package.json` 的 `license`。整体过一遍：`cargo metadata --format-version 1 --locked --offline` 输出里每个包的 `license`；npm 看根目录和 `services/*/` 下几份 `package-lock.json`，每个包都带 `license`，`dev: true` 的是开发工具。Rust 依赖由 CI 每次用 cargo-deny 自动查（本机 `scripts/check.sh deny`，报错怎么处理见 [quality.md](quality.md#cargo-deny-报了问题)）。它认的允许清单写在根目录 `deny.toml`，改上面的表时同步改它（2026-12-09）。npm 依赖没有自动查协议，加之前照上面手动看。
+
+**现状**（2026-12-09 查，Rust 约 600 个包，npm 几份 lock 合计约 420 个）：都在上面可以用的范围内。
+
+- Rust 绝大多数是 MIT / Apache-2.0（多数是二选一），另有 BSD-3-Clause、ISC、Zlib、Unicode-3.0、MPL-2.0（Tauri 带进来的 cssparser 等）。写着多个协议任选的，都有列表里的选项；只有 `target-lexicon` 一个包没有，它是 `Apache-2.0 WITH LLVM-exception`：Apache-2.0 加一条只放宽义务的例外，可以用；它只在 Linux 上编译时用到（GTK 的编译脚本）。
+- npm 里进应用的（React、xterm.js、CodeMirror、`@tauri-apps/api`，同步服务的 hono，Node 中转的 ws）都是 MIT 或 Apache-2.0。MPL-2.0（lightningcss）、LGPL-3.0（wrangler 带的 sharp / libvips）、0BSD（tslib）只在开发、构建和部署工具里，不进发布包。
 
 ## 借来的代码
 

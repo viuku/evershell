@@ -9,6 +9,8 @@
 #   scripts/check.sh sync      同步服务 services/sync：守则检查、类型检查 + 单元测试（内存数据库，约 5 秒）
 #   scripts/check.sh docs      规范体系（CLAUDE.md、docs/handbook）里的路径、链接、锚点是否都对得上
 #   scripts/check.sh all       以上全部
+#   scripts/check.sh deny      Rust 依赖的安全公告、协议、来源（cargo-deny，配置在 deny.toml）。不在 all 里：
+#                              要先 cargo install --locked cargo-deny，要联网；CI 单独跑它
 # 可以一次给多个：scripts/check.sh ui core
 #
 # “连真服务器”的测试要先 scripts/test-sshd.sh start；没开的话这些测试会被跳过，这里会提示。
@@ -108,8 +110,11 @@ for scope in "$@"; do
     docs)
       step "规范体系检查" scripts/check-docs.sh
       ;;
+    deny)
+      step "依赖检查 cargo-deny" scripts/check-deny.sh
+      ;;
     *)
-      echo "不认识的范围：$scope（ui / core / desktop / web / sync / docs / all）"
+      echo "不认识的范围：$scope（ui / core / desktop / web / sync / docs / deny / all）"
       exit 2
       ;;
   esac

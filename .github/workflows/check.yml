@@ -1,0 +1,199 @@
+# CI：每次推送到 main、每个 PR、每周一自动跑。说明、看结果、失败了怎么查见 docs/handbook/quality.md「CI」一节。
+#
+# 两个任务同时跑：
+#   check  macOS 上跑 scripts/check.sh all（和本机验证用的是同一个脚本），带本机测试 sshd，连真服务器的测试和网页端到端测试都会跑
+#   deny   Linux 上跑 scripts/check-deny.sh：Rust 依赖的安全公告、协议、来源（配置在 deny.toml）
+#
+# 安全约定（调研附录 B 第 12.3、13 节）：
+#   - 用到的 action 一律按完整提交 SHA 固定，后面注释写版本号；Dependabot 会连 SHA 和注释一起升级
+#   - GITHUB_TOKEN 只读，不用任何密钥；不用 pull_request_target；不把 PR 标题这类外部输入拼进脚本
+
+name: 检查
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # 每周一跑一次：代码没动也会有新的安全公告，GitHub 的运行环境和 Rust 稳定版也会更新
+  schedule:
+    - cron: "23 1 * * 1"
+  # 允许在 GitHub 网页的 Actions 页面手动点运行
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一个分支（或同一个 PR）有新推送时，取消还在跑的旧运行
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: check.sh all（macOS）
+    # 固定系统版本，不用 macos-latest：换系统版本时 sshd、clang 都会变，要有意识地改这里
+    runs-on: macos-26
+    # 没有缓存时第一次约 25 分钟，之后约 10 分钟；60 分钟还没完多半是卡住了
+    timeout-minutes: 60
+    env:
+      # CI 每次从干净目录编译，增量编译用不上，关掉能省时间和缓存体积
+      CARGO_INCREMENTAL: "0"
+      # 调试信息只留行号（崩溃时还能看到在哪一行），缓存小很多
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 仓库没有固定 Rust 版本，和本机一样用 stable。新稳定版带来新的 clippy 警告时，CI 会先于本机报出来
+      - name: Rust 工具链（stable，加 WASM 目标、llvm-tools、clippy）
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,llvm-tools --target wasm32-unknown-unknown --no-self-update
+          rustup default stable
+          rustc --version
+          echo "hash=$(rustc -Vv | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+
+      # 编译缓存：Rust 版本和 Cargo.lock 都没变时整份命中；只有 Cargo.lock 变了就先用旧的，省掉大部分依赖的编译
+      - name: 恢复 Rust 编译缓存
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.hash }}-
+
+      # wasm-bindgen-cli 必须和 Cargo.lock 里的 wasm-bindgen 同版本（scripts/setup.sh 会查）
+      - name: 读 Cargo.lock 里的 wasm-bindgen 版本
+        id: wasm-bindgen
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 wasm-bindgen-cli
+        id: wasm-bindgen-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo-tools/wasm-bindgen
+          key: wasm-bindgen-cli-${{ steps.wasm-bindgen.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: 安装 wasm-bindgen-cli
+        if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        env:
+          WASM_BINDGEN_VERSION: ${{ steps.wasm-bindgen.outputs.version }}
+        run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked --root ~/.cargo-tools/wasm-bindgen
+
+      - name: 把 wasm-bindgen 加进 PATH
+        run: |
+          echo "$HOME/.cargo-tools/wasm-bindgen/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo-tools/wasm-bindgen/bin/wasm-bindgen" --version
+
+      # Node 用当前的 LTS（26），和所有者 Mac 上的大版本一致；项目最低要求是 22
+      - name: Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            services/relay-node/package-lock.json
+            services/sync/package-lock.json
+
+      # 严格按锁文件装（npm ci），锁文件和 package.json 对不上就直接失败
+      - name: 装 npm 依赖
+        run: |
+          npm ci --no-audit --no-fund
+          npm ci --prefix services/relay-node --no-audit --no-fund
+          npm ci --prefix services/sync --no-audit --no-fund
+
+      # 顺便验证新克隆照 setup.sh 能把环境搭起来；npm 依赖上一步已经装好，这里主要是编网页端的 WASM 包
+      - name: scripts/setup.sh
+        run: scripts/setup.sh
+
+      # 连真服务器的测试和网页端到端测试要用；没开的话这些测试会打印“跳过”然后算通过
+      - name: 起测试用 sshd
+        run: scripts/test-sshd.sh start
+
+      - name: scripts/check.sh all
+        timeout-minutes: 45
+        run: scripts/check.sh all
+
+      - name: 失败时上传检查日志
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: check-logs
+          # 只传日志，不传 target/test-sshd 里测试用的密钥
+          path: |
+            target/check-logs/
+            target/test-sshd/*.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # 编译缓存只在 main 上存：PR 只读 main 的缓存，不会用 PR 里的东西污染它
+      - name: 整理要缓存的目录
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: |
+          scripts/test-sshd.sh stop || true
+          rm -rf target/test-sshd target/check-logs
+
+      - name: 保存 Rust 编译缓存
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  deny:
+    name: cargo-deny（安全公告、协议、来源）
+    # 只读依赖信息、不编译，Linux 机器启动快；查哪些平台的依赖由 deny.toml 的 targets 决定，和在哪台机器上跑无关
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 升级时改这里；RustSec 公告库换格式时旧版 cargo-deny 可能读不了，报解析错误就先升它
+      CARGO_DENY_VERSION: "0.22.3"
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 恢复 cargo-deny
+        id: deny-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo-tools/cargo-deny
+          key: cargo-deny-${{ env.CARGO_DENY_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: 安装 cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked --root ~/.cargo-tools/cargo-deny
+
+      - name: 把 cargo-deny 加进 PATH
+        run: echo "$HOME/.cargo-tools/cargo-deny/bin" >> "$GITHUB_PATH"
+
+      # 分两步，失败时一眼看出是哪一类问题；第二步在第一步失败时照样跑
+      - name: 安全公告
+        run: scripts/check-deny.sh advisories
+
+      - name: 协议、来源、禁用的包
+        if: ${{ !cancelled() }}
+        run: scripts/check-deny.sh licenses sources bans

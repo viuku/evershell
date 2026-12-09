@@ -2,7 +2,7 @@
 
 > **管什么**：第三方库、平台里已经查清楚的问题，以及还没解决的已知问题。
 > **什么时候更新**：新查清一个坑就加一条，写上日期；坑不存在了（上游修了、代码删了）就删掉那条。
-> **上次复核**：2026-10-18
+> **上次复核**：2026-12-09
 
 碰到奇怪现象先在这里搜症状（报错原文、关键词），别再去翻依赖源码。每条的格式：**症状** → **原因** → **现在的处理**（在哪）→ 什么时候能去掉。环境和 shell 的小毛病在 [environment.md](environment.md#claude-环境里的怪癖)，安全方面的已知缺口在 [security.md](security.md#已知缺口2026-10-18)，这里只放跟代码有关的。
 
@@ -34,9 +34,9 @@
 - **原因**：macOS 自带的 `ar` 不认 WASM 目标文件。
 - **处理**：`.cargo/config.toml` 的 `AR_wasm32_unknown_unknown` 指向 `scripts/llvm-ar`，它调 rustup 的 llvm-tools（`rustup component add llvm-tools`）。这个包装脚本是 sh 写的，以后 Windows 开发机要另配。
 
-### 随机数：getrandom 两个大版本都要打开浏览器后端（M0）
+### 随机数：getrandom 每个大版本都要打开浏览器后端（M0）
 
-ring 用 getrandom 0.2，russh 和 vault 用 0.3。wasm32 下 0.3 要开 `wasm_js` 特性，0.2 要开 `js` 特性（`crates/ssh-core/Cargo.toml` 里用 `getrandom_02` 这个别名引入）。新 crate 在 wasm32 下要用随机数，照抄这两行。
+wasm32 下 getrandom 不开浏览器后端就编不过。2026-12-09 的情况：ring 用 0.2，要开 `js` 特性（`crates/ssh-core/Cargo.toml` 里用 `getrandom_02` 这个别名引入）；vault 和 ssh-core 自己写了 0.3，开 `wasm_js` 特性；russh 0.64 用 0.4，它自己的 `Cargo.toml` 已经开了 `wasm_js`，不用我们管。新 crate 在 wasm32 下要用随机数，先查它拉进来的是哪个大版本（`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i getrandom@0.4`，大版本号换着查；`Cargo.lock` 里能看到有哪几个版本），再照抄对应的那行。
 
 ### russh 的定时器在浏览器里 panic（M0，vendor 补丁）
 
@@ -57,7 +57,7 @@ ring 用 getrandom 0.2，russh 和 vault 用 0.3。wasm32 下 0.3 要开 `wasm_j
 
 ### OpenSSH 文档说心跳 3 次约 45 秒判死，实际是 60 秒（2026-10-18）
 
-`ServerAliveInterval 15` + `ServerAliveCountMax 3`，ssh_config 手册写“约 45 秒”，但 OpenSSH 源码是第 4 次到点、计数超过 3 才断开，约 60 秒。russh 的 `keepalive_max` 意思一样。EverShell 用同样的数，断线提示写“约 1 分钟”，文案按实际设置算出来，改参数不用改文案。
+`ServerAliveInterval 15` + `ServerAliveCountMax 3`，ssh_config 手册写“约 45 秒”，但 OpenSSH 源码是第 4 次到点、计数超过 3 才断开，约 60 秒。russh 的 `keepalive_max` 意思一样。EverShell 默认用同样的数（连接的「高级」里能改心跳间隔，判死的次数固定 3 次），断线提示写“约 1 分钟”，文案按实际设置算出来，改参数不用改文案。
 
 ### russh 自带的 known_hosts 不能用（2026-10-18）
 
@@ -107,7 +107,7 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 - **症状**：连上服务器后应用直接消失。日志：`there is no reactor running, must be called from the context of a Tokio 1.x runtime`，接着 `fatal runtime error: failed to initiate panic`。
 - **原因**：不带 `async` 的 `#[tauri::command]` 跑在主线程上，那里没有 tokio 运行时。当时 `ssh_monitor_start` 是同步命令，一路调到内核的 `spawn` 就崩了。
-- **规矩**：命令只要会直接或间接用到 tokio（spawn、网络、计时），就写成 `async fn`。现在只有不碰 tokio 的几个（写入、调整窗口、关闭、停监控）是同步的，改它们时留意。这条没法用 grep 判断，靠测试：`apps/desktop/src-tauri/tests/session.rs` 连 test-sshd 跑的就是真实的命令路径。
+- **规矩**：命令只要会直接或间接用到 tokio（spawn、网络、计时），就写成 `async fn`。现在是同步的那些都不碰 tokio，改它们时留意；有哪些现查：`grep -A1 '#\[tauri::command\]' apps/desktop/src-tauri/src/*.rs | grep 'pub fn '`。会不会间接用到 tokio 没法用 grep 判断，靠测试：`apps/desktop/src-tauri/tests/session.rs` 连 test-sshd 跑的就是真实的命令路径。
 
 ### 开了 CSP 以后 xterm.js 的样式会被拦（2026-10-18）
 
@@ -128,7 +128,7 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **原因**：没签名的程序每编一次，钥匙串就当成新程序，“始终允许”只管到下一次编译。
 - **处理**：`scripts/macos-dev-run` 设成 cargo 的 runner（`.cargo/config.toml`），运行桌面端前先用本机的 Developer ID / Apple Development 证书签名（环境变量 `EVERSHELL_SIGN_IDENTITY` 可以指定）。`cargo test` 的测试程序也会经过它，但只有 `evershell-desktop` 会被签名。
 - **它没有执行权限时**，所有 `cargo run` / `cargo test` 都报 `could not execute process … macos-dev-run … Permission denied (os error 13)`，`chmod +x scripts/macos-dev-run`。
-- 换签名证书后，每条已保存的连接还会再问一次，请所有者点“始终允许”。保险箱（`crates/vault`）做完后钥匙串里只剩一条，最多问一次。
+- 换签名证书后钥匙串会再问一次，请所有者点“始终允许”。钥匙串里只有保险箱钥匙这一条（`apps/desktop/src-tauri/src/secrets.rs` 的 `vault-key`），所以只问一次。
 
 ### macOS 27 上 Tauri 窗口的标题栏不跟深色（2026-10-18）
 
@@ -145,6 +145,7 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 - 自己开的调试版只看不动：不连接、不保存、不删除连接。
 - 云同步在调试版里不启动（`SyncPlatform.disabledReason`，[sync.md](../specs/sync.md#桌面端-rustappsdesktopsrc-taurisrcsyncrs)），不然调试版和正式版会用同一份同步状态各自同步、互相覆盖。
+- 「AI 接入」在调试版里默认不监听（套接字在同一个数据目录下，会抢正式版的）；要测就设 `EVERSHELL_AI_SOCKET` 指到别的路径（`apps/desktop/src-tauri/src/ai_channel.rs`）。
 - 保险箱的异常情况（钥匙对不上、文件损坏）用 `apps/desktop/src-tauri/src/secrets.rs` 里的单元测试测，它们用临时目录和假钥匙串。别在真实数据上试，打不开的保险箱会被改名备份、换成新的，所有者要重新输密码。
 
 ### `tauri dev` 会自动重编重启
@@ -252,7 +253,7 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 ### 开着代理软件时，测试里造不出“域名解析失败”（2026-11-24）
 
-所有者的 Mac 上开着 fake-ip 模式的代理，`nonexistent.invalid` 这种不存在的域名也能解析出地址、连得上。测连接报错的测试别依赖域名解析失败；“拒绝连接”用刚放掉的本机端口造。
+所有者的 Mac 上开着 fake-ip 模式的代理，`nonexistent.invalid` 这种不存在的域名也能解析出地址、连得上。测连接报错的测试别依赖域名解析失败；“拒绝连接”用本机没人监听的 1 号端口造（刚放掉的随机端口可能被并行的测试拿去）。
 
 ### 新版 OpenSSH 会拒绝“连上却不登录”的来源，连着跑检查时测试偶发失败（2026-11-27）
 

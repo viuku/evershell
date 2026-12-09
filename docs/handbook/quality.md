@@ -1,8 +1,8 @@
 # 质量关卡
 
-> **管什么**：改完怎么验（按改动选一档）、每种验法的具体做法、什么必须有测试、守则的自动检查、哪些要所有者自己试。
-> **什么时候更新**：加了新的验法或检查、某种改动反复漏验、验证步骤和实际对不上。
-> **上次复核**：2026-10-18
+> **管什么**：改完怎么验（按改动选一档）、每种验法的具体做法、什么必须有测试、守则的自动检查、CI 和依赖检查（cargo-deny、Dependabot）、哪些要所有者自己试。
+> **什么时候更新**：加了新的验法或检查、某种改动反复漏验、验证步骤和实际对不上、改了 CI 的配置。
+> **上次复核**：2026-12-09
 
 ## 验证分级
 
@@ -83,6 +83,7 @@
 - 原生窗口里的交互：拖动窗口、菜单、快捷键、钥匙串弹框。
 - 连他自己的 Linux 服务器：监控数据（读 `/proc`）、密码登录、二次验证、他服务器上的登录脚本。
 - 细微的视觉问题：请他截图，不要自己操作电脑去看。
+- 改了终端显示相关的代码：照下面「性能预算」最后一条试刷屏和大文件。
 
 ## 什么必须有测试
 
@@ -106,6 +107,82 @@
 
 AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩能用 grep 判断的，都加进这个脚本**，照脚本里的样子写一条，违反时提示怎么改（调研附录 A 第 3.3 节，参照 Clash Verge Rev 的做法）。
 
+## CI（GitHub Actions）
+
+配置在 `.github/workflows/check.yml`，2026-12-09 建（所有者当天同意在公开仓库上开），依据是调研[附录 B](../research/2026-10-appendix-b-lifecycle.md) 第 12.3、13 节。CI 跑的就是本机验证用的那几个脚本，本机能复现。
+
+**什么时候跑**：推送到 main、每个 PR（包括 Dependabot 开的）、每周一 UTC 1:23（代码没动也会有新的安全公告）、在 Actions 页面手动点 Run workflow。同一个分支有新推送时，还在跑的旧运行会被取消。
+
+**跑什么**：两个任务同时跑。
+
+| 任务 | 机器 | 做什么 | 大约多久（2026-12-09 估计，跑过几次后按实际改） |
+|---|---|---|---|
+| `check.sh all（macOS）` | `macos-26`（Apple 芯片） | 装 Rust stable（带 WASM 目标、llvm-tools、clippy）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node 26；`npm ci` 装根目录、`services/relay-node`、`services/sync` 的依赖；`scripts/setup.sh`；`scripts/test-sshd.sh start`；`scripts/check.sh all` | 没缓存约 25 分钟，有缓存约 10 分钟；超过 60 分钟算失败 |
+| `cargo-deny（安全公告、协议、来源）` | `ubuntu-latest` | `scripts/check-deny.sh`，分「安全公告」和「协议、来源、禁用的包」两步，前一步失败后一步照跑 | 1～2 分钟；第一次要先编 cargo-deny，多 5 分钟左右 |
+
+**CI 上不跑的**，以及原因：
+
+- **`--noisy` 版 test-sshd**：它是用来复现[还没解决的 SFTP 问题](pitfalls.md#sftp-报-packet-length-limit-exceeded2026-10-18)的，连它跑 SFTP 测试现在会全部失败（2026-12-09 试过，`real_server` 里 12 条挂），`check.sh` 也不用它。修好这个问题、补上对应的测试后，再在 CI 里起它、跑那条测试。
+- **钥匙串测试** `system_keychain_roundtrip`：本来就标了 `#[ignore]`，只手动跑。
+- **原生窗口**（[B](#b-原生窗口只截图不操作)）、**要所有者自己试的**（[E](#e-要所有者自己试的)）、**Linux 服务器上的监控**：CI 机器上测不了，和本机一样靠所有者试。
+- **`services/relay-worker`**：`check.sh` 本来就不查它。它的依赖升级 PR 在 CI 上是“空过”的，合之前要在本机跑 `npm ci --prefix services/relay-worker && npm run typecheck --prefix services/relay-worker`。
+- **npm 依赖的协议和漏洞**：cargo-deny 只管 Rust。npm 依赖的漏洞要靠 GitHub 的 Dependabot 安全提醒（见下面「GitHub 网页上的设置」），协议目前没有自动检查。
+
+**和本机不一样的地方**：
+
+- CI 用最新的 Rust stable，本机是所有者上次 `rustup update` 时的版本。Rust 新版本加的 clippy 警告会先在 CI 上报出来，照着改就行，本机 `rustup update` 后也能看到。
+- CI 上 test-sshd 用默认端口 2222；没有所有者 Mac 上把编译中间文件放到移动硬盘的配置（[environment.md](environment.md#编译中间文件在移动硬盘上2026-12-05)），中间文件就在 `target/`。
+- 关了增量编译、调试信息只留行号（`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=line-tables-only`），只影响编译速度和缓存体积，不影响测试结果。
+
+**缓存**：Rust 编译缓存（依赖源码包和 `target/`）只在 main 上保存，PR 只读 main 的，PR 里的东西进不了缓存。Rust 版本变了从头编，只有 `Cargo.lock` 变了就先用旧缓存再补编。wasm-bindgen-cli、cargo-deny 按版本各缓存一份，npm 的下载缓存由 setup-node 管。仓库缓存总共 10 GB，满了 GitHub 自动删最久没用的。怀疑缓存坏了：Actions 页面左侧 Caches 里删掉 `cargo-` 开头的，下次运行重建。
+
+**改 workflow 时守住这几条**（调研附录 B 第 12.3 节）：
+
+- action 一律按完整提交 SHA 固定，后面注释写版本号，例如 `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`。查 SHA：`gh api repos/actions/checkout/git/ref/tags/v7.0.1`，返回的 `object.type` 是 `commit` 就直接用；是 `tag`（带注解的标签）要再 `gh api repos/actions/checkout/git/tags/<上一步的 sha>` 取它指向的提交。
+- 只用 GitHub 官方的 `actions/*`，工具用 `cargo install --locked` 装。要加第三方 action 先问所有者。
+- 顶层 `permissions: contents: read`，不加写权限、不放密钥；不用 `pull_request_target`；PR 标题、分支名这类外部输入不直接写进 `run:`，要用就经 `env:` 传。
+- 以后发布用的签名证书、公证密钥、更新私钥不放进这个 workflow，单独放进要所有者审批的 `release` 环境（调研附录 B 第 12.3 节）。
+- 改完用 actionlint 查语法：`GOBIN=<临时目录> go install github.com/rhysd/actionlint/cmd/actionlint@latest`（所有者的 Mac 上有 Go），装了 shellcheck 时它顺带查 `run:` 里的脚本。workflow 真正跑起来要推上去以后才知道，推不推由所有者定。
+
+### 在哪看结果、失败了怎么查
+
+- **看结果**：仓库的 Actions 页（https://github.com/viuku/evershell/actions），提交和 PR 旁边的绿勾、红叉。命令行：`gh run list --workflow check.yml`，`gh run view <运行编号> --log-failed` 只看失败那步的输出。运行失败时 GitHub 默认发邮件给触发它的人：推送触发的是推送的人，每周定时的是最后改过定时设置的人。
+- **`check.sh all` 那步失败**：日志里 `✗` 那一行下面就是出错的片段，和本机一样。完整日志在这次运行页面底部 Artifacts 的 `check-logs` 里（`target/check-logs/` 和 sshd 的日志，留 14 天）：`gh run download <运行编号> -n check-logs`。
+- **先在本机复现**：跑同样的 `scripts/check.sh <范围>`。本机过、CI 不过，多半是环境不同（Rust 版本、macOS 版本、CI 机器慢导致超时），先搜 [pitfalls.md](pitfalls.md)，查清后写进去。
+- **偶发失败**（重跑就过）：Actions 页面点 Re-run failed jobs，或 `gh run rerun <运行编号> --failed`。同一条反复偶发就当 bug 修，不要一直重跑。
+
+### cargo-deny 报了问题
+
+本机复现：先装一次 `cargo install --locked cargo-deny`，然后 `scripts/check.sh deny`；只看一类用 `scripts/check-deny.sh advisories`（或 `licenses`、`sources`、`bans`）。配置在 `deny.toml`。
+
+- **不要直接 `cargo deny check`**：`vendor/russh` 对 cargo 来说是本地路径上的包，cargo-deny 只拿 crates.io 来的包去对安全公告，会把它漏掉（2026-12-09 实测漏了 russh 的 RUSTSEC-2026-0495）。`scripts/check-deny.sh` 先把 `vendor/` 里的包标成 crates.io 上的同名同版本再查。
+- **安全公告（`error[vulnerability]`）**：报告里写了 `Solution: Upgrade to >=…` 的，一般 `cargo update -p <包名>` 就能升到修复版本，再按[验证分级](../../CLAUDE.md#改完怎么验)跑受影响的检查。要改 `Cargo.toml` 里版本要求的、大版本升级的、要动 `vendor/russh` 的，先告诉所有者影响再动（[security.md](security.md#依赖和-russh)）。没有修复版本的写进汇报，问所有者怎么办。
+- **忽略一条公告要所有者同意**：在 `deny.toml` 的 `[advisories] ignore` 加一条，写清为什么不影响我们、到哪天为止（`expiry`，到期会重新报）。不要为了让 CI 变绿随手加。
+- **撤回的版本（`warning[yanked]`）**：只警告、不算失败，下次升依赖时顺手 `cargo update -p <包名>`。
+- **协议不在允许表里（`error[rejected]`）**：先看它是不是写的「A OR B」、另一个能不能用；确实只能用表外的协议，问所有者，同意后 `deny.toml` 和 [licensing.md](licensing.md#依赖的协议) 一起加。
+- **来源（`sources`）**：出现 git 依赖或 crates.io 以外的源，先问所有者。
+- **cargo-deny 自己报错**（读不了公告库之类）：多半是版本旧了，跟不上公告库的格式。改 workflow 里的 `CARGO_DENY_VERSION`，本机也重装一次。
+
+### Dependabot 的 PR
+
+配置在 `.github/dependabot.yml`：每周一查 Rust（根目录工作区）、npm（根目录工作区和 `services/` 下三个）、GitHub Actions 有没有新版本。小版本和补丁版本合成一个 PR，大版本一个依赖一个 PR；新版本发布满 3 天（大版本 7 天）才提，防刚发布的带毒版本；每一类最多同时开 5 个。russh 不提，它在 `vendor/` 里打了补丁，按 [vendor/README.md](../../vendor/README.md) 手动升。
+
+**合不合由所有者定**，AI 帮着看，按这个顺序：
+
+1. CI 全绿是前提。`services/relay-worker` 的 PR 要在本机补跑它的类型检查（见上面“CI 上不跑的”）。
+2. 看改了什么：大版本去看上游的更新说明有没有不兼容的改动。`Cargo.lock` 里 wasm-bindgen 的版本变了，合并后本机要按 `scripts/setup.sh` 的提示重装 wasm-bindgen-cli。
+3. 涉及 russh、Tauri、加密库（ring、rsa、ed25519-dalek 这类）、xterm 的，在本机把[验证分级](../../CLAUDE.md#改完怎么验)里相关的检查都跑一遍，界面相关的再看一遍 `?mock`。
+4. 给所有者一句话的建议（合、不合、再等等）和理由，由他在 GitHub 上点合并。合并后本机 `git pull`，各 worktree 再跑一次 `scripts/setup.sh`。
+
+### GitHub 网页上的设置（所有者定，AI 不动）
+
+这些在仓库的 Settings 里，2026-12-09 建 CI 时都没动，开不开由所有者定：
+
+- **分支保护**：main 必须 CI 通过才能合并。现在 AI 在本机合并、所有者发话后推送，不走 PR，开了会挡住直接推送，要先定流程。
+- **Dependabot 安全提醒和安全更新**：依赖出安全公告时提醒、自动开修复 PR，不受每周节奏和冷静期限制；npm 依赖的漏洞主要靠它。
+- **密钥扫描和推送保护**：防止把密钥提交进公开仓库（调研附录 B 第 13.2 节把它列在 CI 一项里）。公开仓库可能已经默认开着，去 Settings 里确认一下。
+- **Actions 只允许 GitHub 官方的 action**、**fork 来的 PR 运行 workflow 前要批准**：和上面的安全约定配套。
+
 ## 看设计稿
 
 `docs/design/*.dc.html` 是设计工具的源文件。内置浏览器打开在线版要登录 claude.ai，不能替所有者登录，所以在本地看：
@@ -114,7 +191,10 @@ AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩
 2. `.claude/launch.json` 临时加一条 `python3 -m http.server <端口> --bind 127.0.0.1 --directory <那个目录>`，`preview_start` 打开。
 3. 深浅色用 `resize_window` 的 `colorScheme` 切。用完把 launch.json 里那条删掉。
 
-## 还没建的
+## 性能预算（2026-12-09 定）
 
-- **CI**（M1 收尾时建，建之前问所有者，因为要在公开的 GitHub 仓库上开功能）：一个跑在 macOS 上的 workflow 调 `scripts/check.sh all`，加 cargo-deny（漏洞 + 协议）和 Dependabot；Actions 按提交 SHA 固定，默认只读权限（调研附录 B 第 13 节）。
-- **性能预算**（终端回压做完后定）：比如 `yes` 跑 10 秒后 Ctrl-C 1 秒内停、`cat` 大文件内存不无限涨。基准用 vtebench 手测，有回归再进 CI（调研附录 C 第 4 节）。
+终端回压做完后定的标准（依据调研附录 C 第 4 节）。前两条有自动测试，`scripts/check.sh core desktop` 和 CI 都跑：
+
+- **刷屏时按 Ctrl-C，1 秒内停下**：`yes` 跑着、界面按每秒 10 MB 的保守速度画字，按 Ctrl-C 后 1 秒内停住，积压的输出也画完。测试：`crates/ssh-core/tests/shell.rs` 的 `ctrl_c_stops_flood_quickly_with_slow_terminal`（假服务器）和 `real_openssh_yes_then_ctrl_c`（在 test-sshd 上跑真的 `yes` 10 秒），`apps/desktop/src-tauri/tests/session.rs` 的 `yes_then_ctrl_c_through_session_manager`（经会话管理层，和界面一样按批回执）。
+- **输出再多，内存不一直涨**：界面还没回执的输出到 256 KB 就停读（`unacked_output_pauses_reading`，做法见 [architecture.md](architecture.md#运行时约定) 的「终端输出回压」）。
+- **没有自动测的：界面那一层**（xterm.js 画字的速度、WebView 占的内存）。改了终端显示相关的代码后，写进回复请所有者在正式版里试：`yes` 跑 10 秒后按 Ctrl-C，约 1 秒内停；`cat` 一个几百 MB 的文件，「活动监视器」里 EverShell 的内存不一直往上涨。出了回归再加 vtebench 基准进 CI。
