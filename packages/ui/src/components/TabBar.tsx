@@ -1,9 +1,10 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { dragRegion, duplicateSessionLabel, shortcutLabel } from '../core/platform';
-import type { InfoKind, TabGroup, TabInfo } from '../core/session-manager';
-import { tabsToClose, type CloseScope } from '../core/tab-list';
+import { dragRegion, shortcutLabel } from '../core/platform';
+import type { InfoKind, SessionInfo, TabGroup, TabInfo } from '../core/session-manager';
+import type { CloseScope } from '../core/tab-list';
+import { tabMenu, type TabMenuAction } from '../core/tab-menu';
 import { AiBadge } from './ai/AiBadge';
-import { CloseIcon, FolderOutlineIcon, MenuIcon, PlusIcon } from './common/Icons';
+import { CloseIcon, FolderOutlineIcon, MenuIcon, MonitorIcon, PlusIcon } from './common/Icons';
 import { ContextMenu, Dropdown, type MenuItem } from './common/Menu';
 import { SidebarToggle } from './sidebar/SidebarToggle';
 
@@ -21,6 +22,16 @@ interface Props {
   onReconnect(sessionId: string): void;
   /** 右键菜单的「停止 AI 使用」，只有 AI 标签页有；不传（平台不支持 AI 接入）时不显示 */
   onStopAi?: (sessionId: string) => void;
+  /** 远程桌面标签右键菜单的「发送 Ctrl+Alt+Del」「以键盘方式输入剪贴板文字」「编辑连接…」 */
+  onSendCtrlAltDel(sessionId: string): void;
+  onTypeClipboard(sessionId: string): void;
+  onEditConnection(sessionId: string): void;
+  /** 该远程桌面连接还在连接管理器里，「编辑连接…」可用 */
+  canEditConnection(session: SessionInfo): boolean;
+  /** 远程桌面标签右键菜单的「全屏」「退出全屏」；平台不支持全屏时为 null，不显示这一项 */
+  onToggleFullscreen: ((sessionId: string) => void) | null;
+  /** 窗口现在是否全屏 */
+  fullscreen: boolean;
   /** 点组的名字块：收起 / 展开 */
   onToggleGroup(sessionId: string): void;
   onNewTab(): void;
@@ -48,11 +59,13 @@ const INFO_LABEL: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '
  * 标签多了像 FinalShell 一样换行，「+」始终跟在最后一个标签后面。空白处可拖动窗口。
  * 会话开着信息页时，会话标签和信息页组成 Chrome 式标签组：前面一个带颜色的名字块，下面一条同色的线，
  * 选中的标签描一圈同色的边；点名字块收起整组。
- * 标签上单击右键：会话标签有「复制会话」「重新连接」（AI 标签页再加「停止 AI 使用」）和关闭的三项，信息页和新标签页只有关闭的三项
+ * 远程桌面标签前面是显示器图标（颜色同终端标签的圆点），没有标签组。
+ * 标签上单击右键的菜单见 core/tab-menu.ts
  */
 export function TabBar(props: Props) {
   const { tabs, activeId, groups, onSelect, onClose, onToggleGroup, onNewTab, onOpenManager, onShowSidebar, menuItems, leadingInset } = props;
-  const { onCloseTabs, onDuplicate, onReconnect, onStopAi } = props;
+  const { onCloseTabs, onDuplicate, onReconnect, onStopAi, onSendCtrlAltDel, onTypeClipboard, onEditConnection, canEditConnection } = props;
+  const { onToggleFullscreen, fullscreen } = props;
   const navRef = useRef<HTMLElement>(null);
   const rows = useRows(navRef, tabs, activeId, groups);
   /** 右键菜单开在哪个标签上 */
@@ -61,22 +74,44 @@ export function TabBar(props: Props) {
   const menuState = useMemo(() => {
     const t = menu && tabs.find((x) => x.id === menu.id);
     if (!menu || !t) return null;
-    const items: MenuItem[] = [
-      { label: '关闭标签', hint: shortcutLabel('w'), onSelect: () => onClose(t.id) },
-      { label: '关闭其他标签', disabled: tabsToClose(tabs, t.id, 'others').length === 0, onSelect: () => onCloseTabs(t.id, 'others') },
-      { label: '关闭右侧标签', disabled: tabsToClose(tabs, t.id, 'right').length === 0, onSelect: () => onCloseTabs(t.id, 'right') },
-    ];
     const s = t.session;
-    if (s && !t.info) {
-      items.unshift(
-        { label: '复制会话', hint: duplicateSessionLabel(), onSelect: () => onDuplicate(s.id) },
-        { label: '重新连接', disabled: s.status === 'connecting', onSelect: () => onReconnect(s.id) },
-        { type: 'separator' },
-        ...(s.ai && onStopAi ? ([{ label: '停止 AI 使用', onSelect: () => onStopAi(s.id) }, { type: 'separator' }] as MenuItem[]) : []),
-      );
-    }
+    const sid = s?.id;
+    const run: Record<TabMenuAction, () => void> = {
+      close: () => onClose(t.id),
+      closeOthers: () => onCloseTabs(t.id, 'others'),
+      closeRight: () => onCloseTabs(t.id, 'right'),
+      duplicate: () => sid && onDuplicate(sid),
+      reconnect: () => sid && onReconnect(sid),
+      stopAi: () => sid && onStopAi?.(sid),
+      ctrlAltDel: () => sid && onSendCtrlAltDel(sid),
+      typeClipboard: () => sid && onTypeClipboard(sid),
+      fullscreen: () => sid && onToggleFullscreen?.(sid),
+      editConnection: () => sid && onEditConnection(sid),
+    };
+    const entries = tabMenu(t, tabs, {
+      stopAi: !!onStopAi,
+      fullscreen: onToggleFullscreen ? fullscreen : null,
+      editable: !!s && canEditConnection(s),
+    });
+    const items = entries.map((e): MenuItem =>
+      e.type === 'separator' ? e : { label: e.label, hint: e.hint, disabled: e.disabled, onSelect: run[e.action] },
+    );
     return { x: menu.x, y: menu.y, items };
-  }, [menu, tabs, onClose, onCloseTabs, onDuplicate, onReconnect, onStopAi]);
+  }, [
+    menu,
+    tabs,
+    onClose,
+    onCloseTabs,
+    onDuplicate,
+    onReconnect,
+    onStopAi,
+    onSendCtrlAltDel,
+    onTypeClipboard,
+    onEditConnection,
+    canEditConnection,
+    onToggleFullscreen,
+    fullscreen,
+  ]);
 
   return (
     <div className="tabbar" style={leadingInset ? { paddingLeft: leadingInset } : undefined} {...dragRegion}>
@@ -131,7 +166,8 @@ export function TabBar(props: Props) {
                     if (e.button === 1) onClose(t.id);
                   }}
                 >
-                  {s && !t.info && <span className={`tab__dot tab__dot--${s.status}`} />}
+                  {s && !t.info && s.kind === 'rdp' && <MonitorIcon size={13} className={`tab__rdp tab__rdp--${s.status}`} />}
+                  {s && !t.info && s.kind !== 'rdp' && <span className={`tab__dot tab__dot--${s.status}`} />}
                   {s?.ai && !t.info && <AiBadge />}
                   <span className="tab__name">{name}</span>
                 </button>

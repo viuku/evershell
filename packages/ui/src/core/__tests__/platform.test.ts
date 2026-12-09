@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { duplicateSessionLabel, fileKeyAction, fileKeyLabels, isImeKey, isMac, tabKeyAction } from '../platform';
+import {
+  duplicateSessionLabel,
+  fileKeyAction,
+  fileKeyLabels,
+  fullscreenLabel,
+  isFullscreenKey,
+  isImeKey,
+  isMac,
+  rdpCmdKeyText,
+  tabKeyAction,
+} from '../platform';
 
 const press = (key: string, mods: Partial<{ meta: boolean; ctrl: boolean; alt: boolean; shift: boolean }> = {}, code?: string) => ({
   key,
@@ -84,5 +94,28 @@ describe('文件区的剪切、复制、粘贴', () => {
     const copyPath = isMac ? press('ç', { meta: true, alt: true }, 'KeyC') : press('C', { ctrl: true, shift: true }, 'KeyC');
     expect(fileKeyAction(copyPath)).toBe('copyPath');
     expect(fileKeyAction(press('c', {}, 'KeyC'))).toBeNull();
+  });
+});
+
+describe('全屏的快捷键（远程桌面）', () => {
+  it('Mac ⌃⌘F，其他系统 F11；多按了别的修饰键不算', () => {
+    expect(isFullscreenKey(press('f', { meta: true, ctrl: true }, 'KeyF'), true)).toBe(true);
+    expect(isFullscreenKey(press('f', { meta: true }, 'KeyF'), true)).toBe(false);
+    expect(isFullscreenKey(press('f', { meta: true, ctrl: true, shift: true }, 'KeyF'), true)).toBe(false);
+    expect(isFullscreenKey(press('F11', {}, 'F11'), true)).toBe(false);
+    expect(isFullscreenKey(press('F11', {}, 'F11'), false)).toBe(true);
+    expect(isFullscreenKey(press('F11', { ctrl: true }, 'F11'), false)).toBe(false);
+  });
+
+  it('菜单上的写法和按键对得上', () => {
+    expect(fullscreenLabel(true)).toBe('⌃⌘F');
+    expect(fullscreenLabel(false)).toBe('F11');
+  });
+});
+
+describe('远程桌面设置里的「键盘」一项', () => {
+  it('只有 Mac 有「⌘ 键当作 Ctrl 键」，其他系统不显示', () => {
+    expect(rdpCmdKeyText(true)?.label).toBe('⌘ 键当作 Ctrl 键');
+    expect(rdpCmdKeyText(false)).toBeNull();
   });
 });

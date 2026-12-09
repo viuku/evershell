@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_ADVANCED, type FolderRecord, type HostsData, type ServerRecord } from '../../hosts-store';
+import { DEFAULT_ADVANCED, DEFAULT_RDP, type FolderRecord, type HostsData, type ServerRecord } from '../../hosts-store';
 import type { KeysData } from '../../key-library';
 import { parseEverShell } from '../evershell';
 import { buildExport, EXPORT_FORMAT, EXPORT_VERSION, exportFileName } from '../export';
@@ -52,7 +52,15 @@ const data: HostsData = {
     }),
     server('s2', { parentId: 'dA', name: 'db-01', host: '198.51.100.20', port: 2222, user: 'dbadmin', auth: 'key', keyLabel: 'db_ed25519' }),
     server('s3', { name: 'bastion', host: 'bastion.example.com', user: 'ops', advanced: { ...DEFAULT_ADVANCED, proxy: 'http', proxyHost: 'proxy.example.com', proxyPort: 3128 } }),
-    server('s4', { parentId: 'dC', name: 'rdp-box', host: '203.0.113.50', port: 3389, proto: 'rdp' }),
+    server('s4', {
+      parentId: 'dC',
+      name: 'rdp-box',
+      host: '203.0.113.50',
+      port: 3389,
+      proto: 'rdp',
+      user: 'Administrator',
+      rdp: { domain: 'CORP', size: 'fixed', width: 2560, height: 1440, clipboard: false, audio: 'off', cmdAsCtrl: false },
+    }),
     server('s5', { name: 'gone', host: '203.0.113.99', deletedAt: T }),
   ],
 };
@@ -170,5 +178,41 @@ describe('round trip', () => {
         .sort((a, b) => a.name.localeCompare(b.name)),
     });
     expect(strip(second)).toEqual(strip(first));
+  });
+});
+
+describe('remote desktop connections', () => {
+  const importInto = (base: HostsData, file: unknown, policy: 'skip' | 'overwrite' = 'skip') => {
+    const parsed = parseEverShell([{ path: 'export.json', bytes: new TextEncoder().encode(JSON.stringify(file)) }]);
+    const selected = new Set([...parsed.folders.map((f) => f.id), ...parsed.servers.map((s) => s.id)]);
+    return mergeImport(base, parsed, { selected, policy, target: { kind: 'root' }, now: T });
+  };
+
+  it('exports the rdp settings only where there are some, and they come back identical', () => {
+    const file = buildExport(data, null, new Date(T));
+    const box = data.servers.find((s) => s.id === 's4')!;
+    expect(file.servers.find((s) => s.name === 'rdp-box')!.rdp).toEqual(box.rdp);
+    expect(file.servers.find((s) => s.name === 'web-01')).not.toHaveProperty('rdp');
+
+    const out = importInto({ version: 1, folders: [], servers: [] }, file);
+    const copy = out.data.servers.find((s) => s.name === 'rdp-box')!;
+    expect(copy).toMatchObject({ proto: 'rdp', auth: 'password', port: 3389, user: 'Administrator', rdp: box.rdp });
+    expect(out.data.servers.find((s) => s.name === 'web-01')).not.toHaveProperty('rdp');
+  });
+
+  it('an rdp record saved by an older version gets the defaults on export and import', () => {
+    const old = server('o1', { name: 'old-rdp', host: '203.0.113.60', port: 3389, proto: 'rdp' });
+    const file = buildExport({ version: 1, folders: [], servers: [old] }, null, new Date(T));
+    expect(file.servers[0]!.rdp).toEqual(DEFAULT_RDP);
+    const out = importInto({ version: 1, folders: [], servers: [] }, { ...file, servers: [{ ...file.servers[0], rdp: undefined }] });
+    expect(out.data.servers[0]).toMatchObject({ proto: 'rdp', rdp: DEFAULT_RDP });
+  });
+
+  it('overwriting an existing connection takes the imported rdp settings', () => {
+    const existing = server('e1', { name: 'rdp-box', host: '203.0.113.50', port: 3389, proto: 'rdp', user: 'Administrator', rdp: { ...DEFAULT_RDP } });
+    const out = importInto({ version: 1, folders: [], servers: [existing] }, buildExport(data, ['s4'], new Date(T)), 'overwrite');
+    expect(out.overwritten).toBe(1);
+    expect(out.data.servers).toHaveLength(1);
+    expect(out.data.servers[0]!.rdp).toEqual(data.servers.find((s) => s.id === 's4')!.rdp);
   });
 });

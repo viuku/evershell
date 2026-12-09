@@ -459,8 +459,197 @@ export interface PrivateKeyInfo {
   encrypted: boolean;
 }
 
+// ---------- 远程桌面（RDP，docs/specs/remote-desktop.md） ----------
+// 桌面端实现在 apps/desktop/src/tauri-backend.ts（命令和推送格式与 src-tauri/src/rdp.rs 对应），假后端在 mock/mock-rdp.ts
+
+/** 连接参数，和桌面端 rdp.rs 的 RdpConnectOpts 对应 */
+export interface RdpConnectOptions {
+  host: string;
+  port: number;
+  /** Windows 用户名 */
+  user: string;
+  /** 只放在连接参数里交给后端，后端不打印、不写进报错 */
+  password: string;
+  /** 域；空字符串表示不填 */
+  domain: string;
+  /** 请求的远程分辨率（物理像素）。服务器可能调整，实际大小看 RdpSession.width、height 和 onResized */
+  width: number;
+  height: number;
+  /**
+   * 本机屏幕的缩放比例，百分比整数（devicePixelRatio × 100，Mac 的 Retina 屏是 200）。Windows 按它放大文字和界面，
+   * 不然按物理像素要的分辨率下字只有本机的一半大。不在 100～500 之间时后端按 100
+   */
+  scale: number;
+  /** 打开文字剪贴板通道（连接设置「与本机共享文字」） */
+  clipboard: boolean;
+  /** 打开声音通道，声音经 onAudio 交给界面播放 */
+  audio: boolean;
+  /**
+   * 证书记录（known_hosts 文本，和 SSH 的主机密钥在同一份里；远程桌面证书那种行见 core/known-hosts.ts 的 rdpCertLine）。
+   * 服务器证书对不上时 connect 在发送密码之前抛 RdpCertError
+   */
+  knownHosts: string;
+  /** 「仅本次接受」的证书：rdpCertLine 生成的一行，只在这次连接里当作已记录，不保存 */
+  trustOnce?: string;
+  /** 连接还没建好时标签被关掉，界面会 abort 它：后端放弃这次连接（同 ConnectOptions.signal） */
+  signal?: AbortSignal;
+}
+
+/** 远程的鼠标指针。bitmap 是服务器给的指针图形（RGBA，w × h），界面转成本机的 CSS 光标 */
+export type RdpPointer =
+  | { kind: 'default' }
+  | { kind: 'hidden' }
+  | { kind: 'bitmap'; w: number; h: number; hotX: number; hotY: number; rgba: Uint8ClampedArray<ArrayBuffer> };
+
+/** 连接结束 */
+export interface RdpExit {
+  /**
+   * closed：本机调了 close()；network：网络类断开（连接被重置、超时、读写出错），只有这一种自动重连；
+   * server：服务器断开（被别处的登录挤下线、Windows 注销、管理员断开）；auth：认证失败；protocol：协议或内部错误
+   */
+  kind: 'closed' | 'network' | 'server' | 'auth' | 'protocol';
+  /** 原因。服务器给的文字后端已清掉控制字符并限长，界面只当纯文本显示；没有时为 null */
+  message: string | null;
+}
+
+/**
+ * 界面发给远程的输入事件，和 crates/rdp-core 的 InputEvent 对应（JSON 形如 `{"t":"key","code":"KeyA","down":true}`）。
+ * 坐标是远程画面上的像素，界面负责取整、限在画面范围内
+ */
+export type RdpInputEvent =
+  /** 按键按下或松开，code 是 KeyboardEvent.code（按键的物理位置），内核认不出的丢掉 */
+  | { t: 'key'; code: string; down: boolean }
+  /** 鼠标移动，不带按键状态（xrdp 会把带按键状态的移动当成松开） */
+  | { t: 'move'; x: number; y: number }
+  /** 鼠标键：0 左、1 中、2 右（同 MouseEvent.button），3、4 是侧键（后退、前进） */
+  | { t: 'button'; button: 0 | 1 | 2 | 3 | 4; down: boolean; x: number; y: number }
+  /** 滚轮，方向同 WheelEvent（正数向右、向下），单位是 RDP 的滚轮刻度（一格 120），像素、行的换算由界面做 */
+  | { t: 'wheel'; dx: number; dy: number; x: number; y: number }
+  /** 把本机大小写、数字、滚动锁定的状态告诉 Windows（得到焦点时发） */
+  | { t: 'sync'; caps: boolean; num: boolean; scroll: boolean }
+  /** 松开所有按着的键和鼠标键（失去焦点、切标签、窗口失活时发） */
+  | { t: 'releaseAll' };
+
+/**
+ * 远程推给界面的东西。connect 兑现之后才开始调用（桌面端先攒着，兑现后的下一轮事件循环再送），
+ * 界面拿到 RdpSession 以后再处理画面、回执都来得及
+ */
+export interface RdpHandlers {
+  /** 一块画面更新（RGBA，w × h，画到远程画面的 x、y 处）。画完要调 session.ack(rgba.byteLength)，否则后端积压到上限就合并、暂停推送 */
+  onFrame(x: number, y: number, w: number, h: number, rgba: Uint8ClampedArray<ArrayBuffer>): void;
+  /** 远程分辨率变了（resize 之后，或服务器自己改的），之后的画面按新大小 */
+  onResized(width: number, height: number): void;
+  onPointer(pointer: RdpPointer): void;
+  /** Windows 那边复制了文字。后端已限长，界面只当纯文本写进本机剪贴板 */
+  onClipboard(text: string): void;
+  /** 声音：交错存放的 16 位 PCM，rate 是采样率，channels 是声道数 */
+  onAudio(pcm: Int16Array<ArrayBuffer>, rate: number, channels: number): void;
+  /** typeText 没有输入的原因：超过 1000 个字符、或者是空的 */
+  onTypeTextError(kind: 'tooLong' | 'empty'): void;
+  /** 连接结束，只调一次 */
+  onExit(exit: RdpExit): void;
+}
+
+export interface RdpSession {
+  /** 服务器证书的指纹（SHA256: 开头）、证书上的名字（已清洗）、到期日（YYYY-MM-DD，解析不了时为 null） */
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly notAfter: string | null;
+  /** 如 TLS 1.3 */
+  readonly tlsVersion: string;
+  /** 用了网络级别身份验证（NLA） */
+  readonly nla: boolean;
+  /** 连上时的远程分辨率；之后变了经 onResized 通知 */
+  readonly width: number;
+  readonly height: number;
+  /** 同步调用、不等待，实现必须保证按调用顺序发出 */
+  input(events: RdpInputEvent[]): void;
+  /** 以键盘方式输入一段文字（换行按 Enter、制表符按 Tab），超过 1000 个字符或为空时经 onTypeTextError 告知 */
+  typeText(text: string): void;
+  /**
+   * 请求改远程分辨率（「跟随窗口大小」），scale 同 RdpConnectOptions.scale（拖到另一块屏幕时会变）；
+   * 服务器不支持时没有反应，界面退回缩放
+   */
+  resize(width: number, height: number, scale: number): void;
+  /** 本机剪贴板的文字有变化，通知 Windows */
+  setClipboard(text: string): void;
+  /** 回执已经画完的画面字节数（onFrame 的 rgba.byteLength）。不用排队，可以随时调 */
+  ack(bytes: number): void;
+  /** 断开。之后会收到一次 kind 为 closed 的 onExit */
+  close(): void;
+}
+
+export interface RdpPlatform {
+  /**
+   * 连接：TCP → TLS → 校验证书 → 认证（NLA）。证书没通过抛 RdpCertError，用户名或密码不对抛 RdpAuthError，
+   * 其他失败抛 Error（文案直接给用户看）
+   */
+  connect(opts: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession>;
+}
+
+/** 远程桌面证书没通过校验的情况，和桌面端 rdp.rs 的 RdpConnectError::Cert 对应 */
+export interface RdpCertProblem {
+  /** unknown：这台（主机和端口）没记过；changed：记过，但证书不一样 */
+  check: 'unknown' | 'changed';
+  /** 服务器这次出示的证书 */
+  fingerprint: string;
+  subject: string;
+  notAfter: string | null;
+  /** changed 时记录里原证书的到期日（YYYY-MM-DD，多行时取最晚的）；没记到期日或 unknown 时为 null */
+  recordedNotAfter: string | null;
+}
+
+const RDP_CERT_MESSAGE: Record<RdpCertProblem['check'], string> = {
+  unknown: '需要确认远程桌面证书',
+  changed: '远程桌面证书已改变，已取消连接',
+};
+
+/** 远程桌面证书没通过校验，连接在发送密码之前就停下了 */
+export class RdpCertError extends Error {
+  readonly check: RdpCertProblem['check'];
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly notAfter: string | null;
+  readonly recordedNotAfter: string | null;
+
+  constructor(problem: RdpCertProblem) {
+    super(RDP_CERT_MESSAGE[problem.check]);
+    this.name = 'RdpCertError';
+    this.check = problem.check;
+    this.fingerprint = problem.fingerprint;
+    this.subject = problem.subject;
+    this.notAfter = problem.notAfter;
+    this.recordedNotAfter = problem.recordedNotAfter;
+  }
+}
+
+/** 远程桌面的用户名或密码不对（NLA 认证没通过） */
+export class RdpAuthError extends Error {
+  constructor() {
+    super('认证失败：用户名或密码不正确');
+    this.name = 'RdpAuthError';
+  }
+}
+
 export interface SshBackend {
   connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession>;
+  /**
+   * 远程桌面（docs/specs/remote-desktop.md）。网页端 M3 才有：没有这项时界面不显示远程桌面的入口
+   */
+  readonly rdp?: RdpPlatform;
+  /**
+   * 当前窗口进入或退出全屏（远程桌面用）。桌面端是窗口全屏（Mac 上是系统的全屏，独占一个桌面空间）；
+   * 网页端以后用浏览器全屏。没有这几项的平台不显示全屏入口
+   */
+  setFullscreen?(on: boolean): Promise<void>;
+  isFullscreen?(): Promise<boolean>;
+  /** 当前窗口的全屏状态变了时调，包括用户用系统自己的方式进出全屏。返回取消函数 */
+  onFullscreenChange?(cb: (on: boolean) => void): () => void;
+  /**
+   * 本机剪贴板的文字（远程桌面和 Windows 共享剪贴板用，docs/specs/remote-desktop.md「剪贴板」）。
+   * 桌面端直接读写系统剪贴板，不经网页，不弹网页的「粘贴」按钮。没有这项的平台（网页端）用浏览器接口
+   */
+  readonly clipboard?: ClipboardPlatform;
   readonly secrets: SecretStore;
   /** 云同步要的平台能力（docs/specs/sync.md）。网页端没有：M2 不支持同步 */
   readonly sync?: SyncPlatform;
@@ -517,6 +706,14 @@ export interface SshBackend {
    * 没有这项的平台（网页端）「AI 接入」是主窗口里的弹窗
    */
   aiWindow?: WindowLink;
+}
+
+/** 本机剪贴板（SshBackend.clipboard）。桌面端实现在 apps/desktop/src/tauri-backend.ts，Rust 在 src-tauri/src/clipboard.rs */
+export interface ClipboardPlatform {
+  /** 剪贴板里的文字；没有文字（或超过 8 MiB、系统不允许读取）时为 null。读取失败时 reject */
+  readText(): Promise<string | null>;
+  /** 用这段文字替换剪贴板的内容。写入失败时 reject */
+  writeText(text: string): Promise<void>;
 }
 
 /** AI 发来的一次请求。闸门和业务都在 core/ai-channel.ts，平台只管收发 */

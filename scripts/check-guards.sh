@@ -5,6 +5,8 @@
 # 加新规矩：在下面照样子加一条 rule，写清楚对应哪条守则或哪个坑，违反时提示怎么改。
 # 确实要破例时，把那一行的路径加进该规则的排除里，并在对应的分册写明原因。
 cd "$(dirname "$0")/.."
+# aws-lc 那条要用 cargo；Claude 桌面 App 起的 shell 里 cargo 不在 PATH
+. scripts/dev-env.sh
 
 failed=0
 # rule 说明 命令：命令有输出就算违反
@@ -43,13 +45,13 @@ rule "组件里判断回车前没先判断输入法（同一行或前两行加 i
 rule "packages/ui/tsconfig.test.json 里没有 \"exclude\": []（测试文件会被排除在类型检查外，见 quality.md「什么必须有测试」）" \
   sh -c "grep -q '\"exclude\": *\[\]' packages/ui/tsconfig.test.json || echo packages/ui/tsconfig.test.json"
 
-# 坑：内核起后台任务要用 crate::spawn，否则 WASM 跑不起来
+# 坑：内核起后台任务要用 crate::spawn，否则 WASM 跑不起来。rdp-core 本来就不起任务（运行时无关，由宿主驱动），也一起查
 rule "内核里直接起了 tokio / 系统线程（用 crate::spawn，见 pitfalls.md）" \
-  sh -c "grep -rn -E 'tokio::spawn|thread::spawn' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src | grep -v 'crates/ssh-core/src/lib.rs:.*tokio::spawn(fut)'"
+  sh -c "grep -rn -E 'tokio::spawn|thread::spawn' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src crates/rdp-core/src | grep -v 'crates/ssh-core/src/lib.rs:.*tokio::spawn(fut)'"
 
 # 坑：计时也要走内核自己的 crate::now / crate::sleep，std::time::Instant 和 tokio::time 在浏览器里会 panic
 rule "内核里直接用了 std::time::Instant 或 tokio::time（用 crate::now / crate::sleep，见 architecture.md 运行时约定）" \
-  sh -c "grep -rn -E 'std::time::Instant|tokio::time' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src | grep -v -E 'crates/ssh-core/src/lib.rs:[0-9]+:(pub\(crate\) use std::time::Instant;| +tokio::time::sleep\(d\)\.await)\$'"
+  sh -c "grep -rn -E 'std::time::Instant|tokio::time' crates/ssh-core/src crates/vault/src crates/ssh-wasm/src crates/rdp-core/src | grep -v -E 'crates/ssh-core/src/lib.rs:[0-9]+:(pub\(crate\) use std::time::Instant;| +tokio::time::sleep\(d\)\.await)\$'"
 
 # 安全：同步服务管理后台的页面不拼 HTML，账号名、设备名是用户填的（docs/specs/sync-admin.md「管理后台」）
 rule "services/sync/src/admin/ 里出现了 innerHTML（用 textContent / createElement，见 docs/specs/sync-admin.md）" \
@@ -59,9 +61,11 @@ rule "services/sync/src/admin/ 里出现了 innerHTML（用 textContent / create
 rule "services/sync/src 里在 limit.ts、node.ts 以外读了 CF-Connecting-IP / X-Forwarded-For（改用 deps.clientIp，见 docs/specs/sync.md「限流」）" \
   sh -c "grep -rni -E 'cf-connecting-ip|x-forwarded-for|x-real-ip' services/sync/src | grep -v -E '^services/sync/src/(limit|node)\.ts:'"
 
-# 坑：aws-lc-rs 编不出 WASM，加密后端只用 ring
-rule "依赖里出现了 aws-lc（只能用 ring，见 pitfalls.md；用 cargo tree -i 找是谁拉进来的）" \
-  grep -n -E '^name = "aws-lc' Cargo.lock
+# 坑：aws-lc-rs 编不出 WASM，加密后端只用 ring。查的是实际编译的依赖图（所有平台，不含测试专用的依赖），
+# 不查 Cargo.lock：sspi 默认开着 rustls?/aws-lc-rs 这种弱依赖特性，Cargo.lock 里会出现 aws-lc-rs，但并不编译它
+# （pitfalls.md「Cargo.lock 里有 aws-lc-rs，实际并不编译」）。cargo tree 跑不起来时把报错当成违反打印出来，不悄悄放过
+rule "实际编译的依赖里出现了 aws-lc（只能用 ring，见 pitfalls.md；用 cargo tree -e normal,build --target all -i aws-lc-rs 找是谁拉进来的）" \
+  sh -c 'out=$(cargo tree -e normal,build --target all --prefix none 2>&1) || { printf "cargo tree 运行失败：%s\n" "$out" | head -5; exit 0; }; printf "%s\n" "$out" | grep -i "aws-lc" | sed "s/ (\*)\$//" | sort -u'
 
 if [ $failed = 0 ]; then
   echo "守则检查全部通过"

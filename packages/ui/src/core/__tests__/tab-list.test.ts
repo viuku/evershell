@@ -22,6 +22,8 @@ function session(id: string, name = id): SessionInfo {
     encoding: 'UTF-8',
     ai: null,
     altScreen: false,
+    kind: 'ssh',
+    rdp: null,
   };
 }
 

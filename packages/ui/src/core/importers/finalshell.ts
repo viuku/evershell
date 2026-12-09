@@ -1,3 +1,4 @@
+import { DEFAULT_RDP, DEFAULT_RDP_PORT } from '../hosts-store';
 import { decryptFinalShellPassword } from './finalshell-crypto';
 import { decodeText, extOf, fileName, parsePort } from './text';
 import { linkFolders, ResultBuilder, type ImportFile, type ImportResult } from './types';
@@ -5,11 +6,13 @@ import { linkFolders, ResultBuilder, type ImportFile, type ImportResult } from '
 // FinalShell：conn/ 目录下每个连接一个 <id>_connect_config.json，文件夹是同目录下没有 host 的 JSON 记录，
 // 都靠 parent_id 挂到上级。字段名依据 FinalshellDecoderX 和 openfinalshell 的导入实现：
 // name / host / port / user_name / password / description / parent_id / secret_key_id /
-// authentication_type / terminal_encoding / conection_type（原软件就是这个拼写，100 = SSH）。
+// authentication_type / terminal_encoding / conection_type（原软件就是这个拼写，100 = SSH，101 = 远程桌面）。
+// 远程桌面连接只取 host / port / user_name / password / description / parent_id，和 SSH 同名。
 
 type Rec = Record<string, unknown>;
 
 const SSH_TYPE = 100;
+const RDP_TYPE = 101;
 const ENCODINGS: Record<string, string> = { 'utf-8': 'UTF-8', utf8: 'UTF-8', gbk: 'GBK', gb2312: 'GBK', gb18030: 'GBK', big5: 'Big5' };
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined);
@@ -53,10 +56,11 @@ export function parseFinalShell(files: ImportFile[]): ImportResult {
 
   for (const { rec, file } of conns) {
     const type = num(rec.conection_type ?? rec.connection_type);
-    if (type !== null && type !== SSH_TYPE) {
-      b.issue(file, `不是 SSH 连接（conection_type=${type}）`);
+    if (type !== null && type !== SSH_TYPE && type !== RDP_TYPE) {
+      b.issue(file, `不是 SSH 或远程桌面连接（conection_type=${type}）`);
       continue;
     }
+    const rdp = type === RDP_TYPE;
     const host = str(rec.host)?.trim();
     if (!host) {
       b.issue(file, '缺少 host');
@@ -74,7 +78,8 @@ export function parseFinalShell(files: ImportFile[]): ImportResult {
     const notes: string[] = [];
     const desc = str(rec.description)?.trim();
     if (desc) notes.push(desc);
-    const keyId = str(rec.secret_key_id)?.trim();
+    // 私钥、编码只对 SSH 有意义
+    const keyId = rdp ? undefined : str(rec.secret_key_id)?.trim();
     if (keyId) notes.push(`FinalShell 密钥 ID：${keyId}（请重新选择私钥）`);
     const auth = keyId && (num(rec.authentication_type) === 2 || !rec.password) ? 'key' : 'password';
 
@@ -88,19 +93,20 @@ export function parseFinalShell(files: ImportFile[]): ImportResult {
       }
     }
 
-    const encoding = ENCODINGS[(str(rec.terminal_encoding) ?? '').toLowerCase()];
+    const encoding = rdp ? undefined : ENCODINGS[(str(rec.terminal_encoding) ?? '').toLowerCase()];
     b.addServer({
       parentId,
       name,
       host,
-      port: parsePort(str(rec.port)) ?? 22,
+      port: parsePort(str(rec.port)) ?? (rdp ? DEFAULT_RDP_PORT : 22),
       user: str(rec.user_name)?.trim() ?? '',
       note: notes.join('；'),
-      proto: 'ssh',
+      proto: rdp ? 'rdp' : 'ssh',
       auth,
       keyLabel: null,
       password,
       advanced: encoding ? { encoding } : undefined,
+      ...(rdp ? { rdp: { ...DEFAULT_RDP } } : {}),
     });
   }
 

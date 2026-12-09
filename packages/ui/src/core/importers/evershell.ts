@@ -1,4 +1,4 @@
-import { DEFAULT_ADVANCED, type AdvancedOptions, type ForwardRule } from '../hosts-store';
+import { DEFAULT_ADVANCED, DEFAULT_RDP_PORT, normalizeRdp, type AdvancedOptions, type ForwardRule } from '../hosts-store';
 import { EXPORT_FORMAT, EXPORT_VERSION, type ExportFile } from './export';
 import { decodeText, extOf, fileName, parsePort } from './text';
 import { linkFolders, ResultBuilder, type ImportFile, type ImportResult } from './types';
@@ -86,19 +86,23 @@ export function parseEverShell(files: ImportFile[]): ImportResult {
       const parentId = parentRaw ? (folderIds.get(parentRaw) ?? null) : null;
       if (parentRaw && !parentId) b.warn(`${name}：部分连接的上级文件夹不在文件中，已放入根目录`);
       const advanced = pickAdvanced(r.advanced);
+      const rdp = r.proto === 'rdp';
       const s = b.addServer({
         parentId,
         name: str(r.name)?.trim() || host,
         host,
-        port: parsePort(typeof r.port === 'number' ? r.port : str(r.port)) ?? 22,
+        port: parsePort(typeof r.port === 'number' ? r.port : str(r.port)) ?? (rdp ? DEFAULT_RDP_PORT : 22),
         user: str(r.user) ?? '',
         note: str(r.note) ?? '',
-        proto: r.proto === 'rdp' ? 'rdp' : 'ssh',
-        auth: r.auth === 'key' || r.auth === 'keychain' ? 'key' : 'password',
+        proto: rdp ? 'rdp' : 'ssh',
+        // 远程桌面只用密码
+        auth: !rdp && (r.auth === 'key' || r.auth === 'keychain') ? 'key' : 'password',
         keyLabel: str(r.keyLabel) ?? null,
         password: null,
         advanced: advanced ? { ...DEFAULT_ADVANCED, ...advanced, jumpServerId: null } : undefined,
         forwards: pickForwards(r.forwards),
+        // 只认 7 个字段，逐项检查；SSH 连接上带着的也照收，导出再导入保持原样
+        ...(rdp || (r.rdp && typeof r.rdp === 'object') ? { rdp: normalizeRdp(r.rdp) } : {}),
       });
       const sourceId = str(r.id);
       if (sourceId) serverIds.set(sourceId, s.id);

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_RDP } from '../../hosts-store';
 import { parseEverShell } from '../evershell';
 import { parseFinalShell } from '../finalshell';
 import { parseMobaXterm } from '../mobaxterm';
@@ -75,8 +76,48 @@ describe('FinalShell', () => {
   it('reports non-SSH and broken files without failing the import', () => {
     expect(r.servers).toHaveLength(4);
     expect(r.issues.map((i) => i.file).sort()).toEqual(['d4e5f60718293041_connect_config.json', 'e5f6071829304152_connect_config.json']);
-    expect(r.issues.find((i) => i.file.startsWith('d4'))!.message).toContain('conection_type=2');
+    expect(r.issues.find((i) => i.file.startsWith('d4'))!.message).toBe('不是 SSH 或远程桌面连接（conection_type=2）');
     expect(r.issues.find((i) => i.file.startsWith('e5'))!.message).toContain('JSON');
+  });
+
+  it('imports remote desktop connections (conection_type 101) with the decrypted password', () => {
+    const rdp = {
+      conection_type: 101,
+      id: 'r1r1r1r1r1r1r1r1',
+      name: 'win-pc',
+      host: 'win.example',
+      user_name: 'Administrator',
+      // 和 web-01 同一个加密串，解出来是 Fake-Pass-1234!
+      password: 'OhHCBX4pkEsVowU9xIn1UBVPg3QVyR4W',
+      description: '家里的电脑',
+      parent_id: 'f1b2c3d4e5f60718',
+      secret_key_id: 'k1',
+      terminal_encoding: 'GBK',
+    };
+    const withPort = { conection_type: '101', id: 'r2r2r2r2r2r2r2r2', name: 'win-2', host: '198.51.100.7', port: 13389, user_name: 'ops', password: '' };
+    const p = parseFinalShell([
+      ...loadDir('finalshell/conn'),
+      textFile('conn/r1r1r1r1r1r1r1r1_connect_config.json', JSON.stringify(rdp)),
+      textFile('conn/r2r2r2r2r2r2r2r2_connect_config.json', JSON.stringify(withPort)),
+    ]);
+    expect(p.servers).toHaveLength(6);
+    const pc = byName(p, 'win-pc');
+    expect(pathOf(p, pc)).toBe('生产/华东');
+    expect(pc).toMatchObject({
+      proto: 'rdp',
+      auth: 'password',
+      host: 'win.example',
+      port: 3389,
+      user: 'Administrator',
+      note: '家里的电脑',
+      password: 'Fake-Pass-1234!',
+      keyLabel: null,
+      rdp: DEFAULT_RDP,
+    });
+    // 编码、密钥这些只对 SSH 有意义
+    expect(pc.advanced).toBeUndefined();
+    expect(byName(p, 'win-2')).toMatchObject({ proto: 'rdp', port: 13389, user: 'ops', password: null, parentId: null });
+    expect(p.issues.map((i) => i.file).sort()).toEqual(['d4e5f60718293041_connect_config.json', 'e5f6071829304152_connect_config.json']);
   });
 
   it('puts orphans at root and warns about undecryptable passwords', () => {
@@ -285,6 +326,44 @@ describe('EverShell export file', () => {
     expect(byName(p, 'a').advanced).toMatchObject({ encoding: 'GBK' });
     expect(byName(p, 'a').advanced).not.toHaveProperty('jumpServerId');
     expect(byName(p, 'b').advanced?.jumpServerId).toBeNull();
+  });
+
+  it('reads remote desktop settings field by field and ignores anything else in them', () => {
+    const doc = {
+      format: 'evershell-connections',
+      version: 1,
+      folders: [],
+      servers: [
+        {
+          id: 'r',
+          name: 'win',
+          host: 'win.example',
+          proto: 'rdp',
+          auth: 'key',
+          keyLabel: 'id_rsa',
+          user: 'admin',
+          rdp: { domain: 'CORP\n', size: 'fixed', width: 99999, height: 900.4, clipboard: false, audio: 'off', cmdAsCtrl: false, gateway: 'gw', password: 'x' },
+        },
+        // 老版本导出的：没有 rdp 字段、没有端口
+        { id: 'old', name: 'old-rdp', host: 'old.example', proto: 'rdp' },
+        { id: 'bad', name: 'bad-rdp', host: 'bad.example', proto: 'rdp', port: 3390, rdp: 'fixed' },
+        { id: 's', name: 'ssh', host: 'ssh.example' },
+      ],
+    };
+    const p = parseEverShell([textFile('x.json', JSON.stringify(doc))]);
+    expect(byName(p, 'win')).toMatchObject({
+      proto: 'rdp',
+      auth: 'password',
+      port: 3389,
+      user: 'admin',
+      rdp: { domain: 'CORP', size: 'fixed', width: 8192, height: 900, clipboard: false, audio: 'off', cmdAsCtrl: false },
+    });
+    expect(Object.keys(byName(p, 'win').rdp!).sort()).toEqual(Object.keys(DEFAULT_RDP).sort());
+    expect(byName(p, 'old-rdp')).toMatchObject({ port: 3389, rdp: DEFAULT_RDP });
+    expect(byName(p, 'bad-rdp')).toMatchObject({ port: 3390, rdp: DEFAULT_RDP });
+    expect(byName(p, 'ssh').port).toBe(22);
+    expect(byName(p, 'ssh').rdp).toBeUndefined();
+    expect(p.issues).toEqual([]);
   });
 
   it('rejects foreign json and flags newer versions', () => {

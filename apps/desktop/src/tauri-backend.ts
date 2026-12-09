@@ -1,6 +1,7 @@
-import { HostKeyError } from '@evershell/ui';
+import { HostKeyError, RdpAuthError, RdpCertError } from '@evershell/ui';
 import type {
   AiWindowHost,
+  ClipboardPlatform,
   ConnectOptions,
   CopyItem,
   DownloadDirResult,
@@ -15,6 +16,14 @@ import type {
   MonitorSnapshot,
   PermScope,
   PrivateKeyInfo,
+  RdpCertProblem,
+  RdpConnectOptions,
+  RdpExit,
+  RdpHandlers,
+  RdpInputEvent,
+  RdpPlatform,
+  RdpPointer,
+  RdpSession,
   SecretStore,
   SshBackend,
   SshSession,
@@ -303,7 +312,7 @@ const secrets: SecretStore = {
  * `tauri dev` 走 vite 开发服务器，DEV 一定为 true；scripts/mac-preview.sh 用的 `tauri build --debug`
  * 由 Tauri CLI 设 TAURI_ENV_DEBUG=true（正式的 `tauri build` 不设），要经 vite.config.ts 的 envPrefix 才进得来
  */
-const DEBUG_BUILD = import.meta.env.DEV || import.meta.env.TAURI_ENV_DEBUG === 'true';
+export const DEBUG_BUILD = import.meta.env.DEV || import.meta.env.TAURI_ENV_DEBUG === 'true';
 
 /**
  * 云同步的加解密，见 src-tauri/src/sync.rs。保险箱钥匙、同步密码派生出的包裹钥匙、机密原文都留在 Rust 里，
@@ -381,7 +390,300 @@ const aiChannel: AiChannelPlatform = {
   focusMain: () => void invoke('main_window_focus').catch(() => {}),
 };
 
+// ---------- 远程桌面（docs/specs/remote-desktop.md），和 src-tauri/src/rdp.rs 对应 ----------
+
+/** rdp_connect 的回复，见 rdp.rs 的 RdpConnectReply（camelCase） */
+interface RdpConnectReply {
+  id: string;
+  fingerprint: string;
+  subject: string;
+  notAfter: string | null;
+  tlsVersion: string;
+  nla: boolean;
+  width: number;
+  height: number;
+}
+
+/** Channel 上的 JSON 推送；服务器给的文字（剪贴板、断开原因）Rust 已清洗、限长 */
+type RdpJsonEvent =
+  | { resized: { width: number; height: number } }
+  | { pointer: { kind: 'default' } | { kind: 'hidden' } | { kind: 'bitmap'; w: number; h: number; hotX: number; hotY: number; rgba: string } }
+  | { clipboard: string }
+  | { typeTextError: 'tooLong' | 'empty' }
+  | { exit: { kind: RdpExit['kind']; message: string | null } };
+
+/** 画面和声音是原始字节（ArrayBuffer），按首字节区分；其余是一条 JSON */
+type RdpEvent = ArrayBuffer | Uint8Array | RdpJsonEvent;
+
+/** 原始字节推送的首字节：1 画面 `[1][x][y][w][h][RGBA…]`（坐标、宽高都是 u16 小端）；2 声音 `[2][采样率 u32 小端][声道数 u8][PCM i16 小端…]` */
+const RDP_FRAME = 1;
+const RDP_AUDIO = 2;
+const RDP_FRAME_HEADER = 9;
+const RDP_AUDIO_HEADER = 6;
+const RDP_EXIT_KINDS: readonly RdpExit['kind'][] = ['closed', 'network', 'server', 'auth', 'protocol'];
+
+/** 连接编号带上页面加载的时刻：开发时页面重新加载，序号从头数，不会和 Rust 那边还没结束的旧连接撞上 */
+const RDP_CONNECT_PREFIX = `r${Date.now().toString(36)}-`;
+let rdpConnectSeq = 0;
+
+/** rdp_connect 的错误按 kind 分：cert 证书没通过、auth 用户名或密码不对、message 其他（见 rdp.rs 的 RdpConnectError） */
+function rdpConnectError(err: unknown): never {
+  if (err && typeof err === 'object' && 'kind' in err) {
+    const e = err as { kind: string; message?: unknown } & Partial<Record<keyof RdpCertProblem, unknown>>;
+    if (e.kind === 'cert' && (e.check === 'unknown' || e.check === 'changed') && typeof e.fingerprint === 'string') {
+      throw new RdpCertError({
+        check: e.check,
+        fingerprint: e.fingerprint,
+        subject: typeof e.subject === 'string' ? e.subject : '',
+        notAfter: typeof e.notAfter === 'string' ? e.notAfter : null,
+        recordedNotAfter: typeof e.recordedNotAfter === 'string' ? e.recordedNotAfter : null,
+      });
+    }
+    if (e.kind === 'auth') throw new RdpAuthError();
+    if (typeof e.message === 'string') throw new Error(e.message);
+  }
+  rethrow(err);
+}
+
+/** 字节视图换成独占 ArrayBuffer 的（Channel 给的本来就是，Uint8Array 的情况兜底） */
+function ownBytes(msg: ArrayBuffer | Uint8Array): Uint8Array<ArrayBuffer> {
+  if (msg instanceof ArrayBuffer) return new Uint8Array(msg);
+  return msg.buffer instanceof ArrayBuffer ? new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength) : msg.slice();
+}
+
+function base64Pixels(b64: string): Uint8ClampedArray<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8ClampedArray(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** 一条原始字节推送：画面或声音。长度不对的画面丢掉，但照样回执，免得 Rust 那边一直以为界面没画完 */
+function rdpRaw(msg: ArrayBuffer | Uint8Array, handlers: RdpHandlers, ack: (bytes: number) => void): void {
+  const bytes = ownBytes(msg);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes[0] === RDP_FRAME && bytes.length >= RDP_FRAME_HEADER) {
+    const [x, y, w, h] = [1, 3, 5, 7].map((at) => view.getUint16(at, true)) as [number, number, number, number];
+    const size = bytes.length - RDP_FRAME_HEADER;
+    if (size !== w * h * 4) return ack(size);
+    handlers.onFrame(x, y, w, h, new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + RDP_FRAME_HEADER, size));
+  } else if (bytes[0] === RDP_AUDIO && bytes.length >= RDP_AUDIO_HEADER) {
+    const rate = view.getUint32(1, true);
+    const channels = bytes[5] ?? 0;
+    const samples = (bytes.length - RDP_AUDIO_HEADER) >> 1;
+    if (!rate || !channels || !samples) return;
+    // Int16Array 要按 2 字节对齐，对不齐时复制一份；PCM 是小端，和能跑本应用的平台一致
+    const start = bytes.byteOffset + RDP_AUDIO_HEADER;
+    const pcm =
+      start % 2 === 0
+        ? new Int16Array(bytes.buffer, start, samples)
+        : new Int16Array(bytes.slice(RDP_AUDIO_HEADER, RDP_AUDIO_HEADER + samples * 2).buffer);
+    handlers.onAudio(pcm, rate, channels);
+  }
+}
+
+function rdpJson(msg: RdpJsonEvent, handlers: RdpHandlers): void {
+  if ('resized' in msg) handlers.onResized(msg.resized.width, msg.resized.height);
+  else if ('pointer' in msg) {
+    const p = msg.pointer;
+    const pointer: RdpPointer =
+      p.kind === 'bitmap'
+        ? { kind: 'bitmap', w: p.w, h: p.h, hotX: p.hotX, hotY: p.hotY, rgba: base64Pixels(p.rgba) }
+        : { kind: p.kind === 'hidden' ? 'hidden' : 'default' };
+    handlers.onPointer(pointer);
+  } else if ('clipboard' in msg) {
+    if (typeof msg.clipboard === 'string') handlers.onClipboard(msg.clipboard);
+  } else if ('typeTextError' in msg) {
+    handlers.onTypeTextError(msg.typeTextError === 'empty' ? 'empty' : 'tooLong');
+  } else if ('exit' in msg) {
+    const kind = RDP_EXIT_KINDS.includes(msg.exit.kind) ? msg.exit.kind : 'protocol';
+    handlers.onExit({ kind, message: typeof msg.exit.message === 'string' ? msg.exit.message : null });
+  }
+}
+
+/** 连续的鼠标移动只留最后一个（移动不带按键状态，丢掉中间的不影响点击和拖动） */
+function pushInput(batch: RdpInputEvent[], event: RdpInputEvent): void {
+  if (event.t === 'move' && batch[batch.length - 1]?.t === 'move') batch[batch.length - 1] = event;
+  else batch.push(event);
+}
+
+class TauriRdpSession implements RdpSession {
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly notAfter: string | null;
+  readonly tlsVersion: string;
+  readonly nla: boolean;
+  readonly width: number;
+  readonly height: number;
+  // 每次 invoke 是一个独立的 fetch，到达顺序没有保证；串成一条链，上一条确认后再发下一条（同 TauriSession）
+  private chain: Promise<unknown> = Promise.resolve();
+  /** 链上最后一个还没发出的输入批次：这期间来的输入并进去，一次发出，鼠标移动多时不至于越排越长 */
+  private batch: RdpInputEvent[] | null = null;
+  private ended = false;
+  private closing = false;
+
+  constructor(private readonly id: string, reply: RdpConnectReply) {
+    this.fingerprint = reply.fingerprint;
+    this.subject = reply.subject;
+    this.notAfter = reply.notAfter ?? null;
+    this.tlsVersion = reply.tlsVersion;
+    this.nla = reply.nla;
+    this.width = reply.width;
+    this.height = reply.height;
+  }
+
+  input(events: RdpInputEvent[]): void {
+    if (this.ended || events.length === 0) return;
+    if (this.batch) {
+      for (const e of events) pushInput(this.batch, e);
+      return;
+    }
+    const batch: RdpInputEvent[] = [];
+    for (const e of events) pushInput(batch, e);
+    this.enqueue(() => {
+      if (this.batch === batch) this.batch = null;
+      return invoke('rdp_input', { id: this.id, events: batch });
+    });
+    this.batch = batch;
+  }
+
+  typeText(text: string): void {
+    this.enqueue(() => invoke('rdp_type_text', { id: this.id, text }));
+  }
+
+  resize(width: number, height: number, scale: number): void {
+    this.enqueue(() => invoke('rdp_resize', { id: this.id, width, height, scale }));
+  }
+
+  setClipboard(text: string): void {
+    this.enqueue(() => invoke('rdp_clipboard', { id: this.id, text }));
+  }
+
+  // 回执不进 chain：画面积压时 Rust 那边可能正等着回执，排在输入后面会互等（同 TauriSession.ack）
+  ack(bytes: number): void {
+    if (!this.ended) invoke('rdp_ack', { id: this.id, bytes }).catch(() => {});
+  }
+
+  // 已经收到 exit 的也照样发一次，Rust 那边万一还留着这条会话就清掉；会话已经不在时的报错不用管
+  close(): void {
+    if (this.closing) return;
+    this.closing = true;
+    this.ended = true;
+    this.batch = null;
+    this.chain = this.chain.then(() => invoke('rdp_close', { id: this.id })).catch(() => {});
+  }
+
+  /** 连接已经结束（收到 exit）：之后的调用不再发给 Rust，免得控制台里一串「会话不存在」 */
+  markEnded(): void {
+    this.ended = true;
+  }
+
+  // 只打印报错，不打印参数：输入、剪贴板都是用户的数据
+  private enqueue(op: () => Promise<unknown>): void {
+    if (this.ended) return;
+    this.batch = null;
+    this.chain = this.chain.then(op).catch((err: unknown) => {
+      console.error(`[rdp ${this.id}]`, err);
+    });
+  }
+}
+
+const rdp: RdpPlatform = {
+  async connect(options: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession> {
+    const { signal, domain, trustOnce, ...rest } = options;
+    // 密码只在这份参数里，不打印
+    const opts = { ...rest, domain: domain || null, trustOnce: trustOnce || null };
+    let session: TauriRdpSession | null = null;
+    const dispatch = (msg: RdpEvent) => {
+      if (msg instanceof ArrayBuffer || msg instanceof Uint8Array) {
+        rdpRaw(msg, handlers, (bytes) => session?.ack(bytes));
+      } else if (msg && typeof msg === 'object') {
+        if ('exit' in msg) session?.markEnded();
+        rdpJson(msg, handlers);
+      }
+    };
+    // connect 兑现之前到的推送先攒着（Rust 连上以后马上开始推画面），兑现后的下一轮事件循环再送，界面那时已经拿到 session
+    let early: RdpEvent[] | null = [];
+    const onEvent = new Channel<RdpEvent>();
+    onEvent.onmessage = (msg) => (early ? early.push(msg) : dispatch(msg));
+
+    const connectId = signal ? `${RDP_CONNECT_PREFIX}${++rdpConnectSeq}` : null;
+    // 取消可能比连接请求先到 Rust，那边会记下（同 ssh_connect_cancel）
+    const cancel = () => void invoke('rdp_connect_cancel', { connectId }).catch(() => {});
+    const connecting = invoke<RdpConnectReply>('rdp_connect', { opts, connectId, onEvent });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const reply = await connecting.catch(rdpConnectError);
+      session = new TauriRdpSession(reply.id, reply);
+      // 取消晚了一步、连接已经建好：马上断开，不留一个占着 Windows 登录的会话
+      if (signal?.aborted) {
+        session.close();
+        throw new Error('连接已取消');
+      }
+      setTimeout(() => {
+        const queued = early ?? [];
+        early = null;
+        for (const msg of queued) dispatch(msg);
+      }, 0);
+      return session;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
+};
+
+/**
+ * 本机剪贴板由 Rust 直接读写（src-tauri/src/clipboard.rs）：网页的 navigator.clipboard.readText() 在 WKWebView 中
+ * 会先弹「粘贴」按钮，不是用户操作引起的读取可能被拒绝，远程桌面每次回到画面都要读
+ */
+const clipboard: ClipboardPlatform = {
+  readText: () => call<string | null>('clipboard_read_text'),
+  writeText: (text) => call('clipboard_write_text', { text }),
+};
+
+/**
+ * 全屏状态变了就告诉界面。Tauri 没有专门的全屏事件，窗口大小变了以后查一次；
+ * Mac 进出全屏有动画，大小会连着变好几次，停下 150 毫秒后再查
+ */
+function watchFullscreen(cb: (on: boolean) => void): () => void {
+  const win = getCurrentWindow();
+  let last: boolean | null = null;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  void win
+    .isFullscreen()
+    .then((on) => {
+      if (last === null) last = on;
+    })
+    .catch(() => {});
+  const check = () =>
+    void win
+      .isFullscreen()
+      .then((on) => {
+        if (stopped || on === last) return;
+        last = on;
+        cb(on);
+      })
+      .catch(() => {});
+  const off = win.onResized(() => {
+    clearTimeout(timer);
+    timer = setTimeout(check, 150);
+  });
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    void off.then((f) => f());
+  };
+}
+
 export const tauriBackend: SshBackend = {
+  rdp,
+  // 当前窗口全屏，Mac 上是系统的全屏（独占一个桌面空间）；要 capabilities 里的 core:window:allow-set-fullscreen
+  setFullscreen: (on) => getCurrentWindow().setFullscreen(on).catch(rethrow),
+  isFullscreen: () => getCurrentWindow().isFullscreen().catch(rethrow),
+  onFullscreenChange: watchFullscreen,
+  clipboard,
   async connect(options: ConnectOptions, handlers) {
     const { signal, onKeyboardInteractive, ...opts } = options;
     const onEvent = new Channel<ShellEvent>();
@@ -458,10 +760,13 @@ const MANAGER_MSG = 'manager-msg';
 const AI_MSG = 'ai-msg';
 const STORE_SYNC = 'store-sync';
 
-export type WindowKind = 'main' | 'editor' | 'manager' | 'ai';
+export type WindowKind = 'main' | 'editor' | 'manager' | 'ai' | 'lab' | 'lab-probe';
 
 export function windowKind(): WindowKind {
   const label = getCurrentWebviewWindow().label;
+  // 拖动实验的两种窗口只在调试版里有（src-tauri/src/lab.rs，用完删）；正式版里 DEBUG_BUILD 是常量 false，这两行打包时裁掉
+  if (DEBUG_BUILD && label === 'lab') return 'lab';
+  if (DEBUG_BUILD && label.startsWith('lab-probe-')) return 'lab-probe';
   return label === EDITOR_LABEL ? 'editor' : label === MANAGER_LABEL ? 'manager' : label === AI_LABEL ? 'ai' : 'main';
 }
 

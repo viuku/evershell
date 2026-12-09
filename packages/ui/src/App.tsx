@@ -11,6 +11,7 @@ import './styles/manager.css';
 import './styles/monitor.css';
 import './styles/sync.css';
 import './styles/ai.css';
+import './styles/rdp.css';
 import { AiAccessDialog } from './components/ai/AiAccessDialog';
 import { DialogsProvider, useDialogs } from './components/common/Dialogs';
 import { TooltipLayer } from './components/common/Tooltip';
@@ -18,6 +19,8 @@ import type { MenuItem } from './components/common/Menu';
 import { RemoteEditContext } from './components/editor/remote-edit-context';
 import { ConnectionManager } from './components/manager/ConnectionManager';
 import { InfoTabView } from './components/monitor/InfoTabView';
+import { readLocalClipboard } from './components/rdp/local-clipboard';
+import { RdpView } from './components/rdp/RdpView';
 import { EditConnectionDialog } from './components/manager/EditConnectionDialog';
 import { NewTabPage } from './components/newtab/NewTabPage';
 import type { BottomTab } from './components/panels/BottomPanels';
@@ -45,15 +48,24 @@ import { AiChannelAccess, AiWindowLink } from './core/ai-link';
 import { closeTopModal, hasOpenModal, onModalsClosed } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
-import { SessionManager, type SessionInfo, type TerminalLook } from './core/session-manager';
-import { duplicateSessionLabel, isAppShortcut, isClearTerminalKey, shortcutLabel, tabKeyAction, terminalMenuLabels } from './core/platform';
+import { TYPE_TEXT_ERRORS } from './core/rdp/controller';
+import { SessionManager, type OpenSessionOptions, type SessionInfo, type TerminalLook } from './core/session-manager';
+import {
+  duplicateSessionLabel,
+  isAppShortcut,
+  isClearTerminalKey,
+  isFullscreenKey,
+  shortcutLabel,
+  tabKeyAction,
+  terminalMenuLabels,
+} from './core/platform';
 import { closeConfirm, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
 import { appearanceClass, appearanceMode, sidebarOpen, useEffectiveScheme } from './core/settings';
 import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
 import { useStore } from './core/store';
 import { startSync, syncUnavailableReason } from './core/sync';
 import { resolveScheme, tabNeedsEdge, terminalAppearance, terminalBgImage, toXtermTheme } from './core/terminal-appearance';
-import type { SshBackend } from './types';
+import type { AuthConfig, SshBackend } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
 const FloatingEditor = lazy(() => import('./components/editor/FloatingEditor'));
@@ -71,6 +83,12 @@ function contentColor(): string | undefined {
   const app = document.querySelector('.app');
   const value = app ? getComputedStyle(app).getPropertyValue('--content').trim() : '';
   return /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
+}
+
+/** 按连接清单里的一条记录开会话的参数；远程桌面带上协议和远程桌面设置 */
+function sessionOptions(server: ServerRecord, auth: AuthConfig): OpenSessionOptions {
+  const base = { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth };
+  return server.proto === 'rdp' ? { ...base, proto: 'rdp', rdp: server.rdp } : base;
 }
 
 export interface AppProps {
@@ -125,6 +143,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   }, [backend]);
   useEffect(() => manager.applyLook(look), [manager, look]);
   useEffect(() => manager.setHostKeyPrompt((problem) => dialogs.hostKey(problem)), [manager, dialogs]);
+  useEffect(() => manager.setRdpCertPrompt((question) => dialogs.rdpCert(question)), [manager, dialogs]);
   useEffect(() => manager.setPasswordPrompt((target) => askServerPassword(target, backend.secrets, dialogs)), [manager, backend, dialogs]);
   useEffect(
     () => manager.setKeyboardInteractivePrompt((target, request, signal) => dialogs.keyboardInteractive({ where: describeTarget(target), request, signal })),
@@ -185,6 +204,70 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   // 信息页也带着所属的会话：状态栏、底部状态条照常显示这台服务器
   const session = active?.session ?? null;
   const monitor = manager.getMonitor(session?.id ?? null);
+  /** 选中的是远程桌面标签 */
+  const activeRdp = !!session && !active?.info && session.kind === 'rdp';
+
+  // 窗口全屏（远程桌面工具栏的「全屏」、⌃⌘F / F11）。全屏时选中远程桌面标签就只留画面，标签栏、状态栏、侧栏都收起
+  const [fullscreen, setFullscreen] = useState(false);
+  const fullscreenRef = useRef(false);
+  fullscreenRef.current = fullscreen;
+  useEffect(() => {
+    let alive = true;
+    void backend
+      .isFullscreen?.()
+      .then((on) => alive && setFullscreen(on))
+      .catch(() => {});
+    const off = backend.onFullscreenChange?.((on) => setFullscreen(on));
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, [backend]);
+  const toggleFullscreen = useMemo(
+    () => (backend.setFullscreen ? () => void backend.setFullscreen?.(!fullscreenRef.current).catch(() => {}) : null),
+    [backend],
+  );
+  const immersive = fullscreen && activeRdp;
+  /** 远程桌面标签右键菜单的「全屏」：先切到这个标签再全屏；已经全屏时退出 */
+  const toggleFullscreenOf = useMemo(
+    () =>
+      toggleFullscreen
+        ? (sessionId: string) => {
+            if (!fullscreenRef.current) manager.activate(sessionId);
+            toggleFullscreen();
+          }
+        : null,
+    [manager, toggleFullscreen],
+  );
+  /** 远程桌面标签右键菜单的「发送 Ctrl+Alt+Del」：切到这个标签再发，焦点回到画面 */
+  const sendCtrlAltDel = useCallback(
+    (sessionId: string) => {
+      manager.activate(sessionId);
+      manager.rdp(sessionId)?.sendCtrlAltDel();
+      manager.focus(sessionId);
+    },
+    [manager],
+  );
+  /**
+   * 远程桌面标签右键菜单的「以键盘方式输入剪贴板文字」：切到这个标签，读本机剪贴板，交给控制器逐字输入。
+   * 剪贴板读不到、没有文字、超过 1000 个字符时弹框说明（工具栏上的同一按钮在画面里提示）
+   */
+  const typeClipboard = useCallback(
+    async (sessionId: string) => {
+      const ctl = manager.rdp(sessionId);
+      if (!ctl) return;
+      manager.activate(sessionId);
+      const text = await readLocalClipboard(manager.clipboard);
+      let problem: string | null = '无法读取剪贴板';
+      if (text !== null) {
+        const err = ctl.typeText(text);
+        problem = err ? TYPE_TEXT_ERRORS[err] : null;
+      }
+      if (problem) await dialogs.alert('以键盘方式输入剪贴板文字', problem);
+      else manager.focus(sessionId);
+    },
+    [manager, dialogs],
+  );
 
   const [managerOpen, setManagerOpen] = useState(false);
   const [managerImport, setManagerImport] = useState(false);
@@ -198,6 +281,30 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   const savedServer = getServer(hosts, session?.serverId);
   const editableServer = savedServer && !savedServer.deletedAt ? savedServer : null;
 
+  // 左侧状态栏：远程桌面没有监控数据，切到远程桌面标签时收起，切回终端标签照用户的设置（sidebarOpen）。
+  // 在远程桌面标签上单击标签栏的开关可以临时展开，只对这个标签有效，不改用户的设置
+  const [rdpSidebarFor, setRdpSidebarFor] = useState<string | null>(null);
+  const sidebarShown = !immersive && (activeRdp ? rdpSidebarFor === activeId : sidebar);
+  const showSidebar = () => (activeRdp ? setRdpSidebarFor(activeId) : sidebarOpen.set(true));
+  const hideSidebar = () => (activeRdp ? setRdpSidebarFor(null) : sidebarOpen.set(false));
+
+  /** 远程桌面标签右键菜单「编辑连接…」：连接管理器里还有这条（没删除）时可用 */
+  const canEditConnection = useCallback(
+    (s: SessionInfo) => {
+      const server = getServer(hosts, s.serverId);
+      return !!server && !server.deletedAt;
+    },
+    [hosts],
+  );
+  const editConnectionOf = useCallback(
+    (sessionId: string) => {
+      const s = manager.getSnapshot().tabs.find((t) => !t.info && t.session?.id === sessionId)?.session;
+      const server = getServer(hostsStore.get(), s?.serverId);
+      if (server && !server.deletedAt) setEditing(server);
+    },
+    [manager],
+  );
+
   /** 连接一台服务器：凑齐认证信息，开一个会话标签（当前是新标签页则原地替换） */
   const connectServer = useCallback(
     async (server: ServerRecord) => {
@@ -205,10 +312,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       if (!auth) return;
       const snap = manager.getSnapshot();
       const current = snap.tabs.find((t) => t.id === snap.activeId);
-      manager.openSession(
-        { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth },
-        current && current.session === null ? current.id : null,
-      );
+      manager.openSession(sessionOptions(server, auth), current && current.session === null ? current.id : null);
       pushRecent(server.id);
       touchServerConnected(server.id);
     },
@@ -287,7 +391,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
       if (!auth) return;
       if (restart) manager.disconnect(s.id);
-      manager.reconnect(s.id, { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth });
+      manager.reconnect(s.id, sessionOptions(server, auth));
     },
     [backend, manager, dialogs, keyLibrary],
   );
@@ -364,7 +468,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       }
       const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
       if (!auth) return;
-      manager.duplicateSession(s.id, { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth });
+      manager.duplicateSession(s.id, sessionOptions(server, auth));
       pushRecent(server.id);
       touchServerConnected(server.id);
     },
@@ -401,10 +505,21 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         }
         return;
       }
+      const snap = manager.getSnapshot();
+      const current = snap.tabs.find((t) => t.id === snap.activeId);
+      /** 选中的是远程桌面：搜索、清空终端内容、复制会话这几个键交给 Windows（core/rdp/keys.ts） */
+      const onRdp = !!current?.session && !current.info && current.session.kind === 'rdp';
+      // 全屏：远程桌面标签上，或者已经全屏时（切到别的标签后也能退出）
+      if (isFullscreenKey(e) && toggleFullscreen && (onRdp || fullscreenRef.current)) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleFullscreen();
+        return;
+      }
       if (isClearTerminalKey(e)) {
         const { tabs, activeId } = manager.getSnapshot();
         const tab = tabs.find((t) => t.id === activeId);
-        if (tab?.session && !tab.info) {
+        if (tab?.session && !tab.info && !onRdp) {
           // 不再交给终端（xterm 不看 preventDefault）
           e.preventDefault();
           e.stopPropagation();
@@ -412,7 +527,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         }
         return;
       }
-      if (tabKey) {
+      if (tabKey && !(tabKey.kind === 'duplicate' && onRdp)) {
         // 不再交给终端：xterm 不看 preventDefault，Ctrl+3、Ctrl+Tab 这些会照样发给服务器
         e.preventDefault();
         e.stopPropagation();
@@ -445,7 +560,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       } else if (isAppShortcut(e, 'f')) {
         const { tabs, activeId } = manager.getSnapshot();
         const tab = tabs.find((t) => t.id === activeId);
-        if (activeId && tab?.session && !tab.info) {
+        if (activeId && tab?.session && !tab.info && !onRdp) {
           e.preventDefault();
           openFind(activeId);
         }
@@ -453,7 +568,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [manager, closeTab, openFind, openManager, duplicateSession, clearActiveTerminal]);
+  }, [manager, closeTab, openFind, openManager, duplicateSession, clearActiveTerminal, toggleFullscreen]);
 
   const menuItems: MenuItem[] = [
     { label: '连接管理器…', hint: shortcutLabel('o'), onSelect: () => openManager() },
@@ -461,7 +576,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     {
       label: '复制当前会话',
       hint: duplicateSessionLabel(),
-      disabled: !activeSessionTab,
+      // 远程桌面没有复制会话（同一个 Windows 账号再开一个连接会把前一个挤下线）
+      disabled: !activeSessionTab || activeRdp,
       onSelect: () => {
         if (activeSessionTab) void duplicateSession(activeSessionTab);
       },
@@ -470,8 +586,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     {
       label: '清空终端内容',
       hint: terminalMenuLabels().clear,
-      // 全屏程序（vim、htop 等）开着时不能清
-      disabled: !activeSessionTab || !!active?.session?.altScreen,
+      // 全屏程序（vim、htop 等）开着时不能清；远程桌面没有终端
+      disabled: !activeSessionTab || activeRdp || !!active?.session?.altScreen,
       onSelect: clearActiveTerminal,
     },
     { type: 'separator' },
@@ -515,37 +631,46 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   return (
     <RemoteEditContext.Provider value={remoteEdit}>
       <div className={`app ${appearanceClass(mode)}`} style={style}>
-        {sidebar && (
+        {sidebarShown && (
           <MonitorSidebar
-            session={session}
-            monitor={monitor}
-            onToggleSidebar={() => sidebarOpen.set(false)}
+            // 远程桌面没有监控数据，临时展开时按没有会话显示（系统信息、进程这些入口不可用）
+            session={activeRdp ? null : session}
+            monitor={activeRdp ? null : monitor}
+            onToggleSidebar={hideSidebar}
             onOpenInfo={(kind) => session && manager.openInfo(session.id, kind)}
             onOpenSync={openSync}
             leadingInset={windowButtonsInset}
           />
         )}
         <div className="app__main">
-          <TabBar
-            tabs={tabs}
-            activeId={activeId}
-            groups={groups}
-            onSelect={(id) => manager.activate(id)}
-            onClose={(id) => void closeTab(id)}
-            onCloseTabs={closeTabsFrom}
-            onDuplicate={(id) => void duplicateSession(id)}
-            onReconnect={(id) => {
-              const s = tabs.find((t) => !t.info && t.session?.id === id)?.session;
-              if (s) void reconnect(s, true);
-            }}
-            onStopAi={stopAi}
-            onToggleGroup={(id) => manager.toggleGroup(id)}
-            onNewTab={() => manager.openNewTab()}
-            onOpenManager={() => openManager()}
-            onShowSidebar={sidebar ? undefined : () => sidebarOpen.set(true)}
-            menuItems={menuItems}
-            leadingInset={sidebar ? undefined : windowButtonsInset}
-          />
+          {!immersive && (
+            <TabBar
+              tabs={tabs}
+              activeId={activeId}
+              groups={groups}
+              onSelect={(id) => manager.activate(id)}
+              onClose={(id) => void closeTab(id)}
+              onCloseTabs={closeTabsFrom}
+              onDuplicate={(id) => void duplicateSession(id)}
+              onReconnect={(id) => {
+                const s = tabs.find((t) => !t.info && t.session?.id === id)?.session;
+                if (s) void reconnect(s, true);
+              }}
+              onStopAi={stopAi}
+              onSendCtrlAltDel={sendCtrlAltDel}
+              onTypeClipboard={(id) => void typeClipboard(id)}
+              onEditConnection={editConnectionOf}
+              canEditConnection={canEditConnection}
+              onToggleFullscreen={toggleFullscreenOf}
+              fullscreen={fullscreen}
+              onToggleGroup={(id) => manager.toggleGroup(id)}
+              onNewTab={() => manager.openNewTab()}
+              onOpenManager={() => openManager()}
+              onShowSidebar={sidebarShown ? undefined : showSidebar}
+              menuItems={menuItems}
+              leadingInset={sidebarShown ? undefined : windowButtonsInset}
+            />
+          )}
           {active?.info && session ? (
             <InfoTabView
               key={active.id}
@@ -554,6 +679,16 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               session={session}
               monitor={monitor}
               onReconnect={() => void reconnect(session)}
+            />
+          ) : session && activeRdp ? (
+            <RdpView
+              key={session.id}
+              manager={manager}
+              session={session}
+              fullscreen={fullscreen}
+              onToggleFullscreen={toggleFullscreen}
+              onReconnect={() => void reconnect(session)}
+              onEditConnection={editableServer ? () => setEditing(editableServer) : null}
             />
           ) : session ? (
             <SessionView
@@ -574,7 +709,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           ) : (
             <NewTabPage onConnect={(s) => void connectServer(s)} onOpenManager={() => openManager()} />
           )}
-          <StatusBar session={session} monitor={monitor} onStopAi={stopAi} />
+          {!immersive && <StatusBar session={session} monitor={monitor} onStopAi={stopAi} />}
         </div>
         {managerOpen && (
           <ConnectionManager

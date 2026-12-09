@@ -2,7 +2,7 @@
 # 按改动范围跑检查。每步一行结果，失败时打印出错的部分，完整日志在 target/check-logs/（设了 CARGO_TARGET_DIR 就在它下面）。
 #
 #   scripts/check.sh ui        界面：守则检查、packages/ui 类型检查 + 单元测试、网页端和桌面端前端类型检查（约 3 秒）
-#   scripts/check.sh core      内核：守则检查、ssh-core 和 vault 的测试与 clippy、能不能编成 WASM、桌面端还能不能编过（增量约 30 秒）
+#   scripts/check.sh core      内核：守则检查、ssh-core、vault、rdp-core 的测试与 clippy、能不能编成 WASM、桌面端还能不能编过（增量约 30 秒）
 #   scripts/check.sh desktop   桌面端 Rust（Tauri 命令、会话、保险箱）：测试和 clippy（增量约 30 秒）
 #   scripts/check.sh web       网页端链路：重编 WASM 包；test-sshd 在跑的话再跑一遍无界面端到端测试（约 20 秒）
 #                              注意它会重写 crates/ssh-wasm/pkg，本文件夹开着的网页版会跟着刷新
@@ -82,10 +82,11 @@ for scope in "$@"; do
     core)
       real_server
       step "守则检查" scripts/check-guards.sh
-      step "内核测试" cargo test -p ssh-core -p vault
-      step "内核 clippy" clippy -p ssh-core -p vault
+      step "内核测试" cargo test -p ssh-core -p vault -p rdp-core
+      step "内核 clippy" clippy -p ssh-core -p vault -p rdp-core
       step "WASM 编译检查 ssh-wasm" cargo check -p ssh-wasm --target wasm32-unknown-unknown
       step "WASM 编译检查 vault" cargo check -p vault --target wasm32-unknown-unknown
+      step "WASM 编译检查 rdp-core" cargo check -p rdp-core --target wasm32-unknown-unknown
       step "桌面端编译检查" cargo check -p evershell-desktop --tests
       ;;
     desktop)

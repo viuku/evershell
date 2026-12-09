@@ -2,6 +2,7 @@ import { createContext, Fragment, useCallback, useContext, useMemo, useRef, useS
 import type { AiConfirmRequest } from '../../core/ai-channel';
 import { serverTextBlock } from '../../core/keyboard-interactive';
 import { hostKeyTypes, uniqueFingerprints, type AskableHostKeyProblem, type HostKeyDecision } from '../../core/known-hosts';
+import { rdpCertText, type RdpCertDecision, type RdpCertQuestion } from '../../core/rdp/controller';
 import type { KeyboardInteractiveRequest, LocalTextFile } from '../../types';
 import { CautionIcon } from './Icons';
 import { Modal } from './Modal';
@@ -86,6 +87,8 @@ interface DialogsApi {
   alert(title: string, message: string): Promise<void>;
   /** 主机密钥没通过校验时的“安全警告”，照 FinalShell：第一次连接给接受并保存 / 仅本次接受，密钥变了只给更新 */
   hostKey(problem: AskableHostKeyProblem): Promise<HostKeyDecision>;
+  /** 远程桌面证书没通过校验时的「安全警告」，同主机密钥：第一次连接给接受并保存 / 仅本次接受，证书变了只给更新 */
+  rdpCert(question: RdpCertQuestion): Promise<RdpCertDecision>;
   /** 二次验证：服务器问几项就几个输入框，返回每项的回答；取消、signal 中止返回 null。回答不保存 */
   keyboardInteractive(opts: KeyboardInteractiveOptions): Promise<string[] | null>;
   /** AI 接入的首次确认（docs/specs/ai-channel.md）：返回是否允许；signal 中止时弹框拿掉、算拒绝 */
@@ -100,6 +103,7 @@ type PendingBody =
   | { kind: 'key'; opts: KeyOptions; resolve(v: KeyResult | null): void }
   | { kind: 'alert'; title: string; message: string; resolve(): void }
   | { kind: 'hostKey'; problem: AskableHostKeyProblem; resolve(v: HostKeyDecision): void }
+  | { kind: 'rdpCert'; question: RdpCertQuestion; resolve(v: RdpCertDecision): void }
   | { kind: 'verify'; opts: KeyboardInteractiveOptions; resolve(v: string[] | null): void }
   | { kind: 'aiConfirm'; request: AiConfirmRequest; resolve(v: boolean): void };
 
@@ -141,6 +145,7 @@ export function DialogsProvider({
       askPrivateKey: (opts) => new Promise((resolve) => push({ kind: 'key', opts, resolve })),
       alert: (title, message) => new Promise((resolve) => push({ kind: 'alert', title, message, resolve })),
       hostKey: (problem) => new Promise((resolve) => push({ kind: 'hostKey', problem, resolve })),
+      rdpCert: (question) => new Promise((resolve) => push({ kind: 'rdpCert', question, resolve })),
       keyboardInteractive: (opts) =>
         new Promise((resolve) => {
           const { signal } = opts;
@@ -193,6 +198,7 @@ export function DialogsProvider({
       {current?.kind === 'key' && <KeyDialog key={current.id} pending={current} done={pop} pickFile={pickKeyFile} />}
       {current?.kind === 'alert' && <AlertDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'hostKey' && <HostKeyDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'rdpCert' && <RdpCertDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'verify' && <VerifyDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'aiConfirm' && <AiConfirmDialog key={current.id} pending={current} done={pop} />}
     </Ctx.Provider>
@@ -415,6 +421,52 @@ function HostKeyDialog({ pending, done }: { pending: Extract<Pending, { kind: 'h
                 仅本次接受
               </button>
             </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** 远程桌面证书的「安全警告」（设计稿 Cert）：样式、默认按钮同主机密钥，文字见 core/rdp/controller.ts 的 rdpCertText */
+function RdpCertDialog({ pending, done }: { pending: Extract<Pending, { kind: 'rdpCert' }>; done(): void }) {
+  const { question } = pending;
+  const finish = (decision: RdpCertDecision) => {
+    pending.resolve(decision);
+    done();
+  };
+  const text = rdpCertText(question);
+  const changed = question.check === 'changed';
+  return (
+    <Modal title={text.title} onClose={() => finish('cancel')} width={changed ? 520 : 460} tone="sheet">
+      <div className="dialog-body">
+        <div className="hostkey">
+          <CautionIcon className="hostkey__icon" danger={changed} />
+          <div className="hostkey__text">
+            {text.lines.map((line, i) => (
+              <p key={line} className={changed && i === 0 ? 'hostkey__alarm' : undefined}>
+                {line}
+              </p>
+            ))}
+            {question.subject && <p className="muted">证书颁发给：{question.subject}</p>}
+            <p>
+              {changed ? '新证书指纹：' : '证书指纹：'}
+              <span className="hostkey__fp">{question.fingerprint}</span>
+            </p>
+          </div>
+        </div>
+        {/* 默认按钮是「取消」：回车不会误放行 */}
+        <div className="dialog-actions">
+          {text.choices.map((c) =>
+            c.decision === 'cancel' ? (
+              <button key={c.decision} type="button" className="btn hostkey__default" data-autofocus onClick={() => finish('cancel')}>
+                {c.label}
+              </button>
+            ) : (
+              <button key={c.decision} type="button" className="btn" onClick={() => finish(c.decision)}>
+                {c.label}
+              </button>
+            ),
           )}
         </div>
       </div>

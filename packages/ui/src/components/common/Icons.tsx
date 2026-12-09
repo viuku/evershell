@@ -211,6 +211,24 @@ export function ServerIcon({ size = 16, fill = '#3A3A40', ...rest }: P & { fill?
   );
 }
 
+/** 远程桌面（显示器）实心图标，连接列表里和 ServerIcon 并列 */
+export function RemoteDesktopIcon({ size = 16, fill = '#3A3A40', ...rest }: P & { fill?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" {...rest}>
+      <rect x="2.5" y="3.5" width="19" height="13.5" rx="2.5" fill={fill} />
+      <path d="M8.5 20.5h7M12 17v3.5" fill="none" stroke={fill} strokeWidth={1.8} strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** 显示器线条图标：远程桌面标签上，颜色跟随 currentColor */
+export const MonitorIcon = (p: P) => (
+  <Svg strokeWidth={2} {...p}>
+    <rect x="2.5" y="3.5" width="19" height="13" rx="2" />
+    <path d="M8.5 20.5h7M12 16.5v4" />
+  </Svg>
+);
+
 export const FileIcon = (p: P) => (
   <Svg strokeWidth={1.6} {...p}>
     <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
@@ -300,5 +318,45 @@ export const MoreIcon = (p: P) => (
     <circle cx="5.5" cy="12" r="1.9" />
     <circle cx="12" cy="12" r="1.9" />
     <circle cx="18.5" cy="12" r="1.9" />
+  </Svg>
+);
+
+/** 键盘：远程桌面工具栏的「Ctrl+Alt+Del」「以键盘方式输入剪贴板文字」 */
+export const KeyboardIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="2.5" y="6" width="19" height="12" rx="2" />
+    <path d="M6 10h.01M9.33 10h.01M12.67 10h.01M16 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" />
+  </Svg>
+);
+
+/** 四个角往外：全屏 */
+export const FullscreenIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" />
+  </Svg>
+);
+
+/** 四个角往里：退出全屏 */
+export const ExitFullscreenIcon = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5" />
+  </Svg>
+);
+
+/** 图钉：钉住工具栏；filled 为真时实心（已钉住） */
+export function PinIcon({ filled = false, ...rest }: P & { filled?: boolean }) {
+  return (
+    <Svg {...rest}>
+      <path d="M9 3.5h6l-1 6 3.5 3.5h-11L10 9.5z" fill={filled ? 'currentColor' : 'none'} />
+      <path d="M12 13v7.5" />
+    </Svg>
+  );
+}
+
+/** 锁：远程桌面的连接已加密 */
+export const LockIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="5" y="10.5" width="14" height="10" rx="2" />
+    <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
   </Svg>
 );

@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { HostKeyInfo, SecretStore } from '../../types';
-import { applyHostKeyDecision, hostKeyTypes, KnownHostsStore, lineFor, uniqueFingerprints, withTrustOnce } from '../known-hosts';
+import {
+  applyHostKeyDecision,
+  hostKeyTypes,
+  KnownHostsStore,
+  lineFor,
+  rdpCertLine,
+  setRdpCert,
+  uniqueFingerprints,
+  withTrustOnce,
+} from '../known-hosts';
 
 function memorySecrets(): SecretStore & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -205,5 +214,58 @@ describe('applyHostKeyDecision', () => {
   it('取消就不连', async () => {
     const store = new KnownHostsStore(memorySecrets());
     expect(await applyHostKeyDecision(store, unknown, 'cancel')).toEqual({ retry: false });
+  });
+});
+
+describe('远程桌面证书记录', () => {
+  // 和 crates/rdp-core 的 known::line 测试用同一组值，两边写死同一个期望字符串
+  const FP = 'SHA256:q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJo';
+  const LINE = '[win-test.local]:3389 x-rdp-cert-sha256 q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJo 2027-06-09';
+
+  it('rdpCertLine 和 Rust 的 known::line 一字不差：主机名小写，指纹去掉 SHA256: 前缀', () => {
+    expect(rdpCertLine('Win-Test.local', 3389, FP, '2027-06-09')).toBe(LINE);
+  });
+
+  it('没有到期日时省掉最后一段；任何端口都写成 [host]:port', () => {
+    expect(rdpCertLine('Win-Test.local', 3389, FP, null)).toBe('[win-test.local]:3389 x-rdp-cert-sha256 q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJo');
+    expect(rdpCertLine('10.0.0.5', 22, 'SHA256:abc', '2027-01-01')).toBe('[10.0.0.5]:22 x-rdp-cert-sha256 abc 2027-01-01');
+  });
+
+  it('setRdpCert 删掉这台主机这个端口的旧证书行再追加；SSH 行、注释、别的主机和端口的证书行不动', () => {
+    const before = [
+      '# 从 OpenSSH 导入',
+      '[win-test.local]:3389 ssh-ed25519 AAAAkeyA',
+      '[win-test.local]:3389 x-rdp-cert-sha256 OLD1 2026-06-09',
+      'srv.example ssh-ed25519 AAAAkeyB',
+      '[Win-Test.LOCAL]:3389 x-rdp-cert-sha256 OLD2',
+      '[win-test.local]:3390 x-rdp-cert-sha256 OTHERPORT',
+      '[other.local]:3389 x-rdp-cert-sha256 OTHERHOST 2027-01-01',
+    ].join('\n');
+    expect(setRdpCert(`${before}\n`, 'WIN-TEST.local', 3389, LINE)).toBe(
+      [
+        '# 从 OpenSSH 导入',
+        '[win-test.local]:3389 ssh-ed25519 AAAAkeyA',
+        'srv.example ssh-ed25519 AAAAkeyB',
+        '[win-test.local]:3390 x-rdp-cert-sha256 OTHERPORT',
+        '[other.local]:3389 x-rdp-cert-sha256 OTHERHOST 2027-01-01',
+        LINE,
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('setRdpCert：空记录时只有新的一行；Windows 换行的旧行也认得出', () => {
+    expect(setRdpCert('', 'Win-Test.local', 3389, LINE)).toBe(`${LINE}\n`);
+    expect(setRdpCert('a ssh-ed25519 AAAAkeyA\r\n[win-test.local]:3389 x-rdp-cert-sha256 OLD 2026-06-09\r\n', 'win-test.local', 3389, LINE)).toBe(
+      `a ssh-ed25519 AAAAkeyA\r\n${LINE}\n`,
+    );
+  });
+
+  it('KnownHostsStore.saveRdpCert 经同一个队列写回保险箱', async () => {
+    const secrets = memorySecrets();
+    secrets.data.set('known_hosts', 'srv.example ssh-ed25519 AAAAkeyA\n[win-test.local]:3389 x-rdp-cert-sha256 OLD\n');
+    const store = new KnownHostsStore(secrets);
+    await store.saveRdpCert('win-test.local', 3389, LINE);
+    expect(await store.load()).toBe(`srv.example ssh-ed25519 AAAAkeyA\n${LINE}\n`);
   });
 });

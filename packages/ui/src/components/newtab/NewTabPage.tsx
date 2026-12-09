@@ -3,14 +3,14 @@ import { formatRelative } from '../../core/format';
 import { folderPath, getFolder, hostsStore, type ServerRecord } from '../../core/hosts-store';
 import { clearRecents, recentsStore } from '../../core/recents-store';
 import { useStore } from '../../core/store';
-import { ServerIcon } from '../common/Icons';
+import { RemoteDesktopIcon, ServerIcon } from '../common/Icons';
 
 interface Props {
   onConnect(server: ServerRecord): void;
   onOpenManager(): void;
 }
 
-/** 新标签页：快速连接最近用过的服务器 */
+/** 新标签页：快速连接最近用过的服务器；远程桌面连接用显示器图标 */
 export function NewTabPage({ onConnect, onOpenManager }: Props) {
   const recents = useStore(recentsStore);
   const hosts = useStore(hostsStore);
@@ -53,7 +53,7 @@ export function NewTabPage({ onConnect, onOpenManager }: Props) {
                 return (
                   <button key={server.id} type="button" className="grid-row quick__cols quick__row" onClick={() => onConnect(server)}>
                     <span className="quick__name">
-                      <ServerIcon size={16} />
+                      {server.proto === 'rdp' ? <RemoteDesktopIcon size={16} /> : <ServerIcon size={16} />}
                       <span className="ellipsis">{server.name}</span>
                     </span>
                     <span className="muted ellipsis">{path}</span>

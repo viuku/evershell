@@ -29,6 +29,7 @@ import { FakeShell, fakeShellFlavor } from './fake-shell';
 import { MockFs } from './mock-fs';
 import { basename, joinPath } from '../core/paths';
 import { createMockSyncPlatform, createPreviewSyncFetch, type MockVault } from './mock-sync';
+import { createMockRdp, seedMockRdpServers } from './mock-rdp';
 import { browserDownload } from '../core/browser-download';
 import { encodeUtf8 } from '../core/importers/text';
 
@@ -48,6 +49,7 @@ import { encodeUtf8 } from '../core/importers/text';
 // 导入窗口的一键导入：假装找到了 FinalShell 和 ~/.ssh/config，SecureCRT、PuTTY 没找到。
 // 云同步：内存里的假同步服务器，任何 https 地址都能注册；地址含 invite 要邀请码 evershell、含 closed 关闭注册、
 // 含 offline 连不上；预置账号 demo（同步密码 demo1234）里有数据，用来看登录时的合并。刷新页面后假服务器清空（mock-sync.ts）。
+// 远程桌面：一张假桌面，证书、断网、打字这些约定见 mock-rdp.ts。全屏只记状态、不真的让浏览器全屏（见 createMockFullscreen）。
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -722,11 +724,36 @@ function createMockAiChannel(): AiChannelPlatform {
   };
 }
 
+/**
+ * 假的全屏：只记状态、通知界面，界面据此按全屏的样子排版。不调浏览器的全屏：
+ * 浏览器要求用户亲手操作才能进全屏，自动截图时进不去
+ */
+function createMockFullscreen(): Pick<SshBackend, 'setFullscreen' | 'isFullscreen' | 'onFullscreenChange'> {
+  let on = false;
+  const listeners = new Set<(on: boolean) => void>();
+  return {
+    async setFullscreen(next: boolean) {
+      if (next === on) return;
+      on = next;
+      for (const cb of listeners) cb(on);
+    },
+    isFullscreen: async () => on,
+    onFullscreenChange(cb) {
+      listeners.add(cb);
+      return () => void listeners.delete(cb);
+    },
+  };
+}
+
 export function createMockBackend(): SshBackend {
   const fs = new MockFs();
   const secrets = new MockSecrets();
+  // 连接清单里预置三台远程桌面（mock-rdp.ts 的 MOCK_RDP_SERVERS）
+  seedMockRdpServers(secrets);
   return {
     secrets,
+    rdp: createMockRdp(),
+    ...createMockFullscreen(),
     aiChannel: createMockAiChannel(),
     sync: createMockSyncPlatform(secrets, { fetch: createPreviewSyncFetch(), deriveDelayMs: 300 }),
     async saveFile(name: string, data: Uint8Array): Promise<string> {

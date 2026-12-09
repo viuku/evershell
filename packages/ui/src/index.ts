@@ -1,8 +1,9 @@
 import { lazy } from 'react';
-export { HostKeyError } from './types';
+export { HostKeyError, RdpAuthError, RdpCertError } from './types';
 export type {
   AiWindowHost,
   AuthConfig,
+  ClipboardPlatform,
   ConnectOptions,
   CopyItem,
   DownloadDirResult,
@@ -20,6 +21,14 @@ export type {
   MonitorSnapshot,
   PermScope,
   PrivateKeyInfo,
+  RdpCertProblem,
+  RdpConnectOptions,
+  RdpExit,
+  RdpHandlers,
+  RdpInputEvent,
+  RdpPlatform,
+  RdpPointer,
+  RdpSession,
   RecordAad,
   SecretStore,
   ShellHandlers,

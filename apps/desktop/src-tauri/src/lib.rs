@@ -1,13 +1,20 @@
 //! 桌面端 Rust 侧：把 ssh-core 包成 Tauri 命令。
 //! 会话管理（`session`）和保险箱（`secrets`）不依赖 Tauri，可以单独测试。
 //! 云同步的加解密命令在 `sync`。AI 接入的本机通道在 `ai_channel`，转接模式（`EverShell mcp`）在 `mcp`。
+//! 远程桌面（会话管理和命令）在 `rdp`，协议在 crates/rdp-core；它和 Windows 共享剪贴板时读写本机剪贴板在 `clipboard`。
+//! 调试版（Mac）另有拖动实验 `lab`（标签拖成独立窗口的风险实验，用完删）。
 
 pub mod ai_channel;
 pub mod ai_files;
+mod clipboard;
 mod commands;
+// 拖动实验只在 Mac 的调试版里有，下面用到它的地方都带同样的 cfg（src/lab.rs，任务 11 删）
+#[cfg(all(debug_assertions, target_os = "macos"))]
+mod lab;
 mod local_file;
 mod local_import;
 pub mod mcp;
+pub mod rdp;
 pub mod secrets;
 pub mod session;
 mod sync;
@@ -22,6 +29,7 @@ pub fn run() {
     let context = tauri::generate_context!();
     tauri::Builder::default()
         .manage(session::SessionManager::new())
+        .manage(rdp::RdpManager::new())
         .manage(transfer::Uploads::default())
         .manage(transfer::Cancels::default())
         .manage(windows::EditorState::default())
@@ -34,6 +42,8 @@ pub fn run() {
             (windows::MANAGER, WindowEvent::CloseRequested { api, .. }) => {
                 windows::on_manager_close_requested(window, api);
             }
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            (label, WindowEvent::Moved(_)) if label.starts_with(lab::PROBE_PREFIX) => lab::on_moved(window),
             (label, WindowEvent::Destroyed) => windows::on_window_destroyed(window.app_handle(), label),
             _ => {}
         })
@@ -45,6 +55,8 @@ pub fn run() {
             // 转接模式不启动 Tauri，自己算应用数据目录找套接字，要和 Tauri 算的一样
             #[cfg(all(debug_assertions, unix))]
             debug_assert_eq!(ai_channel::app_data_dir(), app.path().app_data_dir().ok(), "AI 接入的应用数据目录和 Tauri 的不一致");
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::register(app)?;
             #[cfg(debug_assertions)]
             windows::open_from_env(app.handle());
             Ok(())
@@ -89,6 +101,16 @@ pub fn run() {
             commands::secret_set,
             commands::secret_set_if,
             commands::secret_remove,
+            clipboard::clipboard_read_text,
+            clipboard::clipboard_write_text,
+            rdp::rdp_connect,
+            rdp::rdp_connect_cancel,
+            rdp::rdp_input,
+            rdp::rdp_type_text,
+            rdp::rdp_resize,
+            rdp::rdp_clipboard,
+            rdp::rdp_ack,
+            rdp::rdp_close,
             sync::sync_device_name,
             sync::sync_derive,
             sync::sync_wrap_key,
@@ -113,6 +135,26 @@ pub fn run() {
             ai_channel::ai_channel_set_enabled,
             ai_channel::ai_reply,
             ai_channel::ai_helper_path,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_info,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_zone,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_log,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_coord,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_probe_open,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_probe_move,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_probe_stop,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_follow_start,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_follow_up,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_q3_arm,
         ])
         .build(context)
         .expect("Tauri 启动失败")

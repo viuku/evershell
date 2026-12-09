@@ -4,6 +4,7 @@ import { Terminal, type IDisposable, type ITheme } from '@xterm/xterm';
 import {
   HostKeyError,
   type AuthConfig,
+  type ClipboardPlatform,
   type ConnectOptions,
   type HostKeyProblem,
   type KeyboardInteractiveRequest,
@@ -26,7 +27,7 @@ import {
 } from './connect';
 import { AiShell } from './ai-shell';
 import { connectStatusStore, recordConnectFail, recordConnectOk, type ConnectStatusData } from './connect-status';
-import { getServer, hostsStore } from './hosts-store';
+import { getServer, hostsStore, type Protocol, type RdpOptions } from './hosts-store';
 import { cleanRequest } from './keyboard-interactive';
 import { FileBrowser } from './file-browser';
 import { preloadSubfolders } from './settings';
@@ -35,6 +36,8 @@ import { applyHostKeyDecision, KnownHostsStore, withTrustOnce, type AskableHostK
 import { hasOpenModal } from './modal-stack';
 import { AckBatcher } from './output-ack';
 import { normalizePath } from './paths';
+import { isMac } from './platform';
+import { RdpController, type RdpCertPrompt, type RdpTabState } from './rdp/controller';
 import { Store } from './store';
 import { clearTerminal, keepScrollbackOnClear } from './terminal-clear';
 
@@ -69,6 +72,13 @@ export interface SessionInfo {
   ai: { client: string } | null;
   /** 终端在备用屏幕上（vim、htop、less 这类全屏程序开着）：这时不能「清空终端内容」 */
   altScreen: boolean;
+  /**
+   * 终端会话（ssh）还是远程桌面（rdp，docs/specs/remote-desktop.md）。远程桌面没有终端、命令栏、文件区、监控、
+   * 信息页、复制会话、AI；它的 cols、rows 为 0，termType、encoding 为空串，exitCode 一直为 null
+   */
+  kind: 'ssh' | 'rdp';
+  /** 远程桌面的状态（core/rdp/controller.ts）；终端会话为 null */
+  rdp: RdpTabState | null;
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -111,7 +121,12 @@ export interface OpenSessionOptions {
   host: string;
   port: number;
   user: string;
+  /** 远程桌面只用密码（auth.type 为 password；密码为空时连接前先看保险箱、再弹密码框） */
   auth: AuthConfig;
+  /** rdp 开成远程桌面标签；不给就是 SSH */
+  proto?: Protocol;
+  /** 远程桌面设置。有 serverId 时每次连接按连接清单里的最新值，这里的只在记录里没有时用；都没有用默认值 */
+  rdp?: RdpOptions;
 }
 
 /** 状态栏用的监控数据：最新快照 + 最近若干次采样画图 */
@@ -252,6 +267,7 @@ const FIND_COLORS = {
 };
 
 export type { AskableHostKeyProblem, HostKeyDecision } from './known-hosts';
+export type { RdpCertDecision, RdpCertPrompt, RdpCertQuestion, RdpTabState } from './rdp/controller';
 /** 由界面提供：弹“安全警告”框，返回用户的决定 */
 export type HostKeyPrompt = (problem: AskableHostKeyProblem) => Promise<HostKeyDecision>;
 
@@ -269,6 +285,8 @@ const FONT_FAMILY = '"SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Liber
  */
 export class SessionManager {
   private readonly entries = new Map<string, Entry>();
+  /** 远程桌面标签：SessionInfo 和它的控制器。和 entries 分开放，终端的那些操作按 id 找不到它，自然不起作用 */
+  private readonly rdps = new Map<string, { info: SessionInfo; ctl: RdpController }>();
   private readonly listeners = new Set<() => void>();
   private snapshot: WorkspaceSnapshot = { tabs: [], activeId: null, groups: {} };
   private seq = 0;
@@ -278,21 +296,28 @@ export class SessionManager {
   private hostKeyPrompt: HostKeyPrompt = async () => 'cancel';
   private passwordPrompt: PasswordPrompt = async () => null;
   private keyboardInteractivePrompt: KeyboardInteractivePrompt = async () => null;
+  private rdpCertPrompt: RdpCertPrompt = async () => 'cancel';
   private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
   /** 每台保存过的服务器上次连得怎么样（core/connect-status.ts）；测试里换成内存里的 */
   private readonly connectStatus: Store<ConnectStatusData>;
   private readonly now: () => number;
+  /** 远程桌面按 Mac 的键盘处理；测试里指定 */
+  private readonly mac: boolean;
+  /** 远程桌面取屏幕缩放比例用；不给时控制器读 globalThis.devicePixelRatio，测试里指定 */
+  private readonly devicePixelRatio: (() => number) | undefined;
 
   constructor(
     private readonly backend: SshBackend,
     look: TerminalLook,
-    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number } = {},
+    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number; mac?: boolean; devicePixelRatio?: () => number } = {},
   ) {
     this.look = look;
     this.knownHosts = new KnownHostsStore(backend.secrets);
     this.connectStatus = deps.connectStatus ?? connectStatusStore;
     this.now = deps.now ?? Date.now;
+    this.mac = deps.mac ?? isMac;
+    this.devicePixelRatio = deps.devicePixelRatio;
   }
 
   /** 界面挂上确认框；没挂时一律当作不连 */
@@ -308,6 +333,11 @@ export class SessionManager {
   /** 界面挂上二次验证的输入框；没挂时服务器问验证码就当作取消 */
   setKeyboardInteractivePrompt(prompt: KeyboardInteractivePrompt): void {
     this.keyboardInteractivePrompt = prompt;
+  }
+
+  /** 界面挂上远程桌面的证书框；没挂时一律当作不连 */
+  setRdpCertPrompt(prompt: RdpCertPrompt): void {
+    this.rdpCertPrompt = prompt;
   }
 
   /** 界面挂上重连流程；没挂时照上次的设置重连 */
@@ -338,6 +368,8 @@ export class SessionManager {
    * ai 不为空时是 AI 标签页（core/ai-channel.ts 开的），连上后自动装提示符钩子
    */
   openSession(options: OpenSessionOptions, replaceTabId?: string | null, ai?: { client: string } | null): string {
+    // 远程桌面没有 AI 接入（core/ai-channel.ts 只列 SSH 服务器），ai 不看
+    if (options.proto === 'rdp') return this.openRdp(options, replaceTabId);
     const id = `s${++this.seq}`;
     const term = new Terminal({
       cursorBlink: true,
@@ -377,6 +409,8 @@ export class SessionManager {
       encoding: settings.encoding,
       ai: ai ? { client: ai.client } : null,
       altScreen: false,
+      kind: 'ssh',
+      rdp: null,
     };
     const entry: Entry = {
       info,
@@ -438,12 +472,70 @@ export class SessionManager {
         });
     });
 
-    const tab: TabInfo = { id, session: info, info: null };
+    this.placeTab(info, replaceTabId);
+    return id;
+  }
+
+  /** 新会话的标签：replaceTabId 指向一个“新标签页”时原地替换它，否则追加到末尾；并选中它 */
+  private placeTab(info: SessionInfo, replaceTabId?: string | null): void {
+    const tab: TabInfo = { id: info.id, session: info, info: null };
     const index = replaceTabId ? this.snapshot.tabs.findIndex((t) => t.id === replaceTabId && t.session === null) : -1;
     const tabs = index >= 0 ? this.snapshot.tabs.map((t, i) => (i === index ? tab : t)) : [...this.snapshot.tabs, tab];
-    this.snapshot = { ...this.snapshot, tabs, activeId: id };
+    this.snapshot = { ...this.snapshot, tabs, activeId: info.id };
     this.emit();
+  }
+
+  /** 远程桌面标签。视图第一次挂上时（manager.rdp(id).start）才开始连，那时才知道画面区域多大 */
+  private openRdp(options: OpenSessionOptions, replaceTabId?: string | null): string {
+    const id = `s${++this.seq}`;
+    const ctl = new RdpController(options, {
+      rdp: this.backend.rdp ?? null,
+      knownHosts: this.knownHosts,
+      secrets: this.backend.secrets,
+      info: () => this.rdps.get(id)?.info ?? info,
+      update: (patch) => this.update(id, patch),
+      askPassword: (target) => this.passwordPrompt(target),
+      askCert: (question) => this.rdpCertPrompt(question),
+      connectStatus: this.connectStatus,
+      now: this.now,
+      mac: this.mac,
+      devicePixelRatio: this.devicePixelRatio,
+    });
+    const info: SessionInfo = {
+      id,
+      serverId: options.serverId,
+      name: options.name,
+      host: options.host,
+      port: options.port,
+      user: options.user,
+      status: 'connecting',
+      fingerprint: null,
+      error: null,
+      exitCode: null,
+      cols: 0,
+      rows: 0,
+      cwd: null,
+      cancelled: false,
+      termType: '',
+      encoding: '',
+      ai: null,
+      altScreen: false,
+      kind: 'rdp',
+      rdp: ctl.tabState,
+    };
+    this.rdps.set(id, { info, ctl });
+    this.placeTab(info, replaceTabId);
     return id;
+  }
+
+  /** 远程桌面标签的控制器（components/rdp/ 用）；不是远程桌面标签、标签已关时返回 null */
+  rdp(id: string | null): RdpController | null {
+    return id ? (this.rdps.get(id)?.ctl ?? null) : null;
+  }
+
+  /** 本机剪贴板（SshBackend.clipboard），远程桌面的视图用；平台没有时为 null，视图改用浏览器接口 */
+  get clipboard(): ClipboardPlatform | null {
+    return this.backend.clipboard ?? null;
   }
 
   /**
@@ -524,6 +616,12 @@ export class SessionManager {
     if (!closing) return;
     const owner = closing.session ? this.entries.get(closing.session.id) : undefined;
     const entry = closing.info ? undefined : owner;
+    // 远程桌面标签：断开、停掉自动重连（它没有信息页）
+    const rdp = closing.session && !closing.info ? this.rdps.get(closing.session.id) : undefined;
+    if (rdp) {
+      rdp.ctl.dispose();
+      this.rdps.delete(rdp.info.id);
+    }
     if (entry) {
       // 等着的 AI 请求马上得到答复；要在 term.dispose 之前
       entry.ai?.dispose('用户已关闭该 AI 标签页');
@@ -586,13 +684,16 @@ export class SessionManager {
 
   focus(id: string): void {
     this.entries.get(id)?.term.focus();
+    this.rdps.get(id)?.ctl.focus();
   }
 
-  /** 选中的是会话标签（不是信息页）就把焦点放进它的终端；模态窗全部关掉后用 */
+  /** 选中的是会话标签（不是信息页）就把焦点放进它的终端（远程桌面是画面）；模态窗全部关掉后用 */
   focusActive(): void {
     const tab = this.snapshot.tabs.find((t) => t.id === this.snapshot.activeId);
-    const entry = tab && !tab.info && tab.session ? this.entries.get(tab.session.id) : undefined;
+    const sid = tab && !tab.info ? tab.session?.id : undefined;
+    const entry = sid ? this.entries.get(sid) : undefined;
     if (entry?.container.isConnected) entry.term.focus();
+    if (sid) this.rdps.get(sid)?.ctl.focus();
   }
 
   /** 命令栏输入框里还没发出去的命令，每个会话一份 */
@@ -782,9 +883,11 @@ export class SessionManager {
     return count;
   }
 
+  /** 连着的会话数，远程桌面也算（关窗口前的确认用） */
   connectedCount(): number {
     let n = 0;
     for (const e of this.entries.values()) if (e.info.status === 'connected') n++;
+    for (const r of this.rdps.values()) if (r.info.status === 'connected') n++;
     return n;
   }
 
@@ -793,8 +896,9 @@ export class SessionManager {
     return '';
   }
 
-  /** 主动断开：标签留着，终端里提示一行，之后可以重连 */
+  /** 主动断开：标签留着，终端里提示一行，之后可以重连。远程桌面还会放弃正在进行的连接、停掉自动重连 */
   disconnect(id: string): void {
+    this.rdps.get(id)?.ctl.disconnect();
     const entry = this.entries.get(id);
     const session = entry?.session;
     if (!entry || !session || entry.info.status !== 'connected') return;
@@ -866,9 +970,9 @@ export class SessionManager {
 
   /** 断开的会话走界面挂上的重连流程（和在终端里按回车键一样，按连接管理器里的最新设置） */
   requestReconnect(id: string): Promise<void> {
-    const entry = this.entries.get(id);
-    if (!entry) return Promise.resolve();
-    return Promise.resolve().then(() => this.reconnectRequest(entry.info));
+    const holder = this.entries.get(id) ?? this.rdps.get(id);
+    if (!holder) return Promise.resolve();
+    return Promise.resolve().then(() => this.reconnectRequest(holder.info));
   }
 
   /** 所有者的输入（终端里敲的、命令栏发的）：AI 标签页要经过状态机，它据此判断终端忙不忙 */
@@ -879,6 +983,8 @@ export class SessionManager {
 
   /** 重连。fresh 是连接管理器里的最新设置（用齿轮改过的这时生效），不给就照上次的连 */
   reconnect(id: string, fresh?: OpenSessionOptions): void {
+    // 远程桌面：不管 fresh 里的 proto，标签照旧是远程桌面
+    this.rdps.get(id)?.ctl.reconnect(fresh);
     const entry = this.entries.get(id);
     if (!entry || entry.info.status === 'connecting' || entry.info.status === 'connected') return;
     if (fresh) {
@@ -1111,7 +1217,7 @@ export class SessionManager {
   }
 
   private update(id: string, patch: Partial<SessionInfo>): void {
-    const entry = this.entries.get(id);
+    const entry = this.entries.get(id) ?? this.rdps.get(id);
     if (!entry) return;
     // 状态一变，“取消”就作废，除非这次就是取消
     const cancelled = patch.status !== undefined ? (patch.cancelled ?? false) : entry.info.cancelled;
@@ -1134,6 +1240,8 @@ export class SessionManager {
    * 原会话已经关掉时 fresh 照样能开，放在最后
    */
   duplicateSession(sessionId: string, fresh?: OpenSessionOptions): string | null {
+    // 远程桌面没有复制会话：同一个 Windows 账号开第二个连接会把第一个挤掉
+    if (this.rdps.has(sessionId) || fresh?.proto === 'rdp') return null;
     const options = fresh ?? this.entries.get(sessionId)?.options;
     if (!options) return null;
     const id = this.openSession(options);

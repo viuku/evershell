@@ -192,6 +192,8 @@ pub fn on_main_close_requested(app: &AppHandle, api: &CloseRequestApi) {
             let _ = w.destroy();
         }
     }
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    crate::lab::close_all(app);
 }
 
 /// 独立窗口没了：告诉主窗口，它攒着的消息、记着的文档都可以忘了
@@ -212,8 +214,17 @@ pub fn on_window_destroyed(app: &AppHandle, label: &str) {
 /// - `EVERSHELL_OPEN=manager`：启动 4 秒后（主窗口已经把它预先建好了）把连接管理器亮出来，也能看出预先建好的窗口是不是一亮就有内容
 /// - `EVERSHELL_OPEN=ai`：启动 4 秒后打开「AI 接入」窗口（不预先建，现建）
 /// - `EVERSHELL_OPEN=close`：启动 4 秒后像点了主窗口的关闭按钮一样，看“确定关闭窗口吗”
+/// - `EVERSHELL_OPEN=lab`：启动 4 秒后打开「拖动实验」窗口（Mac，src/lab.rs，标签拖成独立窗口的风险实验，用完删）
 #[cfg(debug_assertions)]
 pub fn open_from_env(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if std::env::var("EVERSHELL_OPEN").as_deref() == Ok(crate::lab::LAB) {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            crate::lab::open(&app);
+        });
+    }
     if std::env::var("EVERSHELL_OPEN").as_deref() == Ok("close") {
         let app = app.clone();
         std::thread::spawn(move || {

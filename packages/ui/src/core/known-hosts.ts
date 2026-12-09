@@ -22,6 +22,42 @@ export function lineFor(host: string, port: number, key: HostKeyInfo): string {
   return `${hostName(host, port)} ${key.openssh}`;
 }
 
+// ---------- 远程桌面证书 ----------
+// 和 SSH 的主机密钥记在同一份 known_hosts 里，用自己的一种行（docs/specs/remote-desktop.md「证书」）：
+//   [主机]:端口 x-rdp-cert-sha256 <指纹的 base64> <证书到期日>
+// SSH 的校验和 OpenSSH 都会跳过这种不认识的类型。校验在 Rust（crates/rdp-core 的 known::check）。
+
+/** 远程桌面证书行的类型名 */
+export const RDP_CERT_TYPE = 'x-rdp-cert-sha256';
+
+/** 只把 ASCII 字母转小写（Rust 那边要用 to_ascii_lowercase 对应）：非 ASCII 字符各语言的小写规则不一定一样，原样留着两边才对得上 */
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/** 证书行开头的主机写法：不管端口是多少都写 [host]:port，主机名小写 */
+function rdpHostField(host: string, port: number): string {
+  return `[${asciiLower(host)}]:${port}`;
+}
+
+/**
+ * 新记一张远程桌面证书时加的那一行，和 Rust 的 known::line 一字不差。
+ * fingerprint 是 `SHA256:` 加无填充的 base64（同 SSH 指纹的写法），行里只写 base64；没有到期日时省掉最后一段
+ */
+export function rdpCertLine(host: string, port: number, fingerprint: string, notAfter: string | null): string {
+  const b64 = fingerprint.startsWith('SHA256:') ? fingerprint.slice('SHA256:'.length) : fingerprint;
+  const line = `${rdpHostField(host, port)} ${RDP_CERT_TYPE} ${b64}`;
+  return notAfter ? `${line} ${notAfter}` : line;
+}
+
+/** 删掉这台主机这个端口旧的远程桌面证书行，再追加 line；SSH 的行、注释、别的主机和端口原样不动 */
+export function setRdpCert(knownHosts: string, host: string, port: number, line: string): string {
+  const target = rdpHostField(host, port);
+  const kept = knownHosts.split('\n').filter((l) => {
+    const [name, type] = l.trim().split(/\s+/);
+    return !(type === RDP_CERT_TYPE && name !== undefined && asciiLower(name) === target);
+  });
+  return appendLine(kept.join('\n'), line);
+}
+
 /** 主机密钥没通过时用户的决定：trust 接受并保存、once 只接受本次、update 核实后换成新密钥、cancel 不连 */
 export type HostKeyDecision = 'trust' | 'once' | 'update' | 'cancel';
 /** 要问用户的情况；被吊销的密钥直接拒绝，不问 */
@@ -92,6 +128,11 @@ export class KnownHostsStore {
         lineFor(problem.host, problem.port, problem.key),
       ),
     );
+  }
+
+  /** 远程桌面证书「接受并保存」「已核实，更新证书」：换掉这台主机这个端口的旧证书行（line 由 rdpCertLine 生成） */
+  saveRdpCert(host: string, port: number, line: string): Promise<void> {
+    return this.modify((text) => setRdpCert(text, host, port, line));
   }
 
   /**

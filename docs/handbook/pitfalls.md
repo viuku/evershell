@@ -25,8 +25,9 @@
 ### 加密后端只能用 ring，不能用 aws-lc-rs（M0）
 
 - **症状**：编 wasm32 时 aws-lc-rs 编不过；或者 russh 报 `requires enabling either the ring or aws-lc-rs feature`。
-- **处理**：根目录 `Cargo.toml` 的 `[workspace.dependencies]` 里 russh 关掉默认特性、只开 `ring`，桌面端也用 ring，两边一致。
-- **加新依赖时**（rustls、reqwest、各种加密库）先确认它不会把 aws-lc-rs 拉进来：`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i aws-lc-rs`，报“找不到这个包”才是对的。
+- **处理**：根目录 `Cargo.toml` 的 `[workspace.dependencies]` 里 russh 关掉默认特性、只开 `ring`，桌面端也用 ring，两边一致。远程桌面的 rustls（`crates/rdp-core`）和 tokio-rustls（桌面端）同样关掉默认特性、只开 `ring`：tokio-rustls 的默认特性会开 `aws_lc_rs`。
+- **加新依赖时**（rustls、reqwest、各种加密库）先确认它不会把 aws-lc-rs 拉进来：`cargo tree -e normal,build --target all -i aws-lc-rs`，报“找不到这个包”或 `nothing to print` 才是对的。`scripts/check-guards.sh` 每次都查这张图。
+- **Cargo.lock 里有 aws-lc-rs，实际并不编译（2026-12-09）**：IronRDP 依赖的 sspi 0.23 默认特性是 `aws-lc-rs = ["rustls?/aws-lc-rs", …]`，这是“弱依赖特性”（`?`）：只在 rustls 本来就被启用时才打开它的 aws-lc-rs。我们没开 sspi 用到 rustls 的特性，所以 aws-lc-rs 不会编译；但 Cargo 生成 Cargo.lock 时不区分这种情况，照样把 aws-lc-rs、aws-lc-sys 写进去。所以别再 grep Cargo.lock 判断，要看 `cargo tree` 的实际编译图。测试专用的依赖（`-e dev`）不算在内：它们不进正式包，也不编 WASM。
 
 ### ring 编 WASM 要用 llvm-ar（M0）
 
@@ -37,6 +38,8 @@
 ### 随机数：getrandom 两个大版本都要打开浏览器后端（M0）
 
 ring 用 getrandom 0.2，russh 和 vault 用 0.3。wasm32 下 0.3 要开 `wasm_js` 特性，0.2 要开 `js` 特性（`crates/ssh-core/Cargo.toml` 里用 `getrandom_02` 这个别名引入）。新 crate 在 wasm32 下要用随机数，照抄这两行。
+
+**rustls 编 WASM 还要再开两个开关（2026-12-09）**：`crates/rdp-core` 用 rustls（ring 后端），IronRDP 和 rustls 间接用到 getrandom 0.2、0.3、0.4 三代，三代都要开上面那种浏览器开关；另外 ring 要开 `wasm32_unknown_unknown_js`（否则 rustls 签名、生成密钥时取不到系统随机数），rustls-pki-types 要开 `web`（rustls 有几处直接取当前时间，不开在浏览器里编不过）。这两个包本来就在依赖树里，只是在 `[target.'cfg(target_arch = "wasm32")'.dependencies]` 里给它们加特性，写法见 `crates/rdp-core/Cargo.toml`。
 
 ### russh 的定时器在浏览器里 panic（M0，vendor 补丁）
 
@@ -77,6 +80,27 @@ ring 用 getrandom 0.2，russh 和 vault 用 0.3。wasm32 下 0.3 要开 `wasm_j
 
 `RawSftpSession` 的后台任务退出后，请求只会报 “session closed”，没有公开的 `is_closed`。`Sftp::open` 给 channel 流包了一层（`sftp.rs` 的 `Watched`），读到结束、出错或者流被丢掉时记下，`Connection::sftp` 据此重新打开。
 
+### 远程桌面不用 ironrdp-tls：“接受任何证书”连握手签名都不验，还会写出会话密钥（2026-12-09）
+
+- **原因**：远程桌面服务器大多是自签名证书，只能用“记住指纹”的办法（和 SSH 的 known_hosts 一样），不能按证书机构验。ironrdp-tls 0.3 提供的“接受任何证书”模式（`NoCertificateVerification`）不光跳过证书链，`verify_tls12_signature` / `verify_tls13_signature` 也直接回“通过”：拿着服务器公开证书的冒充者不用私钥也能握手成功，事后比对指纹也发现不了。它建的 rustls 配置还设了 `KeyLogFile`，环境变量 `SSLKEYLOGFILE` 有值时会把会话密钥写进那个文件。
+- **处理**：`crates/rdp-core/src/tls.rs` 自己出 rustls 配置：证书链不验（由 rdp-core 在发出密码之前比对指纹），握手签名照常用 ring 验，不设 key_log。桌面端（`apps/desktop/src-tauri/src/rdp.rs`）用 tokio-rustls 接这份配置。`apps/desktop/src-tauri/tests/rdp.rs` 的冒充测试（出示记录过的证书、用另一把私钥签名）守着这一点，TLS 1.2 和 1.3 都测。
+- **以后**：换 TLS 库、升级 rustls 时重跑那条测试；别为了省事改回 ironrdp-tls。
+
+### rustls 0.23.48 把 ring 后端标成弃用（2026-12-09）
+
+- **症状**：编译时警告 `use of deprecated function rustls::crypto::ring::default_provider: no support for post-quantum algorithms`。
+- **原因**：rustls 0.23.48 起 ring 后端标了 `#[deprecated]`，理由是它没有抗量子的密钥交换（只有 aws-lc-rs 后端有）。功能照常，只是提示。
+- **处理**：我们只能用 ring（见上面「加密后端只能用 ring」），`crates/rdp-core/src/tls.rs` 和 `apps/desktop/src-tauri/tests/rdp.rs` 在用到的地方加 `#[allow(deprecated)]`。
+- **以后**：rustls 真删掉 ring 后端，或者 ring 不再维护时，要重新选加密后端（得能编 WASM）。到时也看一眼 SSH 那边：russh 同样用 ring。
+
+### macOS 上 sspi 会把 tokio 和 async-dnssd 带进 rdp-core（2026-12-09）
+
+`crates/rdp-core` 自己不调 tokio（运行时无关，由宿主驱动），但 `cargo tree -p rdp-core --target aarch64-apple-darwin -i tokio` 能看到 tokio：IronRDP 依赖的 sspi 在 macOS、iOS 上无条件依赖 async-dnssd（苹果的 DNS 服务发现，Kerberos 找域控用）和 tokio。WASM、Windows、Linux 上没有。对桌面端没影响（本来就用 tokio）；手机版开工时要留意 iOS 上多出来的这两个包。`scripts/check-guards.sh` 查的是 rdp-core 自己的代码，不受它影响。
+
+### IronRDP 的 Config、Credentials 一打印就是明文密码（2026-12-09）
+
+ironrdp-connector 0.12 的 `Config` 和 `Credentials` 都 `#[derive(Debug)]`，`{:?}` 打印出来带明文密码（智能卡的 PIN 也是）。`crates/rdp-core` 里只在建连接时用一下，不要拿它们去 `log::debug!("{config:?}")`、拼进报错，也别放进会被打印的结构体。我们自己的连接参数（rdp-core 的 `Options`、桌面端的 `RdpConnectOpts`）不实现 Debug。
+
 ### 浏览器的 WebSocket 不能跨线程（M0）
 
 russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。`crates/ssh-wasm` 中间放了一个内存管道，两头各一个任务搬数据。别想着把 WebSocket 直接塞给 russh。
@@ -102,6 +126,12 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **原因（按 WebKit 的已知问题推断，没在所有者的文件上确认）**：`<input type="file">` 选中的文件由 WKWebView 的网页进程去读。OneDrive、iCloud 里“仅在线”的文件本机只有占位，网页进程读不出内容（WebKit bug 191069、226090 是同一类问题），`file.text()` 失败。原来的代码没接住这个失败，所以看起来没反应。
 - **现在的处理**：桌面端选私钥改走 Rust：`apps/desktop/src-tauri/src/local_file.rs` 自己弹系统的选文件框（NSOpenPanel），再由应用进程读文件，系统会先把文件下载下来；前端接口是 `SshBackend.pickPrivateKeyFile`。网页端照旧用网页的选文件框，读失败时提示先把文件下载到本机。
 - **还没处理的**：上传文件（选文件框和拖进文件区都是）、导入别的软件的配置、终端背景图还走网页读文件，云盘里“仅在线”的文件一样会读不出来，要改时照这个办法。拖进文件区上传的读不出来时，文件区会提示「无法读取…，已跳过」，不会没反应。
+
+### 网页里读剪贴板，系统先弹「粘贴」小按钮（2026-12-09）
+
+- **症状**：网页调 `navigator.clipboard.readText()`，WKWebView 先在指针旁弹一个「粘贴」小按钮，单击后才读得到；不是用户操作引起的读取可能直接被拒绝。终端右键「粘贴」能接受（本来就是单击引起的），远程桌面每次回到画面都要读一次本机剪贴板，每次都弹就没法用。
+- **处理**：远程桌面的剪贴板走 `SshBackend.clipboard`，桌面端由 `apps/desktop/src-tauri/src/clipboard.rs` 在主线程上直接读写 NSPasteboard；前端在 `packages/ui/src/components/rdp/local-clipboard.ts`，没有这项的平台（网页端）才用浏览器接口。终端的复制粘贴还走网页接口。
+- **还要留意**：新版 macOS 的剪贴板隐私，应用不经用户操作读通用剪贴板时，系统可能弹窗询问（苹果文档：「询问」状态下每次读都问，用户可以在系统设置中改成始终允许；见 `NSPasteboard.accessBehavior`）。`clipboard.rs` 按剪贴板的变更计数（changeCount）只在内容变了时才真的去读，自己写进去的文字也记下，读回来不再问。截至 2026-12-09 还没在所有者的 Mac 上实际看过会不会弹、弹几次。
 
 ### 同步的 Tauri 命令没有 tokio 运行时，一 spawn 就整个应用闪退（2026-10-18）
 
@@ -260,6 +290,13 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **原因**：OpenSSH 9.8 起有 `PerSourcePenalties`：同一个来源地址“连上了却没尝试登录就断开”，每次记一笔，攒够了这个地址的新连接直接被拒。`apps/desktop/src-tauri/tests/session.rs` 每条测试都先探一次指纹（连上、拿到主机密钥就断开），正好是这种连接。sshd 的日志里能看到 `drop connection … penalty: connections without attempting authentication`（`grep -c "drop connection" target/test-sshd/sshd_plain.log`）。
 - **处理**：`scripts/test-sshd.sh` 生成的配置里加了 `PerSourcePenalties no`（老版本不认这个选项，脚本先试一下，不认就不加），顺手把 `MaxStartups` 调到 200。改了配置要 `scripts/test-sshd.sh stop` 再 `start` 才生效。
 - **对产品的提醒**：所有者的服务器如果是新版 OpenSSH，EverShell 连上后在主机密钥确认框里点「取消」、或者短时间里反复连接又不登录，同样会被记一笔。真被拒时报的就是「服务器在发送 SSH 标识前关闭了连接」或「协商加密方式时连接被服务器重置」，等一会儿（默认按次累加，上限几分钟到几小时）再连。
+
+### 远程桌面测试不能用 ironrdp-server（2026-12-09）
+
+- **症状**：在 dev-dependencies 里加 `ironrdp-server`，`cargo` 报 `failed to select a version for picky`。
+- **原因**：ironrdp-server 最新的 0.13.0 还依赖旧一批的 IronRDP（ironrdp-acceptor 0.10 → ironrdp-connector 0.10），它钉死 `picky = "=7.0.0-rc.25"`；我们用的 ironrdp-connector 0.12 钉死 `=7.0.0-rc.26`。预发布版本钉死后 Cargo 不会挑一个两边都满足的，解不出来。
+- **处理**：`apps/desktop/src-tauri/tests/rdp.rs` 用同一批的 ironrdp-acceptor 0.12（服务端的协商、CredSSP、能力交换状态机）自己搭测试服务器，连上之后发位图、收键盘、发断开原因这几样自己写。顺带的好处：TLS 也是测试自己做的，能数出证书没通过时服务器在 TLS 之后收到的字节数（必须是 0，即没有发出任何 CredSSP 数据）。
+- **以后**：ironrdp-server 出了依赖 connector 0.12 以后版本的新版，可以考虑换回去，测试服务器能少写一些。
 
 ### 本机测试服务器是 macOS
 
