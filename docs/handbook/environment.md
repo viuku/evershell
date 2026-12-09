@@ -8,7 +8,16 @@
 
 需要 Rust（装在 `~/.cargo/bin`，带 `wasm32-unknown-unknown` 目标和 `llvm-tools` 组件）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node.js 22 以上、Xcode 命令行工具。
 
-**新 worktree、新克隆第一次开工先跑 `scripts/setup.sh`**：它逐项检查工具链，缺什么告诉你怎么装，再补装 node_modules、编网页端的 WASM 包（没有它网页版连 `?mock` 也打不开）、装中转服务 `services/relay-node` 的依赖（网页端到端测试要用）。已经装好的会跳过，重复跑没关系。新 worktree 第一次编 Rust 要几分钟，因为编译目录不共用。
+**新 worktree、新克隆第一次开工先跑 `scripts/setup.sh`**：它逐项检查工具链，缺什么告诉你怎么装，再补装 node_modules、编网页端的 WASM 包（没有它网页版连 `?mock` 也打不开）、装中转服务 `services/relay-node` 的依赖（网页端到端测试要用）。已经装好的会跳过，重复跑没关系。新 worktree 第一次编 Rust 要几分钟，因为编译中间文件不共用（它们在移动硬盘上，见下一小节）。
+
+### 编译中间文件在移动硬盘上（2026-12-05）
+
+所有者的 Mac 内置硬盘只有 512G，Rust 的编译中间文件占得太多，所以在全局配置 `~/.cargo/config.toml` 里设了 `build.build-dir = "/Volumes/DATA/AppData/Rust/cargo-build/{workspace-path-hash}"`（所有者 2026-12-05 定，对这台 Mac 上所有 Rust 项目生效）。
+
+- **`target/` 里只剩最终产物**（可执行文件、`bundle/`、WASM 包）和脚本的日志；`deps/`、`build/`、`incremental/` 这些中间文件在移动硬盘「DATA」上。主文件夹和每个 worktree 按路径各占一个子目录，互不共用。
+- **硬盘没插时编不了**，报 ``failed to create directory `/Volumes/DATA/…` ``、`Permission denied`。先请所有者插上硬盘；确实要在没硬盘时编，命令前加 `CARGO_BUILD_BUILD_DIR=target`（中间文件回到内置硬盘，用完删掉）。
+- **腾空间**：worktree 删掉后，它在移动硬盘上的那份不会跟着删。所有者要腾空间时，确认没有 `cargo` 在跑，整个删掉 `/Volumes/DATA/AppData/Rust/cargo-build` 即可，下次编译会重建。
+- 只对这台 Mac 生效；别的机器、CI 不受影响，仓库里的脚本不用改。
 
 ### cargo: command not found
 

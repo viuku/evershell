@@ -10,7 +10,7 @@
 
 1. **看 `git status`。** main 上常有所有者攒着没提交的改动，不一定是有会话正在改。要判断是否有别的会话在这个文件夹里干活，看三样：最近有没有文件在变（`find packages apps crates -mmin -30 -type f -not -path '*/node_modules/*'`）；有没有不是你开的进程（`ps -o lstart,command -p <进程号>`，比你的会话开得早的就不是你的）；App 给你的“关联会话”提示。
 2. **选地方：**
-   - **自己的 worktree（首选，并行干活时必须）。** 有自己的分支、编译目录，不会踩别人。用 EnterWorktree 工具建（会放在 `.claude/worktrees/` 下），或者所有者在 App 里开会话时就选了 worktree。用完删不删由所有者定。每个 worktree 的编译目录大约 5～8G（2026-10-20 量）；所有者要腾空间时，归档会话并不会删 worktree，App 会把它留作新会话的备用目录，编译目录也还在，要腾空间得再删掉它里面的 `target/`（先确认没有 `cargo` 在跑）。注意 worktree 只带**已提交**的文件：要用的代码、脚本、规范还没提交的话，worktree 里没有，这时先停下来问所有者要不要先提交。
+   - **自己的 worktree（首选，并行干活时必须）。** 有自己的分支、编译目录，不会踩别人。用 EnterWorktree 工具建（会放在 `.claude/worktrees/` 下），或者所有者在 App 里开会话时就选了 worktree。用完删不删由所有者定。每个 worktree 的编译中间文件大约 5～8G（2026-10-20 量），2026-12-05 起放在移动硬盘上，不占内置硬盘（见 [environment.md](environment.md#编译中间文件在移动硬盘上2026-12-05)）；归档会话并不会删 worktree，App 会把它留作新会话的备用目录，移动硬盘上的那份也还在，要腾空间照那一节的办法删。注意 worktree 只带**已提交**的文件：要用的代码、脚本、规范还没提交的话，worktree 里没有，这时先停下来问所有者要不要先提交。
    - **共享的主文件夹。** 只在所有者让你在这里干、或者 worktree 用不了时。规矩见下一节。
 3. 新 worktree 第一次开工先跑 `scripts/setup.sh`（见 [environment.md](environment.md#工具链)）。
 
@@ -21,7 +21,7 @@
 - **不动别人的改动**：不回退、不格式化、不“顺手修”别人的文件。你要改的文件里已经有别人的改动时，照样改你的部分，但不要提交，在回复里列出你改了哪几处。
 - **不关、不重启别人开的东西**：网页版的开发服务器、调试版窗口、所有者正在用的 EverShell、测试用的 sshd。开工前就在跑的都不是你的。
 - **网页预览复用现成的**：先跑 `scripts/web-preview.sh`，它会告诉你本文件夹有没有在跑的网页版、该用哪个地址（见 [quality.md](quality.md#a-网页版-mock界面改动的主力)）。
-- **编译目录会互相等锁**（`Blocking waiting for file lock`）。只是跑检查时可以 `CARGO_TARGET_DIR=<你的 scratchpad>/target scripts/check.sh …` 错开，第一次要全量编译，约 1~2 分钟。
+- **编译目录会互相等锁**（`Blocking waiting for file lock`）。只是跑检查时可以 `CARGO_BUILD_BUILD_DIR=<你的 scratchpad>/build CARGO_TARGET_DIR=<你的 scratchpad>/target scripts/check.sh …` 错开，第一次要全量编译，约 1~2 分钟，用完删掉。两个变量都要设：2026-12-05 起中间文件由全局配置指到移动硬盘，只设 `CARGO_TARGET_DIR` 时中间文件还是同一处，照样等锁。
 - **检查失败先看是不是你的问题**：失败的文件你没改过，就是别人没写完的半成品，记下来告诉所有者，别去修。
 - **小心“间接”重启别人的东西**：别的会话开着 `tauri dev` 时，你改 Rust 代码会让它重编、重启（改内核前先 `lsof -nP -iTCP:1420 -sTCP:LISTEN` 看有没有人开着，原因见 [pitfalls.md](pitfalls.md#tauri-dev-会自动重编重启)）；`scripts/check.sh web` 会重写 WASM 包，本文件夹开着的网页版会刷新。有人在用就先打招呼。
 
