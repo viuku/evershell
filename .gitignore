@@ -12,5 +12,7 @@ crates/ssh-wasm/pkg/*
 .dev.vars
 # 本机个人配置和环境变量
 .claude/settings.local.json
+# Claude 会话的 worktree（EnterWorktree 建在这里）
+.claude/worktrees/
 .env
 .env.*
