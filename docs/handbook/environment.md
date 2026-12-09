@@ -6,7 +6,7 @@
 
 ## 工具链
 
-需要 Rust（装在 `~/.cargo/bin`，带 `wasm32-unknown-unknown` 目标和 `llvm-tools` 组件）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node.js 22 以上（同步服务 `services/sync` 直接运行 `.ts`，要 22.18 以上，见它 `package.json` 的 `engines`）、Xcode 命令行工具。仓库没有固定 Rust 版本（没有 `rust-toolchain` 文件），用 rustup 的 stable。
+需要 Rust（装在 `~/.cargo/bin`，带 `wasm32-unknown-unknown` 目标和 `llvm-tools` 组件）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node.js 22 以上（同步服务 `services/sync` 直接运行 `.ts`，要 22.18 以上，见它 `package.json` 的 `engines`）、Xcode 命令行工具（它的 clang 要能编 wasm32，太旧时见 [pitfalls.md](pitfalls.md#apple-clang-太旧编不了-wasm322026-12-09)）。仓库没有固定 Rust 版本（没有 `rust-toolchain` 文件），用 rustup 的 stable。
 
 **新 worktree、新克隆第一次开工先跑 `scripts/setup.sh`**：它逐项检查工具链，缺什么告诉你怎么装，再补装 node_modules、编网页端的 WASM 包（没有它网页版连 `?mock` 也打不开）、装中转服务 `services/relay-node` 的依赖（网页端到端测试要用）。已经装好的会跳过，重复跑没关系。新 worktree 第一次编 Rust 要几分钟，因为编译中间文件不共用（它们在移动硬盘上，见下一小节）。
 

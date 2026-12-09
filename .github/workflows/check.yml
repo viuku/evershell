@@ -119,6 +119,21 @@ jobs:
           npm ci --prefix services/relay-node --no-audit --no-fund
           npm ci --prefix services/sync --no-audit --no-fund
 
+      # ring 的 C 代码要编成 wasm32。macos-26 默认的 Xcode 26.6 带的 clang 不支持这个目标（2026-12-09），
+      # 这时改用机器上装好的 Homebrew LLVM，挑版本号最大的（见 docs/handbook/pitfalls.md）
+      - name: 编 WASM 用的 C 编译器
+        run: |
+          if printf 'int x;\n' | clang --target=wasm32-unknown-unknown -x c -c -o /dev/null - 2>/dev/null; then
+            echo "系统 clang 能编 wasm32"
+            exit 0
+          fi
+          llvm=$(ls -d "$(brew --prefix)"/opt/llvm@* 2>/dev/null | sort -t@ -k2 -n | tail -1)
+          [ -n "$llvm" ] || llvm="$(brew --prefix)/opt/llvm"
+          cc="$llvm/bin/clang"
+          printf 'int x;\n' | "$cc" --target=wasm32-unknown-unknown -x c -c -o /dev/null -
+          echo "CC_wasm32_unknown_unknown=$cc" >> "$GITHUB_ENV"
+          "$cc" --version | head -1
+
       # 顺便验证新克隆照 setup.sh 能把环境搭起来；npm 依赖上一步已经装好，这里主要是编网页端的 WASM 包
       - name: scripts/setup.sh
         run: scripts/setup.sh

@@ -34,6 +34,12 @@
 - **原因**：macOS 自带的 `ar` 不认 WASM 目标文件。
 - **处理**：`.cargo/config.toml` 的 `AR_wasm32_unknown_unknown` 指向 `scripts/llvm-ar`，它调 rustup 的 llvm-tools（`rustup component add llvm-tools`）。这个包装脚本是 sh 写的，以后 Windows 开发机要另配。
 
+### Apple clang 太旧编不了 wasm32（2026-12-09）
+
+- **症状**：编网页端 WASM 包时 ring 报 `No available targets are compatible with triple "wasm32-unknown-unknown"`。
+- **原因**：ring 有 C 代码，cc-rs 默认用 `clang` 编成 wasm32，较旧的 Apple clang 不带这个目标。2026-12-09 GitHub 的 `macos-26` 机器默认的 Xcode 26.6 就编不了；所有者 Mac 上的 Xcode 27.2（Apple clang 21）可以。
+- **处理**：装 Homebrew 的 LLVM，设 `CC_wasm32_unknown_unknown` 指向它的 clang。`scripts/setup.sh` 会先查这一项；CI 里有一步自动改用机器上装好的 Homebrew LLVM（`.github/workflows/check.yml`「编 WASM 用的 C 编译器」）。
+
 ### 随机数：getrandom 每个大版本都要打开浏览器后端（M0）
 
 wasm32 下 getrandom 不开浏览器后端就编不过。2026-12-09 的情况：ring 用 0.2，要开 `js` 特性（`crates/ssh-core/Cargo.toml` 里用 `getrandom_02` 这个别名引入）；vault 和 ssh-core 自己写了 0.3，开 `wasm_js` 特性；russh 0.64 用 0.4，它自己的 `Cargo.toml` 已经开了 `wasm_js`，不用我们管。新 crate 在 wasm32 下要用随机数，先查它拉进来的是哪个大版本（`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i getrandom@0.4`，大版本号换着查；`Cargo.lock` 里能看到有哪几个版本），再照抄对应的那行。

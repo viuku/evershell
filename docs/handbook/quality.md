@@ -117,7 +117,7 @@ AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩
 
 | 任务 | 机器 | 做什么 | 大约多久（2026-12-09 估计，跑过几次后按实际改） |
 |---|---|---|---|
-| `check.sh all（macOS）` | `macos-26`（Apple 芯片） | 装 Rust stable（带 WASM 目标、llvm-tools、clippy）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node 26；`npm ci` 装根目录、`services/relay-node`、`services/sync` 的依赖；`scripts/setup.sh`；`scripts/test-sshd.sh start`；`scripts/check.sh all` | 没缓存约 25 分钟，有缓存约 10 分钟；超过 60 分钟算失败 |
+| `check.sh all（macOS）` | `macos-26`（Apple 芯片） | 装 Rust stable（带 WASM 目标、llvm-tools、clippy）、和 `Cargo.lock` 同版本的 wasm-bindgen-cli、Node 26；`npm ci` 装根目录、`services/relay-node`、`services/sync` 的依赖；系统 clang 编不了 wasm32 时改用 Homebrew LLVM；`scripts/setup.sh`；`scripts/test-sshd.sh start`；`scripts/check.sh all` | 没缓存约 25 分钟，有缓存约 10 分钟；超过 60 分钟算失败 |
 | `cargo-deny（安全公告、协议、来源）` | `ubuntu-latest` | `scripts/check-deny.sh`，分「安全公告」和「协议、来源、禁用的包」两步，前一步失败后一步照跑 | 1～2 分钟；第一次要先编 cargo-deny，多 5 分钟左右 |
 
 **CI 上不跑的**，以及原因：
