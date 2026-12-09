@@ -27,6 +27,7 @@
    - 主机含 `otp`：认证通过后弹「二次验证」框，验证码 `123456`，填别的报「验证信息不正确」；含 `otp2` 时一次问两项（账号随便填、验证码），看多个输入框的排法。如 `nopass-otp.local`。
    - 主机含 `keypass`、认证方式选「公钥」（私钥库里导入一段随便的 `-----BEGIN OPENSSH PRIVATE KEY-----` 文字，名称要填）：私钥之后弹密码框要密码，填 `wrong` 报密码不对，勾「记住密码」后重连不再问。和 `otp` 一起用（如 `keypass-otp.local`）看私钥 + 密码 + 验证码三步。
    - 密码留空时只有主机含 `nopass` 能直接连上（模拟不要密码的服务器）；其他主机先报认证失败，再弹框要密码。
+   - 远程桌面（2026-12-10）：连接列表里预置了三台假的远程桌面（win-test、win-changed、win-drop，密码已存好），也可以在「新建连接」按钮的下拉里选「远程桌面连接」新建。第一次连照样先弹证书确认；主机含 `changed` 看「证书已改变」，含 `drop` 连上 5 秒后像断网一样断开，看自动重连；含 `fail` 连不上；密码填 `wrong` 认证失败。完整约定在 `packages/ui/src/mock/mock-rdp.ts` 开头的注释。
    - 云同步（左上角「同步状态」）：假同步服务器只在内存里，刷新页面就没了（之后状态是「需重新登录」，点「退出同步」重来）。每个地址都预置了账号 `demo`、同步密码 `demo1234`，登录能看到合并结果；地址含 `invite` 时注册要邀请码 `evershell`，含 `closed` 时不开放注册，含 `offline` 时连不上。
 
    连接列表存在浏览器里，下次还在（5173 和 5174 各存各的）。
@@ -65,6 +66,7 @@
 - `--noisy`：SFTP 启动前打印一行字，复现“登录脚本有输出”的服务器。
 - **开工前就在跑的 test-sshd 不是你的，用完别 stop**；自己开的用完 `scripts/test-sshd.sh stop`，不停也行。
 - 测试服务器是 macOS 自带的 sshd，测不了 Linux 专属的东西（见 E）。
+- **远程桌面不用 test-sshd**（2026-12-10）：`apps/desktop/src-tauri/tests/rdp.rs` 自己在 127.0.0.1 的随机端口起一个假 RDP 服务器（用 `ironrdp-acceptor` 搭的，有 NLA），`check.sh desktop` 每次都跑，不会被跳过。它不测剪贴板、声音、远程指针、调分辨率（这些的数据处理由 `crates/rdp-core` 的单元测试管），真机上的表现见 E。只跑它：`cargo test -p evershell-desktop --test rdp`。
 
 ## D. 网页链路
 
@@ -82,6 +84,7 @@
 
 - 原生窗口里的交互：拖动窗口、菜单、快捷键、钥匙串弹框。
 - 连他自己的 Linux 服务器：监控数据（读 `/proc`）、密码登录、二次验证、他服务器上的登录脚本。
+- 连他家里那台 Windows 测远程桌面（连之前先问他）：画面、鼠标、打字、⌘C 和 ⌘V、调窗口大小、声音、断网重连、证书首次确认和变更。Windows 密码由他自己输入。
 - 细微的视觉问题：请他截图，不要自己操作电脑去看。
 - 改了终端显示相关的代码：照下面「性能预算」最后一条试刷屏和大文件。
 
@@ -94,6 +97,8 @@
 | 数据格式升级 | 每个旧版本留一份样例，测迁移（规则见 [data.md](data.md#格式版本和迁移)） | 和格式代码放一起 |
 | SSH 协议行为 | 连 test-sshd 的测试（真的 OpenSSH） | `crates/ssh-core/tests/real_server.rs`、`apps/desktop/src-tauri/tests` |
 | 异常服务器（不说话、超时、发怪数据） | 进程内的假服务器，想让它怎么坏就怎么坏 | `crates/ssh-core/tests/shell.rs` 的 `start_server` |
+| 远程桌面的协议数据（证书指纹和记录行、按键表、画面矩形、剪贴板、声音解码） | 单元测试 | `crates/rdp-core/src` 各文件里 |
+| 远程桌面的连接路径（证书在凭据之前、冒充者过不了 TLS、认证失败、取消） | 进程内的假 RDP 服务器 | `apps/desktop/src-tauri/tests/rdp.rs` |
 | 网页链路 | `scripts/e2e-web-ssh.mjs` | |
 | 修 bug | 能写就先写一个会失败的测试 | 跟着被测代码 |
 
@@ -103,7 +108,7 @@
 
 ## 守则的自动检查
 
-`scripts/check-guards.sh`（`check.sh ui`、`core` 和 `sync` 会跑）把能机械判断的规矩变成检查：`packages/ui` 不准 import Tauri、不准直接读写浏览器存储、组件里不准写死 ⌘、判断回车前要先用 `isImeKey` 判断输入法；`packages/ui/tsconfig.test.json` 必须清空 `exclude`；内核里不准直接起 tokio 或系统线程、不准直接用 `std::time::Instant` 或 `tokio::time`；同步服务管理后台的页面（`services/sync/src/admin/`）不准出现 `innerHTML`；同步服务只在 `limit.ts`、`node.ts` 里读取客户端 IP 的请求头；依赖里不准出现 aws-lc。
+`scripts/check-guards.sh`（`check.sh ui`、`core` 和 `sync` 会跑）把能机械判断的规矩变成检查：`packages/ui` 不准 import Tauri、不准直接读写浏览器存储、组件里不准写死 ⌘、判断回车前要先用 `isImeKey` 判断输入法；`packages/ui/tsconfig.test.json` 必须清空 `exclude`；内核（`crates/ssh-core`、`crates/vault`、`crates/ssh-wasm`、`crates/rdp-core`）里不准直接起 tokio 或系统线程、不准直接用 `std::time::Instant` 或 `tokio::time`；同步服务管理后台的页面（`services/sync/src/admin/`）不准出现 `innerHTML`；同步服务只在 `limit.ts`、`node.ts` 里读取客户端 IP 的请求头；实际编译的依赖里不准出现 aws-lc（远程桌面那次起改用 `cargo tree` 看所有平台的编译依赖图，不再 grep `Cargo.lock`，原因见 [pitfalls.md](pitfalls.md#加密后端只能用-ring不能用-aws-lc-rsm0)；所以这个脚本也要用到 cargo，`cargo tree` 跑不起来时算违反）。
 
 AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩能用 grep 判断的，都加进这个脚本**，照脚本里的样子写一条，违反时提示怎么改（调研附录 A 第 3.3 节，参照 Clash Verge Rev 的做法）。
 

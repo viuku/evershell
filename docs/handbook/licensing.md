@@ -24,6 +24,7 @@ EverShell 以 GPL-3.0-or-later 发布（[LICENSE](../../LICENSE)，2026-10-17 �
 **现状**（2026-12-09 查，Rust 约 600 个包，npm 几份 lock 合计约 420 个）：都在上面可以用的范围内。
 
 - Rust 绝大多数是 MIT / Apache-2.0（多数是二选一），另有 BSD-3-Clause、ISC、Zlib、Unicode-3.0、MPL-2.0（Tauri 带进来的 cssparser 等）。写着多个协议任选的，都有列表里的选项；只有 `target-lexicon` 一个包没有，它是 `Apache-2.0 WITH LLVM-exception`：Apache-2.0 加一条只放宽义务的例外，可以用；它只在 Linux 上编译时用到（GTK 的编译脚本）。
+- 远程桌面（2026-12-10）带进来约 100 个 Rust 包（`Cargo.lock` 里合计约 700 个），没有新加 npm 包，`scripts/check.sh deny` 通过。IronRDP 各子包（`ironrdp-*`）和同一家的 `sspi`、`picky` 都是 MIT OR Apache-2.0；rustls 是 Apache-2.0 OR ISC OR MIT，`tokio-rustls` 是 MIT OR Apache-2.0。顺带进来的多数也是 MIT / Apache-2.0，另有只写 Apache-2.0 的 `cryptoki`（sspi 的智能卡支持）、BSD-3-Clause 的 `x25519-dalek`、ISC 的 `rustls-webpki` 等，都在可以用的范围内。`Cargo.lock` 里还有 `aws-lc-rs`、`aws-lc-sys`，它们实际不编译、不进安装包（[pitfalls.md](pitfalls.md#加密后端只能用-ring不能用-aws-lc-rsm0)）。查法：`cargo metadata` 的输出里按包名找 `license`，或看 crates.io 页面。
 - npm 里进应用的（React、xterm.js、CodeMirror、`@tauri-apps/api`，同步服务的 hono，Node 中转的 ws）都是 MIT 或 Apache-2.0。MPL-2.0（lightningcss）、LGPL-3.0（wrangler 带的 sharp / libvips）、0BSD（tslib）只在开发、构建和部署工具里，不进发布包。
 
 ## 借来的代码
@@ -36,9 +37,13 @@ EverShell 以 GPL-3.0-or-later 发布（[LICENSE](../../LICENSE)，2026-10-17 �
 
 | 来源 | 协议 | 版权人 | 用在哪 | 日期 |
 |---|---|---|---|---|
-| （还没有） | | | | |
+| IronRDP（`ironrdp-viewer/src/keymap.rs`、网页端 `scancodes.ts` 的按键对应关系；对应发布版 ironrdp-input 0.9.0 的提交 `0bd400f9`） | MIT（MIT OR Apache-2.0 任选） | Devolutions Inc. | `crates/rdp-core/src/keymap.rs` | 2026-12-10 |
 
 **meatshell**（[参考项目](process.md#参考项目)）：`Cargo.toml` 和说明里写的是 MIT OR Apache-2.0，版权人写的是「meatshell contributors」，仓库里没有单独的协议文件（2026-11-30 查）。每次借之前再看一眼协议改了没有。
+
+**RustDesk**：AGPL-3.0，在上面「不能用」的范围里。做远程桌面时（2026-12-09）所有者让看了它的源码，只借了思路（断网自动重连、以键盘方式输入剪贴板文字、工具栏横条能左右拖、状态栏显示已加密，以及剪贴板防来回、松开 Alt 这类细节，规格里标了「借鉴 RustDesk」），没有抄代码。以后再参考它也只看做法，不复制代码。
+
+**IronRDP**：当依赖用，不是借来的代码。只有远程桌面的按键表（`crates/rdp-core/src/keymap.rs`）对照了 IronRDP `ironrdp-viewer` 的 `keymap.rs` 和网页端 `scancodes.ts` 的对应关系，表里是浏览器按键名到 PC/AT 扫描码的对应，扫描码是公开的标准值。扫描码虽是公开标准值，稳妥起见按借来的代码处理（2026-12-10）：文件开头写了来源，上表记了一行。对照时没记提交号，记的是我们钉的发布版对应的提交。
 
 ## 发二进制时的义务（对外发布前做）
 

@@ -11,7 +11,7 @@
 ```
 packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页端共用，以后手机版也用
    │  只通过 packages/ui/src/types.ts 的接口要平台能力（主入口 SshBackend）
-   ├─ apps/desktop/src/tauri-backend.ts ──invoke──▶ apps/desktop/src-tauri（Tauri 命令，薄包装）──▶ crates/ssh-core
+   ├─ apps/desktop/src/tauri-backend.ts ──invoke──▶ apps/desktop/src-tauri（Tauri 命令，薄包装）──▶ crates/ssh-core、crates/rdp-core
    ├─ apps/web/src/wasm-backend.ts ──▶ crates/ssh-wasm（WASM 包装）──▶ crates/ssh-core ──WebSocket──▶ services/relay-*
    └─ packages/ui/src/mock ── 假后端，网页版 ?mock 预览用
 ```
@@ -27,11 +27,22 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | `apps/desktop/src-tauri` | Tauri 外壳：命令、会话管理、保险箱存取、窗口配置，以及传输、同步、AI 接入在本机的那部分（`ls src` 看） | Rust |
 | `apps/web/src` | 网页端入口、WASM 后端、中转设置 | TS |
 | `crates/ssh-core` | SSH 内核：连接、认证、终端、监控采集、SFTP | Rust |
+| `crates/rdp-core` | 远程桌面（RDP）内核：包着 IronRDP，管连接流程、证书指纹、画面、键盘鼠标、剪贴板文字、声音；网络和 TLS 由宿主给（见下面「远程桌面」） | Rust |
 | `crates/vault` | 保险箱和云同步的加密 | Rust |
 | `crates/ssh-wasm` | 把内核包装成浏览器能调的类 | Rust |
 | `services/relay-node`、`services/relay-worker` | 网页端的中转，只搬字节 | JS / TS |
 | `services/sync` | 云同步服务（Hono，一套代码跑在 Workers + D1 或 Node + SQLite 上），只存密文；部署见 [sync-service.md](sync-service.md) | TS |
 | `vendor/russh` | 打了补丁的 russh（见 [pitfalls.md](pitfalls.md#russh-的定时器在浏览器里-panicm0vendor-补丁)） | Rust |
+
+### 远程桌面（RDP，2026-12-10）
+
+规格见 [remote-desktop.md](../specs/remote-desktop.md)，这里只写各层管什么。
+
+- **内核 `crates/rdp-core`**：RDP 协议用 Devolutions 开源的 IronRDP，从 crates.io 当依赖引入，不复制代码；只用它不碰网络的子包（连接状态机、连上后的收发、剪贴板、声音、调分辨率这些通道），用了哪些看 `crates/rdp-core/Cargo.toml`。IronRDP 只吃字节、吐字节，rdp-core 经 `ironrdp-async` 接到宿主给的任意字节流上，自己不开网络、不起后台任务、不计时，所以能编成 WASM（守跨平台守则第 2 条，`scripts/check.sh core` 有它的 WASM 编译检查）。TLS 也由宿主跑，rdp-core 只出一份 rustls 配置（`tls.rs`），加密后端只用 ring。连接流程在 `session.rs`：协商 → 宿主把流升级成 TLS → 比对证书指纹（`known.rs`）→ CredSSP（NLA，只用 NTLM）→ 能力交换，之后 `session::run` 收发。证书没通过时还没发出任何凭据，校验的做法和原因见 [security.md](security.md#已知缺口2026-10-18) 里远程桌面那几条。
+- **桌面端 `apps/desktop/src-tauri/src/rdp.rs`**：开 TCP（复用 `ssh_core::connect_tcp`），用 tokio-rustls 做 TLS（配置来自 rdp-core），经 `ironrdp-tokio` 把流交给 rdp-core；每个会话一个任务。Tauri 命令只做薄包装（`grep -n "pub.*fn rdp_" apps/desktop/src-tauri/src/rdp.rs` 现查），画面和声音按原始字节经 Channel 推给界面。`clipboard.rs` 读写系统剪贴板（Mac 是 NSPasteboard），不走网页接口（[pitfalls.md](pitfalls.md#网页里读剪贴板系统先弹粘贴小按钮2026-12-09)）。
+- **界面**：逻辑在 `packages/ui/src/core/rdp/`，入口是 `controller.ts`（一个标签一个控制器：取密码、连接、证书没通过时问用户、网络断开后自动重连、存一整幅画面供切回标签时补画），另有按键规则、剪贴板防来回、重连规则、工具栏横条位置；`components/rdp/` 只管显示（画布、工具栏、鼠标换算、播放声音的 AudioWorklet）。远程桌面标签和 SSH 标签一样由 `core/session-manager.ts` 管。
+- **平台接口**（`packages/ui/src/types.ts`）：`SshBackend.rdp?`（`RdpPlatform`，只有 `connect`，返回 `RdpSession`）、`SshBackend.clipboard?`（`ClipboardPlatform`，读写本机剪贴板的文字；没有这项的平台用浏览器接口）、全屏的 `setFullscreen?` / `isFullscreen?` / `onFullscreenChange?`。都是可选的：现在桌面端和假后端（`packages/ui/src/mock/mock-rdp.ts`）有 `rdp`，网页端没有，界面就不显示远程桌面的入口。网页版 M3 做，打算 TLS 也在浏览器里跑、中转照旧只搬字节（[remote-desktop.md](../specs/remote-desktop.md#网页版以后怎么接m3)）。
+- **以后 IronRDP 出新版怎么升级**：见下面[升级 IronRDP](#升级-ironrdp远程桌面)。
 
 ## 跨平台守则
 
@@ -49,7 +60,8 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 踩过坑才定下来的，改相关代码前先看：
 
 - **会用到 tokio 的 Tauri 命令必须是 `async fn`**，同步命令跑在主线程上，没有 tokio 运行时，一 spawn 整个应用闪退（[pitfalls.md](pitfalls.md#同步的-tauri-命令没有-tokio-运行时一-spawn-就整个应用闪退2026-10-18)）。
-- **内核里起后台任务、计时用 `crate::spawn`、`crate::now`、`crate::sleep`**，它们按平台转给 tokio 或浏览器；直接用 tokio、`std::time::Instant` 到浏览器里会出错（已自动检查，原因见 [pitfalls.md](pitfalls.md#内核里起后台任务计时都要走内核自己的函数)）。
+- **内核里起后台任务、计时用 `crate::spawn`、`crate::now`、`crate::sleep`**，它们按平台转给 tokio 或浏览器；直接用 tokio、`std::time::Instant` 到浏览器里会出错（已自动检查，原因见 [pitfalls.md](pitfalls.md#内核里起后台任务计时都要走内核自己的函数)）。`crates/rdp-core` 没有这几个函数：它根本不起任务、不计时，连接和会话循环都是交给宿主去跑的 future，自动检查同样查它。
+- **远程桌面**（2026-12-10）：桌面端每个会话一个 tokio 任务跑 `rdp_core::run`，界面的指令经无界队列按到达顺序送进去，回执也走这条队列，内核等网络时照样收指令，不会互等。时限：TCP 照下面的 `connect_tcp`；协商、TLS、NLA、能力交换合起来 30 秒（`rdp.rs` 的 `HANDSHAKE_TIMEOUT`）；还在连接时关掉标签，前端 abort，桌面端用 `rdp_connect_cancel` 放弃。画面回压：内核已推、界面还没回执的画面超过 16 MiB 就先不推，只记下变了的区域，回执跟上后补发最新的那块（`crates/rdp-core/src/frames.rs`）。证书在发出任何凭据之前比对，没通过时界面由 `core/rdp/controller.ts` 弹框问，用户接受后重连；「仅本次接受」只在这次连接（含自动重连）里有效，同 SSH 的 `trustOnce`。
 - **IPC 怎么传数据**：二进制（按键、上传、保存文件）作为请求体直接传，会话号、文件名放请求头；远端输出、监控、传输进度用 `Channel` 推回前端；JS 驼峰参数名对应 Rust 下划线（[pitfalls.md](pitfalls.md#invoke-的参数名和数据怎么传)）。
 - **上传分块**（2026-11-24）：桌面端不先把整个文件读进内存。`sftp_upload_begin` 开一次上传，前端每次从 `Blob` 切 1 MB 用 `sftp_upload_chunk` 送（请求头 `x-upload` 带上传编号），Rust 边收边写到服务器，通道里最多排 4 块，满了前端就等；送完 `sftp_upload_finish`，中途失败或取消 `sftp_upload_abort`（服务器上的临时文件清掉，通道里排着的块不再写）。120 秒收不到下一块当作页面没了，放弃。代码在 `apps/desktop/src-tauri/src/transfer.rs`；网页端仍是整块交给 WASM。
 - **取消传输**（2026-11-24）：`types.ts` 的上传、下载、下载文件夹、打包传输都收 `signal`（AbortSignal），界面按 `signal.aborted` 认出是取消，不看报错文字。桌面端的下载类命令带 `transferId` 时可以用 `sftp_transfer_cancel` 取消（取消比命令先到也会记下）：本机写入端（`CancelWriter`）报错让 SFTP 自己关掉文件句柄，最多等 2 秒，再删掉本机写了一半的文件或这次新建的文件夹；打包时取消的，服务器上的 tar 停不下来，后台等它打完删掉临时包。网页端由 WASM 每读写一块前问一下 `signal`。排队和取消的状态在 `packages/ui/src/core/transfers-store.ts`，规格见 [file-ops.md](../specs/file-ops.md#传输列表2026-11-23-补)。
@@ -76,11 +88,32 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 
 加任何新依赖（crate 或 npm 包）前过一遍，新的“种类”（新框架、新语言、新的外部服务）先问所有者：
 
-1. **内核 crate 的依赖要能编成 WASM**，不能把 aws-lc-rs 拉进来（已自动检查）。`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i <包名>` 看它是怎么进来的。
+1. **内核 crate 的依赖要能编成 WASM**，不能把 aws-lc-rs 拉进来（已自动检查，查的是实际编译的依赖图，不是 `Cargo.lock`，原因见 [pitfalls.md](pitfalls.md#加密后端只能用-ring不能用-aws-lc-rsm0)）。`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i <包名>`（远程桌面换成 `-p rdp-core`）看它是怎么进来的。
 2. **协议要和 GPL-3.0-or-later 兼容**，允许和禁止的清单见 [licensing.md](licensing.md#依赖的协议)。
 3. **维护得怎么样**：最近一年有没有发版、有没有没修的安全公告。
 4. **体积**：网页版的 WASM 包和 JS 包会变大，大依赖先问一句值不值。
 5. 能用已有依赖或标准库做的，不加新依赖。
+
+### 升级 IronRDP（远程桌面）
+
+所有者问过以后 IronRDP 出新版，我们升级方不方便。答案是方便：用到 IronRDP 的代码只在 `crates/rdp-core` 和桌面端的 `apps/desktop/src-tauri/src/rdp.rs`（外加测试 `apps/desktop/src-tauri/tests/rdp.rs`），存下来的数据里没有 IronRDP 的东西，升级不涉及数据迁移。要注意的是 IronRDP 全是 0.x，每批发布常有不兼容的改动（2026-12-09 调研时约一年 6 批），各子包得成批一起升。
+
+**什么时候升**：IronRDP、`sspi`、`picky` 出了安全修复，尽快升（跟进办法见 [security.md](security.md#依赖和-russh)）；要用新功能时升；平时不追新。升级当成一次单独的改动，不和别的功能混在一起。
+
+**规矩**：所有 `ironrdp-*` 都用 `=x.y.z` 钉死，Cargo 不会自己升；而且必须是同一批发布的版本。它们互相依赖，`ironrdp-connector` 和 `sspi` 还把 `picky` 钉在一个预发布版本上（`=7.0.0-rc.…`），两批的子包混用时 Cargo 解不出来（[pitfalls.md](pitfalls.md#远程桌面测试不能用-ironrdp-server2026-12-09) 就是这样撞上的）。`sspi`、`picky` 不在我们的 `Cargo.toml` 里，跟着 `ironrdp-connector` 走，不要自己单独指定。Dependabot 要是单独提了某个 `ironrdp-*` 的升级，多半解不出来或编不过，不要单独合，照下面的步骤一起升。
+
+**步骤**：
+
+1. **列出现在用的子包和版本**：`grep -n "ironrdp-" crates/rdp-core/Cargo.toml apps/desktop/src-tauri/Cargo.toml`。rdp-core 里十来个；桌面端还有 `ironrdp-tokio`，以及测试服务器用的 `ironrdp-acceptor`、`ironrdp-connector`、`ironrdp-pdu`（在 `[dev-dependencies]` 里）。
+2. **看更新说明**：IronRDP 仓库（GitHub 上的 Devolutions/IronRDP）每个子包目录下有 `CHANGELOG.md`。重点看：安全修复；不兼容的改动；`ironrdp-connector` 的 `Config`、`Credentials` 有没有加字段；`sspi`、`picky`、`rsa` 换没换版本；默认特性有没有新加会拉进 aws-lc-rs 或要联网的东西（比如 `sspi` 的 `network_client`）。
+3. **定一批版本**：先定 `ironrdp-session`、`ironrdp-connector` 的新版本，用 `cargo info ironrdp-session@<版本>`（要联网）看它要求的 `ironrdp-connector`、`ironrdp-pdu`、`ironrdp-graphics` 等是哪个版本，其余子包照着依次对上；`ironrdp-acceptor`、`ironrdp-tokio`、`ironrdp-async` 也要和 `ironrdp-connector` 同一批。
+4. **改版本号**：两个 `Cargo.toml` 里的 `ironrdp-*` 一起改（`crates/rdp-core/Cargo.toml` 开头那句「下面这批是…一起发的」顺手改日期），然后 `cargo check -p rdp-core`，Cargo 会按新的要求更新 `Cargo.lock`。报 `failed to select a version` 多半是混了两批，回第 3 步。
+5. **看预发布的那几个**：`cargo tree -i picky`、`cargo tree -i sspi`、`cargo tree -i rsa --target all` 看现在是哪个版本、谁拉进来的。`picky` 是预发布版本；`sspi` 本身是正式版本，但它和 `picky` 都把 `rsa` 钉在预发布的 `=0.10.0-rc.18`，所以 `deny.toml` 里跳过了 RUSTSEC-2023-0071。新一批换成 `rsa` 的正式版后，照 [security.md](security.md#依赖和-russh) 看这条能不能删（russh 也锁着 `rsa`，两边都换了才能删）。
+6. **修编译错误**：会动到的地方集中在 `crates/rdp-core/src/session.rs`（连接配置 `connector_config` 把每个字段都写明了，IronRDP 加了字段这里就编不过，逐个想清楚取值，和证书、凭据、加密有关的尤其要想清楚）、`clipboard.rs`、`audio.rs`、`input.rs`，桌面端的 `rdp.rs` 和测试 `tests/rdp.rs`。
+7. **验**：`scripts/check.sh core desktop`。core 一档跑 rdp-core 的单元测试、clippy、WASM 编译检查和守则检查（会查实际编译的依赖里有没有 aws-lc）；desktop 一档跑 `tests/rdp.rs`：本机起一个用 `ironrdp-acceptor` 搭的假 RDP 服务器，走真实连接路径，其中两条是安全测试，「证书没通过时一个字节的凭据都没发出去」和「拿着记录过的证书、没有私钥的冒充者在 TLS 这一步就失败」，这两条挂了不能交付。这两档不用 test-sshd。再跑 `scripts/check.sh deny`（安全公告、协议）。
+8. **复查和 IronRDP 有关的坑**：[pitfalls.md](pitfalls.md) 里搜「IronRDP」「ironrdp」「sspi」：不用 `ironrdp-tls` 的原因（它修好了也别换回去，换的话先重跑上面的冒充测试）、`Config` 和 `Credentials` 一打印就是明文密码、`ironrdp-server` 能不能用了、macOS 上 sspi 带进来的包。坑没了就删掉那一条，有新坑当次写进去。
+9. **真机连一次**：连所有者家里那台 Windows 之前先问他；看画面、点鼠标、打字、⌘C 和 ⌘V、调窗口大小、声音、断网重连、证书确认（Windows 密码由所有者自己输入）。
+10. **交付**：用户看不出变化的，在汇报里说清楚升了什么就行；修了用户能碰到的问题或加了功能的，照常在 `CHANGELOG.md` 记一行。
 
 ## 在代码里找东西
 
@@ -128,6 +161,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 双击远程文件编辑 | 主窗口这头 `packages/ui/src/core/remote-edit.ts`，编辑窗口这头 `core/editor-docs.ts`，界面 `components/editor/`（CodeMirror 的配置在 `setup.ts`），规格 [docs/specs/remote-edit.md](../specs/remote-edit.md) | |
 | 编辑器的语法颜色、按文件名猜语法 | `packages/ui/src/styles/editor.css` 的 `--ed-*`、`packages/ui/src/core/edit-language.ts` | |
 | AI 接入（外部 AI 通过 EverShell 使用服务器） | 规格 [docs/specs/ai-channel.md](../specs/ai-channel.md)。转接模式（`EverShell mcp`）在 `apps/desktop/src-tauri/src/mcp.rs`，本机套接字在 `ai_channel.rs`（只转交），文件工具在服务器那一头的读写在 `ai_files.rs`；闸门、确认、操作记录在 `packages/ui/src/core/ai-channel.ts`，哪些服务器允许 AI 用在 `core/ai-allow.ts`，设置和记录的存储在 `core/ai-store.ts`，判断命令跑完的标记和输出截取在 `core/ai-shell.ts`，AI 标签页接在 `session-manager.ts` 上；「接入方法」里的命令怎么拼在 `core/ai-setup.ts`；界面在 `components/ai/`（桌面端是独立窗口 `AiAccessApp`，和主窗口之间的消息在 `core/ai-link.ts`；网页端是弹窗），确认弹框在 `Dialogs.tsx` 的 `aiConfirm`；每台服务器上次连接的结果在 `core/connect-status.ts` | `grep -rn --exclude-dir={node_modules,dist,target} "aiChannel\|7797" apps packages` |
+| 远程桌面（RDP） | 规格 [docs/specs/remote-desktop.md](../specs/remote-desktop.md)，分层见上面[远程桌面](#远程桌面rdp2026-12-10)。内核 `crates/rdp-core/src`：连接和收发 `session.rs`、TLS 配置 `tls.rs`、证书 `cert.rs` 和 `known.rs`、按键鼠标 `keymap.rs` 和 `input.rs`、剪贴板 `clipboard.rs`、声音 `audio.rs`、断开原因 `exit.rs`；桌面端 `apps/desktop/src-tauri/src/rdp.rs`、本机剪贴板 `clipboard.rs`；界面逻辑 `packages/ui/src/core/rdp/`（入口 `controller.ts`），显示在 `components/rdp/`，连接弹窗 `components/manager/RdpConnectionDialog.tsx`；连接设置的默认值和检查在 `core/hosts-store.ts` 的 `normalizeRdp`，证书那种 known_hosts 行在 `core/known-hosts.ts` 的 `rdpCertLine`；快捷键（全屏）在 `core/platform.ts`；假后端 `packages/ui/src/mock/mock-rdp.ts` | `grep -rln --exclude-dir={node_modules,dist,target} "rdp_connect" apps packages` |
 | 密码和私钥存哪 | `apps/desktop/src-tauri/src/secrets.rs` + `crates/vault`，规则见需求文档 3.5；私钥库（导入一次、多台服务器共用）的清单在 `packages/ui/src/core/key-library.ts`，规格 [key-library.md](../specs/key-library.md) | |
 | 打包、签名 | `scripts/build-mac.sh`、`tauri.macos.conf.json` 的 `signingIdentity` | |
 

@@ -3,6 +3,9 @@
 //! 发的是按键的物理位置，不管 Mac 上用的是什么输入法和键盘布局，字符由 Windows 那边按它自己的布局出。
 //! 对照表借 IronRDP `ironrdp-viewer` 的 `keymap.rs` 和网页端 `scancodes.ts` 的映射关系，
 //! 那边单独处理的修饰键（Shift、Ctrl、Alt、Win）这里一并放进表里。
+//! 来源：IronRDP（https://github.com/Devolutions/IronRDP），对照时没记提交号，对应我们钉的发布版
+//! ironrdp-input 0.9.0 的提交 0bd400f97fe01ef417e94aab846af84474ad88fb；MIT OR Apache-2.0，按 MIT 用；
+//! 版权人 Devolutions Inc.（docs/handbook/licensing.md「借来的代码」）。
 
 /// `KeyboardEvent.code` → 扫描码。扩展键（方向键、右 Ctrl、Win 键这类）带 `0xE000`，
 /// 和 `ironrdp_input::Scancode::from_u16` 的写法一致。认不出的返回 None，调用方直接丢掉这个按键。
