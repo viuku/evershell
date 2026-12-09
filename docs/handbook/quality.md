@@ -149,6 +149,7 @@ AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩
 - **看结果**：仓库的 Actions 页（https://github.com/viuku/evershell/actions），提交和 PR 旁边的绿勾、红叉。命令行：`gh run list --workflow check.yml`，`gh run view <运行编号> --log-failed` 只看失败那步的输出。运行失败时 GitHub 默认发邮件给触发它的人：推送触发的是推送的人，每周定时的是最后改过定时设置的人。
 - **`check.sh all` 那步失败**：日志里 `✗` 那一行下面就是出错的片段，和本机一样。完整日志在这次运行页面底部 Artifacts 的 `check-logs` 里（`target/check-logs/` 和 sshd 的日志，留 14 天）：`gh run download <运行编号> -n check-logs`。
 - **先在本机复现**：跑同样的 `scripts/check.sh <范围>`。本机过、CI 不过，多半是环境不同（Rust 版本、macOS 版本、CI 机器慢导致超时），先搜 [pitfalls.md](pitfalls.md)，查清后写进去。
+- **报 `The job was not acquired by Runner of type hosted even after multiple attempts`**：GitHub 的 Mac 机器不够用，排了约 15 分钟没排到就取消了，和代码无关，日志里一步都没跑。照下一条重跑即可，`cargo-deny` 那项不受影响。2026-12-09 头一回跑 CI 时，5 次里有 3 次是这样。
 - **偶发失败**（重跑就过）：Actions 页面点 Re-run failed jobs，或 `gh run rerun <运行编号> --failed`。同一条反复偶发就当 bug 修，不要一直重跑。
 
 ### cargo-deny 报了问题
