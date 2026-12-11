@@ -135,9 +135,9 @@ async fn real_openssh_through_session_manager() {
     eprintln!("系统信息: {info:?}");
     assert!(!info.kernel.is_empty() && !info.kernel_release.is_empty(), "{info:?}");
     assert!(!info.arch.is_empty() && !info.hostname.is_empty(), "{info:?}");
-    if cfg!(target_os = "macos") {
-        assert_eq!(info.kernel, "Darwin");
-    }
+    // 和服务器上 uname -s 的结果一致（以前写死了 Darwin，只在连本机 test-sshd 时成立）
+    let uname = conn.exec("uname -s").await.unwrap().stdout_lossy();
+    assert_eq!(info.kernel, uname.trim(), "{info:?}");
     manager.write(&id, b"echo still_$((1+1))\r".to_vec()).unwrap();
     read_until(&mut rx, "still_2").await;
 
@@ -148,9 +148,11 @@ async fn real_openssh_through_session_manager() {
     .await
     .expect("关闭后应收到 Exit");
 
-    // 会话结束后从表里移除，再操作应报会话不存在
+    // 会话结束后从表里移除，再操作应报会话不存在。
+    // 要等表里没了这一项：write 在操作队列关掉时就报 NotFound，这时转发事件的任务可能还没来得及移除
+    // （2026-12-09 在 CentOS 7 容器上碰到过）
     let removed = tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(manager.write(&id, Vec::new()), Err(Error::NotFound)) {
+        while manager.connection(&id).is_ok() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -303,10 +305,13 @@ async fn unacked_output_pauses_and_close_still_works() {
     .expect("输出暂停时关闭不应卡住");
 }
 
-/// 经会话管理层跑 `yes`，按批回执（和界面一样），Ctrl-C 后 1 秒内停
+/// 经会话管理层跑 `yes`，按批回执（和界面一样），Ctrl-C 后 1 秒内停。
+/// 设 `EVERSHELL_YES_CMD` 可换命令：CentOS 7、Alpine 自带的 `yes` 一行写一次，服务器拆成几十万个小包，
+/// Ctrl-C 后要 1–2 秒才停（docs/handbook/compatibility.md 的问题清单），兼容性矩阵在这些服务器上用 `yes | cat`
 #[tokio::test(flavor = "multi_thread")]
 async fn yes_then_ctrl_c_through_session_manager() {
     let Some(params) = e2e_params().await else { return };
+    let cmd = std::env::var("EVERSHELL_YES_CMD").unwrap_or_else(|_| "yes".into());
     let manager = SessionManager::new();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let id = manager
@@ -341,14 +346,14 @@ async fn yes_then_ctrl_c_through_session_manager() {
         needle.is_empty()
     };
 
-    manager.write(&id, b"stty -echoctl; yes\r".to_vec()).unwrap();
+    manager.write(&id, format!("stty -echoctl; {cmd}\r").into_bytes()).unwrap();
     drain(&mut rx, "", Duration::from_secs(3)).await;
     manager.write(&id, b"\x03".to_vec()).unwrap();
     let pressed = Instant::now();
     manager.write(&id, b"echo FLOW_$((40+2))_DONE\r".to_vec()).unwrap();
     assert!(drain(&mut rx, "FLOW_42_DONE", Duration::from_secs(30)).await, "没看到 Ctrl-C 后的标记");
     let latency = pressed.elapsed();
-    eprintln!("经会话管理层：Ctrl-C 后 {latency:?} 停下");
+    eprintln!("经会话管理层（{cmd}）：Ctrl-C 后 {latency:?} 停下");
     assert!(latency < Duration::from_secs(1), "Ctrl-C 后 {latency:?} 才停");
     manager.close(&id).unwrap();
 }

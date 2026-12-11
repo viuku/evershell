@@ -69,7 +69,7 @@ Argon2id 参数参考 RFC 9106 和 OWASP（附录 C 1.3 列了 Bitwarden、Stand
 
 ## 依赖和 russh
 
-- **russh 跟进**：russh 2026 年发了约 20 条安全公告（2026-10 调研时的数），好几条是恶意服务器能打客户端。现在用的版本看根 `Cargo.lock` 里的 `russh`（2026-12-09 是打了补丁的 0.64.1）。订阅它的安全公告，出安全版本后一周内重打补丁升级（升级步骤见 [vendor/README.md](../../vendor/README.md)）。2026-12-09 cargo-deny 查出两条要升 russh 才能修的公告，还没升：RUSTSEC-2026-0495（russh 自带的 agent 服务端，0.65.0 修复；EverShell 没用到 agent 服务端）、RUSTSEC-2023-0071（rsa 的 Marvin 计时攻击，rsa 被 russh 0.64.1 锁在 `=0.10.0-rc.18`，只能随 russh 一起升）。所有者同意升级期间在 `deny.toml` 里暂时跳过这两条，2026-12-31 到期，升完删掉。把两处补丁提给上游、早日去掉 vendor，是降低维护成本最有效的一步。
+- **russh 跟进**：russh 2026 年发了约 20 条安全公告（2026-10 调研时的数），好几条是恶意服务器能打客户端。现在用的版本看根 `Cargo.lock` 里的 `russh`（2026-12-09 是打了补丁的 0.66.1）。订阅它的安全公告，出安全版本后一周内重打补丁升级（升级步骤见 [vendor/README.md](../../vendor/README.md)）。0.66 起各类算法是单独的特性开关，根 `Cargo.toml` 只开了默认协商列表用到的，旧算法没编进去（[compatibility.md](compatibility.md#ssh-算法)）。把两处补丁提给上游、早日去掉 vendor，是降低维护成本最有效的一步。
 - **Tauri 跟进**：同样订阅安全公告，出安全版本后跟进。
 - **其他依赖**：加之前过 [architecture.md](architecture.md#加依赖的门槛) 的门槛。CI 里有 cargo-deny（Rust 依赖的漏洞 + 协议）和 Dependabot（2026-12-09，见 [quality.md](quality.md#cigithub-actions)）。npm 依赖没有单独的漏洞检查，靠 GitHub 的 Dependabot 安全提醒，这个要在仓库设置里打开（所有者定）。
 - **前端打包不能带进私钥**：桌面端 vite 的 `envPrefix` 是 `VITE_` 和 `TAURI_ENV_`（Tauri CLI 给的平台、架构、是否调试版这类，都不是机密），不包含更新私钥的变量名（`TAURI_SIGNING_PRIVATE_KEY` 不以 `TAURI_ENV_` 开头）。改 vite 配置时保持这一点（附录 B 第 4 节）。前缀按字面匹配，不能写 `*`。

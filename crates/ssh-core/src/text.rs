@@ -125,7 +125,9 @@ pub(crate) fn describe_ssh(e: &russh::Error) -> String {
                 russh::AlgorithmKind::Mac => "消息校验（MAC）算法",
                 russh::AlgorithmKind::Compression => "压缩算法",
             };
-            // 算法名是服务器给的，清理后只列前几个
+            // 算法名是服务器给的，清理后只列前几个。密钥交换的列表里还夹着几个不是算法的标记
+            // （防 Terrapin 的 kex-strict-*、ext-info-*），列出来会误以为是服务器支持的算法
+            let theirs: Vec<&String> = theirs.iter().filter(|a| !is_kex_marker(a)).collect();
             let mut list: Vec<String> = theirs.iter().take(6).map(|a| untrusted(a, 60)).collect();
             if theirs.len() > 6 {
                 list.push("等".into());
@@ -151,9 +153,27 @@ pub(crate) fn describe_ssh(e: &russh::Error) -> String {
     }
 }
 
+/// 密钥交换列表里表示“支持某项扩展”的标记，不是算法（RFC 8308 的 ext-info-c / s，OpenSSH 的 kex-strict-*）
+fn is_kex_marker(name: &str) -> bool {
+    name.starts_with("ext-info-") || name.starts_with("kex-strict-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kex_markers_are_not_listed_as_algorithms() {
+        let e = russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Kex,
+            ours: vec![],
+            theirs: vec!["diffie-hellman-group14-sha1".into(), "ext-info-s".into(), "kex-strict-s-v00@openssh.com".into()],
+        };
+        assert_eq!(
+            describe_ssh(&e),
+            "无法与服务器协商密钥交换算法，双方没有共同支持的算法（服务器支持：diffie-hellman-group14-sha1）"
+        );
+    }
 
     #[test]
     fn ssh_errors_in_chinese() {

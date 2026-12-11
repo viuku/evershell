@@ -12,6 +12,8 @@
 #   2. 探针（也在容器里）：主机密钥、钥匙对不上能否拦下、密码、走 PAM 的键盘交互、旧算法
 #   3. 监控的 awk：同一份 /proc 快照分别交给 mawk、gawk、BusyBox awk，输出应一字不差
 #   4. 本机经网络：real_server 里不碰本机文件的几项、桌面端 session 测试里的终端几项，连容器
+#   5. Ctrl-C 后多久停下：同一个测试在容器里（不经转发）和本机（经两层转发）各跑一次，
+#      输出命令用 yes 和 yes | cat 各一次（老的 yes 一行写一次，yes | cat 整块写）
 #
 # Docker 在别的机器上时，设 DOCKER_HOST=ssh://用户@地址（密钥用 ssh-agent 或 ~/.ssh/config 配好）；
 # 容器端口只绑那台机器的 127.0.0.1，经同一个 SSH 转发到本机同号端口（测试会核对端口号，两头要一样）。
@@ -325,8 +327,8 @@ build_tests() {
     set -e
     apk add -q --no-cache musl-dev gcc
     cd /src
-    cargo test -p ssh-core --test real_server --test compat_probe --no-run --locked > /tmp/build.log 2>&1 || { tail -n 30 /tmp/build.log; exit 1; }
-    for t in real_server compat_probe; do
+    cargo test -p ssh-core --test real_server --test compat_probe --test shell --no-run --locked > /tmp/build.log 2>&1 || { tail -n 30 /tmp/build.log; exit 1; }
+    for t in real_server compat_probe shell; do
       cp "$(sed -n "s|.*Executable tests/$t.rs (\(.*\))|\1|p" /tmp/build.log)" /out/$t
     done
     tail -n 3 /tmp/build.log
@@ -390,15 +392,7 @@ record() { # 说明 日志
   res=$(grep -h '^test result:' "$2" | tail -n1 | sed 's/; 0 ignored.*//')
   # 失败的测试名：最后一个 failures: 下面缩进四格的那几行
   bad=$(awk '/^failures:$/ { s = ""; on = 1; next } on && /^    [^ ]/ { s = s $1 " "; next } on && /^$/ { on = 0 } END { printf "%s", s }' "$2")
-  # 已知的、不是兼容问题的失败
-  why=
-  if grep -q 'right: "Darwin"' "$2"; then
-    why="$why；real_openssh_through_session_manager 最后一步断言服务器是 macOS，连 Linux 必然失败，前面各步已通过"
-  fi
-  if grep -q 'sftp-server 被杀以后应能发现会话已断开' "$2"; then
-    why="$why；sftp_reopens_after_sftp_server_is_killed 要杀 sftp-server 进程，服务器用 internal-sftp 时没有这个进程"
-  fi
-  line="$1：${res:-没有跑完，看 $(basename "$2")}${bad:+（失败：$bad）}${why}"
+  line="$1：${res:-没有跑完，看 $(basename "$2")}${bad:+（失败：$bad）}"
   echo "$line"
   summary="$summary$line
 "
@@ -514,6 +508,10 @@ EOF
   forward_start
   while read -r port c key threads label; do
     export SSH_E2E_ADDR="127.0.0.1:$port" SSH_E2E_USER=tester SSH_E2E_KEY="$dir/$key"
+    # 桌面端的 Ctrl-C 测试管的是我们的流量控制。CentOS 7、Alpine 自带的 yes 一行写一次，
+    # 服务器拆成几十万个小包，Ctrl-C 后要 1–2 秒才停（第 5 步专门量），这里换成整块写的 yes | cat
+    case $c in centos7 | alpine) EVERSHELL_YES_CMD='yes | cat' ;; *) EVERSHELL_YES_CMD=yes ;; esac
+    export EVERSHELL_YES_CMD
     # shellcheck disable=SC2086
     cargo test -q -p ssh-core --test real_server -- $MAC_CORE_TESTS --test-threads="$threads" > "$logs/test-net-core-$port.log" 2>&1 < /dev/null || true
     record "$label 本机 ssh-core" "$logs/test-net-core-$port.log"
@@ -524,6 +522,23 @@ EOF
   done <<EOF
 $TARGETS
 EOF
+
+  echo "== 5. Ctrl-C 后多久停下：容器里（不经转发）对比本机（经两层转发），yes 对比 yes | cat"
+  {
+    export EVERSHELL_YES_SECS=3 EVERSHELL_YES_CMD
+    while read -r port c key threads label; do
+      for EVERSHELL_YES_CMD in "yes" "yes | cat"; do
+        line=$(in_container "$c" shell "SSH_E2E_ADDR=127.0.0.1:$port" SSH_E2E_USER=tester "SSH_E2E_KEY=$home/$key" \
+          EVERSHELL_YES_SECS EVERSHELL_YES_CMD -- real_openssh_yes_then_ctrl_c --nocapture 2>&1 | grep '秒：期间' || echo 没跑完)
+        echo "$label，容器里：$line"
+        line=$(SSH_E2E_ADDR=127.0.0.1:$port SSH_E2E_USER=tester SSH_E2E_KEY=$dir/$key \
+          cargo test -q -p ssh-core --test shell real_openssh_yes_then_ctrl_c -- --nocapture 2>&1 < /dev/null | grep '秒：期间' || echo 没跑完)
+        echo "$label，本机经转发：$line"
+      done
+    done <<EOF
+$TARGETS
+EOF
+  } | tee "$logs/test-ctrlc.log"
   printf '%s' "$summary" > "$logs/summary.txt"
   echo "汇总在 $logs/summary.txt"
 }
