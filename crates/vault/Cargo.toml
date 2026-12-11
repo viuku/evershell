@@ -8,7 +8,7 @@ license.workspace = true
 # XChaCha20-Poly1305：纯 Rust，能编成 WASM。随机数自己用 getrandom 取，不开它的 getrandom 特性
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
-base64 = "0.22"
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 # raw_value：完整备份（src/backup.rs）里的 data 原样进出，不解析成值再拼回去
 serde_json = { version = "1", features = ["raw_value"] }
