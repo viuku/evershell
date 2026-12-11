@@ -10,11 +10,11 @@ import { terminalAppearance, terminalBgImage } from '../../terminal-appearance';
 import { applyRestore } from '../apply';
 import { HOSTS_READ_ONLY_BACKUP, KEYS_READ_ONLY_BACKUP, readBackupSources } from '../collect';
 import { planRestore, secretIdsToCheck } from '../merge';
-import { normalizeTerminalAppearance } from '../parse';
+import { cleanTerminalAppearance, normalizeTerminalAppearance } from '../parse';
 import { exported, fakeStorage, folder, history, key, KEY_A, KEY_B, KEY_C, memorySecrets, server, snippet } from './helpers';
 
 const NOW = 1_800_000_000_000;
-const LOOK = { preset: 'navy', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 13 };
+const LOOK = { preset: 'navy', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 13, fontFamily: null };
 const IMAGE = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==';
 const EMPTY_HOSTS = JSON.stringify({ version: 1, folders: [], servers: [] });
 const EMPTY_KEYS = JSON.stringify({ version: 1, keys: [], migratedServerKeys: true });
@@ -197,6 +197,14 @@ describe('applyRestore', () => {
 });
 
 describe('外观的整理规则', () => {
+  it('备份里的终端外观带上字体；旧备份没有字体、或字体名不合规时按系统默认', () => {
+    const base = { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13 };
+    expect(cleanTerminalAppearance(base)?.fontFamily).toBeNull();
+    expect(cleanTerminalAppearance({ ...base, fontFamily: 'JetBrains Mono' })?.fontFamily).toBe('JetBrains Mono');
+    expect(cleanTerminalAppearance({ ...base, fontFamily: 'x'.repeat(500) })?.fontFamily).toBeNull();
+    expect(cleanTerminalAppearance({ ...base, fontSize: 99, fontFamily: 'JetBrains Mono' })).toBeNull();
+  });
+
   it('normalizeTerminalAppearance 和 terminalAppearance store 自己的整理结果一致', () => {
     const samples: unknown[] = [
       null,
@@ -206,6 +214,9 @@ describe('外观的整理规则', () => {
       { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13 },
       { preset: 'custom', custom: { bg: 'bad', fg: '#FFFFFF' }, fontSize: 99, extra: 1 },
       { preset: 'paper', custom: { bg: '#123456', fg: '#ABCDEF', more: 1 } },
+      { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: '  JetBrains Mono ' },
+      { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: 'bad\u0007name' },
+      { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: 42 },
     ];
     for (const raw of samples) {
       terminalAppearance.applyRemote(JSON.stringify(raw));

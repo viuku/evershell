@@ -5,7 +5,7 @@ import type { RecentEntry } from '../recents-store';
 import type { AppearanceMode } from '../settings';
 import type { Snippet } from '../snippets-store';
 import { parseFolder, parseGroups, parseHistory, parseKey, parseServer, parseSnippet } from '../sync/collections';
-import { FONT_SIZES, PRESETS, type TerminalAppearance } from '../terminal-appearance';
+import { FONT_SIZES, normalizeFontFamily, PRESETS, type TerminalAppearance } from '../terminal-appearance';
 import { isNewerVersion } from '../versioned-store';
 import { knownHostsLines } from './known-hosts';
 
@@ -195,7 +195,10 @@ export function cleanRecent(raw: unknown): RecentEntry | null {
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
-/** 终端外观：三个字段都合规才收（规则同 core/terminal-appearance.ts 的 normalize），不认识的字段丢掉 */
+/**
+ * 终端外观：配色、自定义颜色、字号三项都合规才收（规则同 core/terminal-appearance.ts 的 normalize），不认识的字段丢掉。
+ * 字体是 2026-12-11 加的：旧备份没有这项、或者不合规时，按系统默认（null）收
+ */
 export function cleanTerminalAppearance(raw: unknown): TerminalAppearance | null {
   if (!isObj(raw)) return null;
   const preset = raw.preset;
@@ -206,7 +209,7 @@ export function cleanTerminalAppearance(raw: unknown): TerminalAppearance | null
     return null;
   }
   if (typeof fontSize !== 'number' || !FONT_SIZES.includes(fontSize)) return null;
-  return { preset, custom: { bg: custom.bg, fg: custom.fg }, fontSize };
+  return { preset, custom: { bg: custom.bg, fg: custom.fg }, fontSize, fontFamily: normalizeFontFamily(raw.fontFamily) };
 }
 
 /** 终端外观的默认值，和 core/terminal-appearance.ts 的 DEFAULT_APPEARANCE 一致（测试里拿 store 核对） */
@@ -214,6 +217,7 @@ export const DEFAULT_TERMINAL_APPEARANCE: TerminalAppearance = {
   preset: 'system',
   custom: { bg: '#1E2B24', fg: '#D5E4D9' },
   fontSize: 12.5,
+  fontFamily: null,
 };
 
 /**
@@ -223,13 +227,14 @@ export const DEFAULT_TERMINAL_APPEARANCE: TerminalAppearance = {
 export function normalizeTerminalAppearance(raw: unknown): TerminalAppearance {
   const fb = DEFAULT_TERMINAL_APPEARANCE;
   if (!isObj(raw)) return { ...fb, custom: { ...fb.custom } };
-  const { preset, custom, fontSize } = raw;
+  const { preset, custom, fontSize, fontFamily } = raw;
   const presetOk = typeof preset === 'string' && (preset === 'custom' || PRESETS.some((p) => p.id === preset));
   const customOk = isObj(custom) && typeof custom.bg === 'string' && typeof custom.fg === 'string' && HEX.test(custom.bg) && HEX.test(custom.fg);
   return {
     preset: presetOk ? preset : fb.preset,
     custom: customOk ? { bg: custom.bg as string, fg: custom.fg as string } : { ...fb.custom },
     fontSize: typeof fontSize === 'number' && FONT_SIZES.includes(fontSize) ? fontSize : fb.fontSize,
+    fontFamily: normalizeFontFamily(fontFamily),
   };
 }
 

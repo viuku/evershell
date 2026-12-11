@@ -61,9 +61,9 @@ describe('导出：收集数据', () => {
     expect(data.terminalBackground).toBeNull();
 
     const withLook = collectBackup(
-      sources({ terminalAppearance: { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13 }, appearanceMode: 'dark' }),
+      sources({ terminalAppearance: { preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: null }, appearanceMode: 'dark' }),
     );
-    expect(withLook.data.terminalAppearance).toEqual({ preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13 });
+    expect(withLook.data.terminalAppearance).toEqual({ preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: null });
     expect(withLook.data.appearanceMode).toBe('dark');
     expect(withLook.counts.appearance).toBe(true);
   });

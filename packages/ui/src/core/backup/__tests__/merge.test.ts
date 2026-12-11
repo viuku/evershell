@@ -7,8 +7,8 @@ import { SECTION_HOSTS } from '../parse';
 import { exported, folder, history, key, KEY_A, KEY_B, KEY_C, localState, server, snippet, sources } from './helpers';
 
 const NOW = 1_800_000_000_000;
-const LOOK = { preset: 'navy', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 13 };
-const LOOK2 = { preset: 'paper', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 14 };
+const LOOK = { preset: 'navy', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 13, fontFamily: null };
+const LOOK2 = { preset: 'paper', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 14, fontFamily: null };
 const IMAGE = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==';
 
 function row(rows: RestoreRow[], kind: RestoreRow['kind']): Omit<RestoreRow, 'kind'> {
@@ -619,7 +619,7 @@ describe('导回：不可信的备份', () => {
     expect(r.recents).toEqual([]);
     expect(r.knownHostsAdd).toEqual([]);
     // 外观逐项整理：不认识的配色换成默认的「跟随系统」，合规的颜色、字号留着
-    expect(r.terminalAppearance).toEqual({ preset: 'system', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13 });
+    expect(r.terminalAppearance).toEqual({ preset: 'system', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: null });
     expect([r.terminalBackground, r.appearanceMode]).toEqual([undefined, null]);
     expect(r.secretWrites).toEqual([{ from: 'srv_dup.password', to: 'srv_dup.password' }]);
   });

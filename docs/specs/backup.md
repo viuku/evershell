@@ -24,7 +24,7 @@
 | 快捷命令和分类 | `evershell.snippets.v1`、`evershell.snippet-groups.v1` |
 | 历史命令、最近连接 | `evershell.history.v1`、`evershell.recents.v1` |
 | 服务器指纹记录 | 桌面端保险箱条目 `known_hosts`，网页端 `evershell.knownHosts` |
-| 终端外观（配色、字号、背景图，以后加的字体选择一起带上）、界面深浅色 | `evershell.terminal-appearance.v1`、`evershell.terminal-bg-image`、`evershell.appearance-mode` |
+| 终端外观（配色、字号、字体、背景图；字体是 2026-12-11 加的，旧备份里没有时按系统默认）、界面深浅色 | `evershell.terminal-appearance.v1`、`evershell.terminal-bg-image`、`evershell.appearance-mode` |
 
 **不放**（AI 定，理由）：
 
