@@ -100,8 +100,8 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 - **症状**：所有者在编辑连接里点私钥的「选择…」，选了 OneDrive 里的私钥，界面上什么都没变。私钥文件没有隐藏。
 - **原因（按 WebKit 的已知问题推断，没在所有者的文件上确认）**：`<input type="file">` 选中的文件由 WKWebView 的网页进程去读。OneDrive、iCloud 里“仅在线”的文件本机只有占位，网页进程读不出内容（WebKit bug 191069、226090 是同一类问题），`file.text()` 失败。原来的代码没接住这个失败，所以看起来没反应。
-- **现在的处理**：桌面端选私钥改走 Rust：`apps/desktop/src-tauri/src/local_file.rs` 自己弹系统的选文件框（NSOpenPanel），再由应用进程读文件，系统会先把文件下载下来；前端接口是 `SshBackend.pickPrivateKeyFile`。网页端照旧用网页的选文件框，读失败时提示先把文件下载到本机。
-- **还没处理的**：上传文件（选文件框和拖进文件区都是）、导入别的软件的配置、终端背景图还走网页读文件，云盘里“仅在线”的文件一样会读不出来，要改时照这个办法。拖进文件区上传的读不出来时，文件区会提示「无法读取…，已跳过」，不会没反应。
+- **现在的处理**：桌面端选私钥改走 Rust：`apps/desktop/src-tauri/src/local_file.rs` 自己弹系统的选文件框（NSOpenPanel），再由应用进程读文件，系统会先把文件下载下来；前端接口是 `SshBackend.pickPrivateKeyFile`。导入完整备份同样走 Rust（2026-12-10，`BackupPlatform.pickFile`，`apps/desktop/src-tauri/src/backup.rs` 的 `backup_pick_file`），读文件共用 `local_file.rs` 的 `read_text_file`。网页端照旧用网页的选文件框，读失败时提示先把文件下载到本机。
+- **还没处理的**：上传文件（选文件框和拖进文件区都是）、导入别的软件的配置、终端背景图还走网页读文件，云盘里“仅在线”的文件一样会读不出来，要改时照这个办法。另外 `local_file::pick_one` 在 Mac 以外的系统上直接报「当前系统暂不支持选择私钥文件…」，导入备份也会用到这句，做 Windows 版时要按用途分开写。拖进文件区上传的读不出来时，文件区会提示「无法读取…，已跳过」，不会没反应。
 
 ### 同步的 Tauri 命令没有 tokio 运行时，一 spawn 就整个应用闪退（2026-10-18）
 

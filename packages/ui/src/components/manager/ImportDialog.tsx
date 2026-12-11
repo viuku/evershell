@@ -33,12 +33,16 @@ interface Props {
   onClose(): void;
   /** 导入完成后回调，参数是新建的文件夹 id，管理器用来展开它们 */
   onImported(newFolderIds: string[]): void;
+  /** 来源选了「EverShell 完整备份」后打开「备份与恢复」；平台不支持完整备份时不给，列表里也不显示这一项 */
+  onOpenBackup?(): void;
 }
 
-export function ImportDialog({ backend, onClose, onImported }: Props) {
+export function ImportDialog({ backend, onClose, onImported, onOpenBackup }: Props) {
   const data = useStore(hostsStore);
   const [step, setStep] = useState<Step>({ kind: 'source' });
   const [sourceId, setSourceId] = useState<ImportSource>('finalshell');
+  /** 选中的是列表最后的「EverShell 完整备份」（不是普通的导入来源，走「备份与恢复」窗口） */
+  const [backupPicked, setBackupPicked] = useState(false);
   const [reading, setReading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [over, setOver] = useState(false);
@@ -139,7 +143,7 @@ export function ImportDialog({ backend, onClose, onImported }: Props) {
 
   const title = step.kind === 'source' ? '导入连接' : `导入连接 · ${step.source.label}`;
   const chosen = sourceInfo(sourceId);
-  const scan = step.kind === 'source' ? local?.get(sourceId) : undefined;
+  const scan = step.kind === 'source' && !backupPicked ? local?.get(sourceId) : undefined;
 
   return (
     <Modal title={title} onClose={onClose} width={660} height={540} tone="sheet" className="imp">
@@ -157,15 +161,16 @@ export function ImportDialog({ backend, onClose, onImported }: Props) {
             {SOURCES.map((s) => {
               const found = local?.get(s.id);
               return (
-                <label key={s.id} className={`imp__source${s.id === sourceId ? ' imp__source--on' : ''}`}>
+                <label key={s.id} className={`imp__source${s.id === sourceId && !backupPicked ? ' imp__source--on' : ''}`}>
                   <input
                     type="radio"
                     name="imp-source"
                     value={s.id}
-                    checked={s.id === sourceId}
+                    checked={s.id === sourceId && !backupPicked}
                     onChange={() => {
                       userPicked.current = true;
                       setSourceId(s.id);
+                      setBackupPicked(false);
                     }}
                   />
                   <span className="imp__sourceName">{s.label}</span>
@@ -174,6 +179,22 @@ export function ImportDialog({ backend, onClose, onImported }: Props) {
                 </label>
               );
             })}
+            {onOpenBackup && (
+              <label className={`imp__source${backupPicked ? ' imp__source--on' : ''}`}>
+                <input
+                  type="radio"
+                  name="imp-source"
+                  value="evershell-backup"
+                  checked={backupPicked}
+                  onChange={() => {
+                    userPicked.current = true;
+                    setBackupPicked(true);
+                  }}
+                />
+                <span className="imp__sourceName">EverShell 完整备份</span>
+                <span className="imp__sourceBlurb">导入通过「备份与恢复」导出的备份文件，含密码和私钥，需输入口令</span>
+              </label>
+            )}
           </div>
         )}
 
@@ -334,7 +355,11 @@ export function ImportDialog({ backend, onClose, onImported }: Props) {
               一键导入
             </button>
           ) : (
-            <button type="button" className="btn btn-primary" onClick={() => setStep({ kind: 'file', source: chosen })}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => (backupPicked && onOpenBackup ? onOpenBackup() : setStep({ kind: 'file', source: chosen }))}
+            >
               下一步
             </button>
           ))}

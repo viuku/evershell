@@ -10,7 +10,8 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 getrandom = "0.3"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# raw_value：完整备份（src/backup.rs）里的 data 原样进出，不解析成值再拼回去
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = { workspace = true }
 zeroize = "1"
 # 云同步（src/sync.rs）：同步密码派生用 Argon2id，拆钥匙用 HKDF-SHA256。都是 RustCrypto 纯 Rust 实现，能编成 WASM。

@@ -145,13 +145,16 @@ struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    /// 空行、注释、看不懂的行返回 None（OpenSSH 也是跳过）
+    /// 空行、注释、看不懂的行返回 None（OpenSSH 也是跳过）。
+    /// 字段之间只认 ASCII 空白（OpenSSH 只认空格和制表符）。不能用 `trim` / `split_whitespace`：它们把 U+0085、
+    /// U+00A0 这类 Unicode 空白也当分隔符，和前端（core/backup/known-hosts.ts）对同一行的拆法不同，
+    /// 恶意备份能写一行前端看来是新主机、这里却拆成「已记过的主机 + 攻击者的钥匙」
     fn parse(raw: &'a str) -> Option<Self> {
-        let raw = raw.trim();
+        let raw = raw.trim_ascii();
         if raw.is_empty() || raw.starts_with('#') {
             return None;
         }
-        let mut fields = raw.split_whitespace();
+        let mut fields = raw.split_ascii_whitespace();
         let mut first = fields.next()?;
         let marker = if first.starts_with('@') {
             let m = first;
@@ -329,6 +332,27 @@ mod tests {
         assert_eq!(check(&kh, "srv", 22, &rsa), Verdict::Trusted);
         assert_eq!(known_algorithms(&kh, "srv", 22).len(), 1);
         assert!(known_algorithms(&kh, "nobody", 22).is_empty());
+    }
+
+    #[test]
+    fn only_ascii_whitespace_separates_fields() {
+        // 前端不在 U+0085 处拆，看到的主机名是一整段新名字；这里要是拆开，就成了 victim.example 的钥匙
+        for sep in ['\u{85}', '\u{a0}', '\u{2028}', '\u{3000}'] {
+            let kh = format!("victim.example{sep}ssh-ed25519{sep}{K1} ssh-ed25519 {K2}\n");
+            assert!(
+                matches!(check(&kh, "victim.example", 22, &key(K1)), Verdict::Unknown { .. }),
+                "U+{:04X} 不能当分隔符",
+                sep as u32
+            );
+            assert!(known_algorithms(&kh, "victim.example", 22).is_empty());
+            // 开头的 Unicode 空白也不修剪：主机名带着它，对不上任何服务器
+            let lead = format!("{sep}victim.example ssh-ed25519 {K1}\n");
+            assert!(matches!(check(&lead, "victim.example", 22, &key(K1)), Verdict::Unknown { .. }));
+        }
+        // 空格、制表符照常；行首行尾的 ASCII 空白、Windows 换行照常修剪
+        let kh = format!("  victim.example\tssh-ed25519  {K1}  注释 \r\n\tother.example ssh-ed25519 {K2}\t\n");
+        assert_eq!(check(&kh, "victim.example", 22, &key(K1)), Verdict::Trusted);
+        assert_eq!(check(&kh, "other.example", 22, &key(K2)), Verdict::Trusted);
     }
 
     #[test]
