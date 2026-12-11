@@ -85,17 +85,44 @@ export interface TerminalAppearance {
   preset: string;
   custom: { bg: string; fg: string };
   fontSize: number;
+  /** 终端字体的族名，null 是系统默认（docs/specs/terminal-font.md）。2026-12-11 加，旧数据没有这项 */
+  fontFamily: string | null;
 }
 
 const DEFAULT_APPEARANCE: TerminalAppearance = {
   preset: 'system',
   custom: { bg: '#1E2B24', fg: '#D5E4D9' },
   fontSize: 12.5,
+  fontFamily: null,
 };
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
-function normalize(raw: unknown, fallback: TerminalAppearance): TerminalAppearance {
+/** 「系统默认」的终端字体，也是选了别的字体时的退路 */
+export const DEFAULT_FONT_STACK = '"SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Liberation Mono", monospace';
+
+const FONT_NAME_MAX = 100;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/** 存着的字体名：不是字符串、去掉首尾空白后为空、太长、带控制字符的都当成系统默认 */
+export function normalizeFontFamily(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const name = raw.trim();
+  if (!name || name.length > FONT_NAME_MAX || CONTROL_CHARS.test(name)) return null;
+  return name;
+}
+
+/** 字体名放进 CSS 字体设置：加引号，转义引号和反斜杠 */
+export function quoteFontFamily(family: string): string {
+  return `"${family.replace(/["\\]/g, '\\$&')}"`;
+}
+
+/** 字体名拼成终端用的字体设置，后面接默认字体：没装这个字体时自动退回 */
+export function terminalFontStack(family: string | null): string {
+  return family ? `${quoteFontFamily(family)}, ${DEFAULT_FONT_STACK}` : DEFAULT_FONT_STACK;
+}
+
+export function normalizeAppearance(raw: unknown, fallback: TerminalAppearance = DEFAULT_APPEARANCE): TerminalAppearance {
   if (!raw || typeof raw !== 'object') return fallback;
   const r = raw as Partial<TerminalAppearance>;
   const presetOk = r.preset === 'custom' || PRESETS.some((p) => p.id === r.preset);
@@ -104,13 +131,14 @@ function normalize(raw: unknown, fallback: TerminalAppearance): TerminalAppearan
     preset: presetOk && r.preset ? r.preset : fallback.preset,
     custom,
     fontSize: FONT_SIZES.includes(r.fontSize as number) ? (r.fontSize as number) : fallback.fontSize,
+    fontFamily: normalizeFontFamily(r.fontFamily),
   };
 }
 
 export const terminalAppearance = new PersistentStore<TerminalAppearance>(
   'evershell.terminal-appearance.v1',
   DEFAULT_APPEARANCE,
-  normalize,
+  normalizeAppearance,
 );
 
 const BG_IMAGE_KEY = 'evershell.terminal-bg-image';

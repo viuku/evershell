@@ -103,7 +103,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 |---|---|---|
 | 某块界面 | 界面上的中文文字是最好的线索 | `grep -rn "快速连接" packages/ui/src/components` |
 | 颜色 | `packages/ui/src/styles/base.css` 的变量，含义见下表；**改一个颜色常常要改好几处**（[pitfalls.md](pitfalls.md#颜色要一起改的几处)） | `grep -rn "var(--muted)" packages/ui/src/styles` 看谁在用 |
-| 终端配色、背景预设 | `packages/ui/src/core/terminal-appearance.ts` | |
+| 终端配色、背景预设、字体 | `packages/ui/src/core/terminal-appearance.ts`；字体列表在 `core/fonts.ts`，桌面端列本机字体在 `apps/desktop/src-tauri/src/fonts.rs` | |
 | `clear` 保留之前的内容、清空终端内容、终端右键菜单 | `packages/ui/src/core/terminal-clear.ts`；右键菜单在 `components/terminal/TerminalView.tsx`，快捷键和按键文字在 `core/platform.ts`；说明见 [compatibility.md](compatibility.md#终端显示) | |
 | 某个区域的样式 | `packages/ui/src/styles/` 下同名文件（`ls packages/ui/src/styles` 看） | 组件里的 `className` 搜到 CSS |
 | 快捷键、按键文字、拖动区域 | `packages/ui/src/core/platform.ts`；文件区的快捷键是其中的 `fileKeyAction` | |

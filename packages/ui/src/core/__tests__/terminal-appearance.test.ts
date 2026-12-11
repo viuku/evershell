@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BG_IMAGE_MAX_SIDE, fitImageSize, shrinkToLimit } from '../terminal-appearance';
+import { BG_IMAGE_MAX_SIDE, DEFAULT_FONT_STACK, fitImageSize, normalizeAppearance, normalizeFontFamily, shrinkToLimit, terminalFontStack } from '../terminal-appearance';
 import { spaceLatin } from '../monitor-tables';
 
 describe('背景图片缩小', () => {
@@ -49,5 +49,31 @@ describe('列名嵌进中文句子', () => {
     expect(`按${spaceLatin('CPU')}排序`).toBe('按 CPU 排序');
     expect(`按${spaceLatin('IP 数')}排序`).toBe('按 IP 数排序');
     expect(`按${spaceLatin('内存')}排序`).toBe('按内存排序');
+  });
+});
+
+describe('终端字体（docs/specs/terminal-font.md）', () => {
+  it('旧数据没有 fontFamily：读成系统默认，其余照旧', () => {
+    const a = normalizeAppearance({ preset: 'navy', custom: { bg: '#112233', fg: '#AABBCC' }, fontSize: 14 });
+    expect(a).toEqual({ preset: 'navy', custom: { bg: '#112233', fg: '#AABBCC' }, fontSize: 14, fontFamily: null });
+  });
+
+  it('非法的字体名都当成系统默认', () => {
+    expect(normalizeFontFamily(undefined)).toBeNull();
+    expect(normalizeFontFamily(42)).toBeNull();
+    expect(normalizeFontFamily('   ')).toBeNull();
+    expect(normalizeFontFamily('Menlo\u0001')).toBeNull();
+    expect(normalizeFontFamily('Menlo\u007f')).toBeNull();
+    expect(normalizeFontFamily('x'.repeat(101))).toBeNull();
+    expect(normalizeFontFamily('x'.repeat(100))).toBe('x'.repeat(100));
+    expect(normalizeFontFamily(' JetBrains Mono ')).toBe('JetBrains Mono');
+    expect(normalizeAppearance({ preset: 'system', fontSize: 12.5, fontFamily: '等距更纱黑体 SC' }).fontFamily).toBe('等距更纱黑体 SC');
+  });
+
+  it('拼进终端字体设置：加引号、转义，后面接默认字体作退路', () => {
+    expect(terminalFontStack(null)).toBe(DEFAULT_FONT_STACK);
+    expect(terminalFontStack('JetBrains Mono')).toBe(`"JetBrains Mono", ${DEFAULT_FONT_STACK}`);
+    expect(terminalFontStack('A"b\\c')).toBe(`"A\\"b\\\\c", ${DEFAULT_FONT_STACK}`);
+    expect(DEFAULT_FONT_STACK).toBe('"SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Liberation Mono", monospace');
   });
 });

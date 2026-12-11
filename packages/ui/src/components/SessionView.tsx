@@ -63,7 +63,7 @@ export function SessionView(props: Props) {
           bottomOpen={bottomOpen}
           onToggleBottom={() => bottomPanelOpen.set((open) => !open)}
         />
-        {lookOpen && <AppearancePanel scheme={scheme} onClose={onToggleLook} />}
+        {lookOpen && <AppearancePanel scheme={scheme} onClose={onToggleLook} listFonts={props.backend.listFonts?.bind(props.backend)} />}
       </section>
       {bottomOpen && <BottomPanels manager={manager} session={session} backend={props.backend} tab={bottomTab} onTab={onBottomTab} />}
     </>

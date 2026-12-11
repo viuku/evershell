@@ -52,7 +52,7 @@ import { appearanceClass, appearanceMode, sidebarOpen, useEffectiveScheme } from
 import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
 import { useStore } from './core/store';
 import { startSync, syncUnavailableReason } from './core/sync';
-import { resolveScheme, tabNeedsEdge, terminalAppearance, terminalBgImage, toXtermTheme } from './core/terminal-appearance';
+import { resolveScheme, tabNeedsEdge, terminalAppearance, terminalBgImage, terminalFontStack, toXtermTheme } from './core/terminal-appearance';
 import type { SshBackend } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
@@ -104,8 +104,13 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
 
   const resolved = useMemo(() => resolveScheme(appearance, scheme), [appearance, scheme]);
   const look = useMemo<TerminalLook>(
-    () => ({ theme: toXtermTheme(resolved, !!bgImage), fontSize: appearance.fontSize, isLight: resolved.isLight }),
-    [resolved, bgImage, appearance.fontSize],
+    () => ({
+      theme: toXtermTheme(resolved, !!bgImage),
+      fontSize: appearance.fontSize,
+      fontFamily: terminalFontStack(appearance.fontFamily),
+      isLight: resolved.isLight,
+    }),
+    [resolved, bgImage, appearance.fontSize, appearance.fontFamily],
   );
   const lookRef = useRef(look);
   lookRef.current = look;

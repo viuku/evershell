@@ -421,6 +421,8 @@ export const tauriBackend: SshBackend = {
   pickPrivateKeyFile: () => call<LocalTextFile | null>('local_pick_key_file'),
   inspectPrivateKey: (privateKey, passphrase) =>
     call<PrivateKeyInfo>('key_inspect', { privateKey, passphrase: passphrase || null }),
+  // Mac 用 AppKit 列；别的系统 Rust 返回 null，界面改用检测名单（src-tauri/src/fonts.rs）
+  listFonts: () => call<string[] | null>('local_monospace_fonts'),
   editorWindow: {
     open: (background) => call('editor_window_open', { background }),
     post: (message) => void emitTo(EDITOR_LABEL, EDITOR_MSG, message).catch(() => {}),

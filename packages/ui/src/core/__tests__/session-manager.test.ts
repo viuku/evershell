@@ -73,7 +73,7 @@ function setup(script: (opts: ConnectOptions, n: number) => 'ok' | 'hang' | stri
       return s;
     },
   } as unknown as SshBackend;
-  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false });
+  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false });
   const internals = manager as unknown as {
     connect(entry: unknown): Promise<void>;
     entries: Map<string, { term: Terminal }>;
@@ -396,7 +396,7 @@ describe('SessionManager 二次验证、私钥 + 密码、高级设置', () => {
         return fakeSession(handlers);
       },
     } as unknown as SshBackend;
-    const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false });
+    const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false });
     const internals = manager as unknown as { connect(entry: unknown): Promise<void>; entries: Map<string, unknown> };
     const open = (opts: Partial<OpenSessionOptions> = {}) => {
       const id = manager.openSession({
@@ -557,6 +557,17 @@ describe('SessionManager 二次验证、私钥 + 密码、高级设置', () => {
 });
 
 describe('SessionManager 终端内容', () => {
+  it('换字体、字号：已开的终端跟着换（docs/specs/terminal-font.md）', () => {
+    const t = setup(() => 'hang');
+    const id = t.open();
+    expect(t.term(id).options.fontFamily).toBe('monospace');
+    t.manager.applyLook({ theme: {}, fontSize: 14, fontFamily: '"Fira Code", monospace', isLight: false });
+    expect(t.term(id).options.fontFamily).toBe('"Fira Code", monospace');
+    expect(t.term(id).options.fontSize).toBe(14);
+    // 之后新开的终端直接用新字体
+    expect(t.term(t.open()).options.fontFamily).toBe('"Fira Code", monospace');
+  });
+
   it('clear 之后之前的内容留在回滚区；全屏程序开着时标记出来，不能清空；清空终端内容只留光标那一行', async () => {
     const t = setup(() => 'ok');
     const id = t.open();
