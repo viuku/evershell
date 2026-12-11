@@ -1,9 +1,10 @@
 //! 桌面端 Rust 侧：把 ssh-core 包成 Tauri 命令。
 //! 会话管理（`session`）和保险箱（`secrets`）不依赖 Tauri，可以单独测试。
-//! 云同步的加解密命令在 `sync`。AI 接入的本机通道在 `ai_channel`，转接模式（`EverShell mcp`）在 `mcp`。
+//! 云同步的加解密命令在 `sync`，完整备份的命令在 `backup`。AI 接入的本机通道在 `ai_channel`，转接模式（`EverShell mcp`）在 `mcp`。
 
 pub mod ai_channel;
 pub mod ai_files;
+mod backup;
 mod commands;
 mod fonts;
 mod local_file;
@@ -27,6 +28,7 @@ pub fn run() {
         .manage(transfer::Cancels::default())
         .manage(windows::EditorState::default())
         .manage(sync::SyncState::default())
+        .manage(backup::BackupState::default())
         .manage(ai_channel::AiChannel::default())
         .on_window_event(|window, event| match (window.label(), event) {
             (windows::MAIN, WindowEvent::CloseRequested { api, .. }) => {
@@ -35,7 +37,11 @@ pub fn run() {
             (windows::MANAGER, WindowEvent::CloseRequested { api, .. }) => {
                 windows::on_manager_close_requested(window, api);
             }
-            (label, WindowEvent::Destroyed) => windows::on_window_destroyed(window.app_handle(), label),
+            (label, WindowEvent::Destroyed) => {
+                // 窗口关了，它没写完的备份暂存（解开的机密）也清掉
+                window.state::<backup::BackupState>().discard(label);
+                windows::on_window_destroyed(window.app_handle(), label);
+            }
             _ => {}
         })
         .setup(|app| {
@@ -103,6 +109,12 @@ pub fn run() {
             sync::sync_move_secret,
             sync::sync_key_check,
             sync::sync_known_host_ids,
+            backup::backup_seal,
+            backup::backup_open,
+            backup::backup_existing_secrets,
+            backup::backup_apply_secrets,
+            backup::backup_discard,
+            backup::backup_pick_file,
             windows::editor_window_open,
             windows::editor_set_dirty,
             windows::editor_quit,

@@ -431,6 +431,46 @@ export interface SyncPlatform {
   fetch?: typeof fetch;
 }
 
+/** 解开一份完整备份的结果：机密只给编号，原文留在平台那一头等 applySecrets（docs/specs/backup.md） */
+export interface BackupOpenResult {
+  /** 外层明文里的导出时间（ISO 8601） */
+  createdAt: string;
+  /** 导出它的软件和版本，如「EverShell 0.1.0」，只用于显示 */
+  app: string;
+  /** 备份里 data 那一项的 JSON 原文，由 core/backup 解析、清理 */
+  data: string;
+  /** 备份里机密的条目编号（`<id>.password` 这类） */
+  secretIds: string[];
+}
+
+/**
+ * 完整备份（docs/specs/backup.md）。文件格式、口令派生、加解密都在 Rust（crates/vault/src/backup.rs），
+ * 机密原文只在平台那一头：导出时平台自己去保险箱取，导回时留在平台内存里，前端只碰编号和密文。
+ * 口令交进来之前由前端做 NFC 规范化
+ */
+export interface BackupPlatform {
+  /** 加密备份，返回文件内容（UTF-8 的 JSON 文本）。secretIds 是要带上的保险箱条目，不存在的跳过；没有保险箱的平台忽略 */
+  seal(passphrase: string, createdAt: string, app: string, data: string, secretIds: string[]): Promise<string>;
+  /** 解密备份文件。口令不对、文件被改过、格式不认识都抛错，文案直接给用户看。会替换掉上一次 open 留下的机密 */
+  open(passphrase: string, file: string): Promise<BackupOpenResult>;
+  /** ids 里本机保险箱已经有的那些（只查有没有，不读内容）；没有保险箱的平台返回空 */
+  existingSecrets(ids: string[]): Promise<string[]>;
+  /**
+   * 把上一次 open 留下的机密写进保险箱，一次写完（要么全写、要么都不写），写完清掉暂存。
+   * from 是备份里的编号，to 是本机编号；to 只能以 .password / .privateKey / .passphrase 结尾。
+   * 没有保险箱的平台（网页端）不提供
+   */
+  applySecrets?(writes: { from: string; to: string }[]): Promise<void>;
+  /** 清掉上一次 open 留下的机密（取消、出错、导回完成后都调） */
+  discard(): Promise<void>;
+  /**
+   * 桌面端：弹系统的选文件框选一个备份文件，由应用进程读出来。云盘里“仅在线”的文件网页内核读不出来
+   * （docs/handbook/pitfalls.md），备份又常放在云盘里。取消返回 null；读不了、超过 64 MB、不是文本时抛错（文案直接给用户看）。
+   * 网页端没有这项，用网页的选文件框
+   */
+  pickFile?(): Promise<LocalTextFile | null>;
+}
+
 /** 别的 SSH 软件默认存配置的位置，以及在那里读到的文件。一键导入用，见 core/importers/local.ts */
 export interface LocalConfigFiles {
   /** 来源，取值同 core/importers/types.ts 的 ImportSource；不认识的界面会忽略 */
@@ -465,6 +505,8 @@ export interface SshBackend {
   readonly secrets: SecretStore;
   /** 云同步要的平台能力（docs/specs/sync.md）。网页端没有：M2 不支持同步 */
   readonly sync?: SyncPlatform;
+  /** 完整备份的加解密（docs/specs/backup.md）。没有这项的平台不显示「备份与恢复」 */
+  readonly backup?: BackupPlatform;
   /** 把本地生成的文件（如导出的连接）存给用户：桌面端存进“下载”目录并返回完整路径；网页端交给浏览器下载并返回文件名 */
   saveFile(name: string, data: Uint8Array): Promise<string>;
   /**

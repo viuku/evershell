@@ -33,6 +33,7 @@ import { closeManagerAfterConnect } from '../../core/settings';
 import { PersistentStore } from '../../core/storage';
 import { useStore } from '../../core/store';
 import type { SshBackend } from '../../types';
+import { BackupDialog } from '../backup/BackupDialog';
 import { useDialogs } from '../common/Dialogs';
 import {
   CollapseAllIcon,
@@ -94,6 +95,8 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   const [edit, setEdit] = useState<EditTarget | null>(null);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [importOpen, setImportOpen] = useState(openImport);
+  /** 从导入连接窗口选了「EverShell 完整备份」 */
+  const [backupOpen, setBackupOpen] = useState(false);
   useEffect(() => {
     if (importSeq > 0) setImportOpen(true);
   }, [importSeq]);
@@ -532,7 +535,18 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
           backend={backend}
           onClose={() => setImportOpen(false)}
           onImported={(folderIds) => openFolders.set((o) => ({ ...o, ...Object.fromEntries(folderIds.map((id) => [id, true])) }))}
+          onOpenBackup={
+            backend.backup
+              ? () => {
+                  setImportOpen(false);
+                  setBackupOpen(true);
+                }
+              : undefined
+          }
         />
+      )}
+      {backupOpen && backend.backup && (
+        <BackupDialog backend={backend} platform={backend.backup} initialMode="import" onClose={() => setBackupOpen(false)} />
       )}
       {menu && <ContextMenu state={menu} onClose={() => setMenu(null)} />}
     </Frame>

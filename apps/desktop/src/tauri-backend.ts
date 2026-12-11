@@ -331,6 +331,25 @@ const sync: SyncPlatform = {
   disabledReason: DEBUG_BUILD ? '调试版不启动云同步：调试版和正式版共用本机数据，同时同步会互相覆盖。' : undefined,
 };
 
+// packages/ui 的入口没导出这两个类型，从 SshBackend 上取（types.ts 的 BackupPlatform、BackupOpenResult）
+type BackupPlatform = NonNullable<SshBackend['backup']>;
+type BackupOpenResult = Awaited<ReturnType<BackupPlatform['open']>>;
+
+/**
+ * 完整备份，见 src-tauri/src/backup.rs（docs/specs/backup.md）。机密原文只在 Rust：导出时 Rust 自己去保险箱取，
+ * 导回时解开的机密留在 Rust 的内存里，等 applySecrets 写进保险箱或 discard 清掉，这边只拿到编号和密文。
+ * 选文件、读文件也交给 Rust：备份常放在网盘里，“仅在线”的文件网页内核读不出来（src-tauri/src/local_file.rs）
+ */
+const backup: BackupPlatform = {
+  seal: (passphrase, createdAt, app, data, secretIds) =>
+    call<string>('backup_seal', { passphrase, createdAt, app, data, secretIds }),
+  open: (passphrase, file) => call<BackupOpenResult>('backup_open', { passphrase, file }),
+  existingSecrets: (ids) => call<string[]>('backup_existing_secrets', { ids }),
+  applySecrets: (writes) => call('backup_apply_secrets', { writes }),
+  discard: () => call('backup_discard'),
+  pickFile: () => call<LocalTextFile | null>('backup_pick_file'),
+};
+
 // ---------- AI 接入（docs/specs/ai-channel.md），和 src-tauri/src/ai_channel.rs 对应 ----------
 // Rust 只转交：收到 AI 的请求发 `ai-request` 事件给主窗口，前端答复后用 `ai_reply` 送回
 
@@ -406,6 +425,7 @@ export const tauriBackend: SshBackend = {
   },
   secrets,
   sync,
+  backup,
   // WKWebView 不处理 <a download>，交给 Rust 写进"下载"目录
   saveFile: (name, data) =>
     invoke<string>('save_download', data, { headers: { 'x-name': encodeURIComponent(name) } }).catch(rethrow),

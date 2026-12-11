@@ -74,7 +74,7 @@ function resolveSameId(
 }
 
 /** 比较服务器是否完全相同时用的样子：去掉 id、时间，引用换成去重后的 id；端口转发规则的 id 是内部编号，不比 */
-function serverShape(s: ServerRecord | Omit<ServerRecord, 'lastConnectedAt'>, map: (id: string | null, kind: 'parent' | 'key' | 'jump') => string | null): unknown {
+export function serverShape(s: ServerRecord | Omit<ServerRecord, 'lastConnectedAt'>, map: (id: string | null, kind: 'parent' | 'key' | 'jump') => string | null): unknown {
   const { id: _id, createdAt: _c, updatedAt: _u, ...rest } = stripServer(s);
   return {
     ...rest,

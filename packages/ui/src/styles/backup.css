@@ -1,0 +1,253 @@
+/* 「备份与恢复」窗口（docs/specs/backup.md「界面」，设计稿方案 B）。
+   主窗口和连接管理器窗口都会打开它，所以不依赖只在主窗口引入的 panels.css、sync.css */
+
+.bk-mode {
+  display: flex;
+  justify-content: center;
+  padding: 6px 20px 8px;
+}
+
+.bk-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 20px 0;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.bk-body p {
+  margin: 0;
+}
+
+.bk-muted {
+  color: var(--muted);
+}
+
+.bk-error {
+  color: var(--danger);
+}
+
+.bk-ok {
+  color: var(--ok);
+}
+
+/* 橙色提示框：文件里有全部密码和私钥 */
+.bk-warn {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+
+.bk-warn__icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--warn);
+}
+
+.bk-warn b {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+/* 标签在左、输入框在右 */
+.bk-form {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px 10px;
+  align-items: center;
+}
+
+.bk-form__label {
+  text-align: right;
+}
+
+.bk-form__stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bk-form__stack > .field,
+.bk-form > .field {
+  width: 100%;
+}
+
+.bk-file {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.bk-file > .field {
+  flex: 1 1 auto;
+}
+
+/* 选择文件 › 预览 › 完成 */
+.bk-steps {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.bk-steps__on {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.bk-busy {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 14px 0;
+  color: var(--muted);
+}
+
+.bk-spin {
+  animation: bk-spin 0.8s linear infinite;
+}
+
+@keyframes bk-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bk-spin {
+    animation: none;
+  }
+}
+
+/* 预览表：新增 / 已存在 / 与本机不同 */
+.bk-table {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-collapse: separate;
+  border-spacing: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--content);
+  font-variant-numeric: tabular-nums;
+}
+
+.bk-table th,
+.bk-table td {
+  height: 22px;
+  padding: 2px 10px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bk-table th {
+  border-bottom: 1px solid var(--line);
+  background: var(--bar);
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.bk-table th:first-child,
+.bk-table td:first-child {
+  text-align: left;
+}
+
+.bk-table tbody tr:nth-child(even) {
+  background: var(--zebra);
+}
+
+.bk-table__zero {
+  color: var(--muted);
+}
+
+.bk-table__diff {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+/* 与本机不同的项、启动命令 */
+.bk-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--content);
+}
+
+.bk-box__list {
+  max-height: 66px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.bk-box__choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.bk-commands {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 12px;
+  max-height: 88px;
+  margin: 0;
+  overflow: auto;
+}
+
+.bk-commands dt {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bk-commands dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.bk-done {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 0 2px;
+}
+
+.bk-done__icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--ok);
+}
+
+.bk-done__text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.bk-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 20px 16px;
+}
+
+.bk-actions__left {
+  margin-right: auto;
+}
+
+.bk-actions__main {
+  min-width: 64px;
+}

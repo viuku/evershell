@@ -4707,9 +4707,11 @@ dependencies = [
  "serde-wasm-bindgen",
  "ssh-core",
  "tokio",
+ "vault",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zeroize",
 ]
 
 [[package]]

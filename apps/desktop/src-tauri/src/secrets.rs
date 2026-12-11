@@ -136,6 +136,56 @@ impl Secrets {
         self.lock().remove(id)
     }
 
+    /// 一次取出多条（完整备份导出时用），没有的不放进结果。只读保险箱：开发期留在钥匙串里的旧条目
+    /// 每条都要查一次钥匙串，正式版里没有这种数据，不为它挨个查；还没有保险箱时为空，不新建钥匙
+    pub fn get_many(&self, ids: &[String]) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
+        ids.iter().try_for_each(|id| check_id(id))?;
+        let mut inner = self.lock();
+        let Some(opened) = inner.open(false)? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut found = BTreeMap::new();
+        for id in ids {
+            if let Some(secret) = opened.vault.get(&opened.key, id).map_err(|e| e.to_string())? {
+                found.insert(id.clone(), Zeroizing::new(secret));
+            }
+        }
+        Ok(found)
+    }
+
+    /// 一次写入多条，只写一次文件：要么全写进去，要么都没写（写文件失败时内存里也不改）。
+    /// 内容和现有的一样的跳过，全都一样就不碰文件（同一份备份导回两次，第二次保险箱不变）。
+    /// 开发期的旧钥匙串条目不删：保险箱优先读，留着也读不到
+    pub fn set_many(&self, entries: &[(String, Zeroizing<String>)]) -> Result<(), String> {
+        entries.iter().try_for_each(|(id, _)| check_id(id))?;
+        let mut inner = self.lock();
+        let changed: Vec<&(String, Zeroizing<String>)> = match inner.open(false)? {
+            // 现有的那条解不开（坏了）也算不同，用新的盖掉
+            Some(opened) => entries
+                .iter()
+                .filter(|(id, secret)| {
+                    let current = opened.vault.get(&opened.key, id).ok().flatten().map(Zeroizing::new);
+                    current.as_deref().map(String::as_str) != Some(secret.as_str())
+                })
+                .collect(),
+            None => entries.iter().collect(),
+        };
+        if changed.is_empty() {
+            return Ok(());
+        }
+        inner.update(|vault, key| changed.iter().try_for_each(|(id, secret)| vault.set(key, id, secret)))
+    }
+
+    /// ids 里保险箱已经有的那些，按 ids 的顺序。只查有没有，不解密；还没有保险箱时为空，不新建钥匙
+    pub fn existing(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        ids.iter().try_for_each(|id| check_id(id))?;
+        let mut inner = self.lock();
+        let Some(opened) = inner.open(false)? else {
+            return Ok(Vec::new());
+        };
+        Ok(ids.iter().filter(|id| opened.vault.contains(id)).cloned().collect())
+    }
+
     /// 每条机密的摘要（带钥匙的 HMAC，算法见 `vault::Vault::digests`），同步拿它发现保险箱的改动。
     /// 不含不走 secret 集合的条目；还没有保险箱时为空
     pub fn digests(&self) -> Result<BTreeMap<String, String>, String> {
@@ -537,22 +587,23 @@ fn set_aside(path: &Path, reason: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 测试用的内存钥匙串和临时目录，完整备份的测试（backup.rs）也用
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
 
     /// 内存里的钥匙串，克隆后共享同一份数据，测试里可以直接查看
     #[derive(Clone, Default)]
-    struct MemoryKeychain {
+    pub(crate) struct MemoryKeychain {
         items: Arc<Mutex<HashMap<String, String>>>,
         /// 为 true 时所有操作都报错，模拟钥匙串被锁或拒绝授权
         broken: Arc<Mutex<bool>>,
     }
 
     impl MemoryKeychain {
-        fn items(&self) -> HashMap<String, String> {
+        pub(crate) fn items(&self) -> HashMap<String, String> {
             self.items.lock().unwrap().clone()
         }
 
@@ -585,20 +636,20 @@ mod tests {
     }
 
     /// 每个测试一个临时目录，用完删掉
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("evershell-secrets-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             Self(dir)
         }
 
-        fn vault(&self) -> PathBuf {
+        pub(crate) fn vault(&self) -> PathBuf {
             self.0.join("vault.json")
         }
 
-        fn files(&self) -> Vec<String> {
+        pub(crate) fn files(&self) -> Vec<String> {
             let mut names: Vec<_> = std::fs::read_dir(&self.0)
                 .map(|it| it.map(|e| e.unwrap().file_name().into_string().unwrap()).collect())
                 .unwrap_or_default();
@@ -1261,6 +1312,100 @@ mod tests {
         assert_eq!(secrets.get("sync.session").unwrap().as_deref(), Some("tok"));
         secrets.remove("sync.session").unwrap();
         assert_eq!(secrets.get("sync.session").unwrap(), None);
+    }
+
+    #[test]
+    fn get_many_reads_only_what_exists() {
+        let dir = TempDir::new("get-many");
+        let keychain = MemoryKeychain::default();
+        let secrets = Secrets::new(dir.vault(), keychain.clone());
+        let ids = vec!["srv_1.password".to_owned(), "srv_2.password".to_owned()];
+        assert!(secrets.get_many(&ids).unwrap().is_empty(), "还没有保险箱");
+        assert!(keychain.items().is_empty(), "不新建钥匙");
+
+        secrets.set("srv_1.password", "p1").unwrap();
+        let found = secrets.get_many(&ids).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["srv_1.password"]);
+        assert_eq!(found["srv_1.password"].as_str(), "p1");
+        // 开发期的旧钥匙串条目不读（正式版里没有）
+        keychain.set("srv_2.password", "legacy").unwrap();
+        assert_eq!(secrets.get_many(&ids).unwrap().len(), 1);
+        for bad in ["", KEY_ACCOUNT, VAULT_ID_ENTRY] {
+            assert!(secrets.get_many(&[bad.to_owned()]).is_err(), "{bad}");
+        }
+    }
+
+    fn entries(pairs: &[(&str, &str)]) -> Vec<(String, Zeroizing<String>)> {
+        pairs.iter().map(|(id, v)| ((*id).to_owned(), Zeroizing::new((*v).to_owned()))).collect()
+    }
+
+    #[test]
+    fn set_many_writes_once_and_skips_unchanged() {
+        let dir = TempDir::new("set-many");
+        let keychain = MemoryKeychain::default();
+        let secrets = Secrets::new(dir.vault(), keychain.clone());
+        // 空的什么都不做
+        secrets.set_many(&[]).unwrap();
+        assert!(keychain.items().is_empty() && dir.files().is_empty());
+
+        // 还没有保险箱：新建钥匙和保险箱，一次写进去
+        secrets.set_many(&entries(&[("srv_1.password", "p1"), ("key_1.privateKey", "k1")])).unwrap();
+        let reopened = Secrets::new(dir.vault(), keychain.clone());
+        assert_eq!(reopened.get("srv_1.password").unwrap().as_deref(), Some("p1"));
+        assert_eq!(reopened.get("key_1.privateKey").unwrap().as_deref(), Some("k1"));
+
+        // 内容全都一样：不碰文件（重写的话 nonce 会变，字节就不一样了）
+        let before = std::fs::read(dir.vault()).unwrap();
+        secrets.set_many(&entries(&[("srv_1.password", "p1"), ("key_1.privateKey", "k1")])).unwrap();
+        assert_eq!(std::fs::read(dir.vault()).unwrap(), before);
+
+        // 有一条不同就写，一样的那条内容不变
+        secrets.set_many(&entries(&[("srv_1.password", "p1"), ("key_1.privateKey", "k2"), ("srv_2.password", "p2")])).unwrap();
+        let reopened = Secrets::new(dir.vault(), keychain);
+        assert_eq!(reopened.get("srv_1.password").unwrap().as_deref(), Some("p1"));
+        assert_eq!(reopened.get("key_1.privateKey").unwrap().as_deref(), Some("k2"));
+        assert_eq!(reopened.get("srv_2.password").unwrap().as_deref(), Some("p2"));
+
+        // 有一条编号不合规就整个拒绝，一条都不写
+        let before = std::fs::read(dir.vault()).unwrap();
+        assert!(secrets.set_many(&entries(&[("srv_3.password", "p3"), (VAULT_ID_ENTRY, "x")])).is_err());
+        assert_eq!(std::fs::read(dir.vault()).unwrap(), before);
+        assert_eq!(secrets.get("srv_3.password").unwrap(), None);
+    }
+
+    #[test]
+    fn set_many_write_failure_changes_nothing() {
+        let dir = TempDir::new("set-many-fail");
+        let keychain = MemoryKeychain::default();
+        let secrets = Secrets::new(dir.vault(), keychain.clone());
+        secrets.set("srv_1.password", "old").unwrap();
+        let before = std::fs::read(dir.vault()).unwrap();
+        // 临时文件的位置被目录占着，写文件必然失败
+        let blocker = dir.vault().with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+
+        assert!(secrets.set_many(&entries(&[("srv_1.password", "new"), ("srv_2.password", "p2")])).is_err());
+        assert_eq!(secrets.get("srv_1.password").unwrap().as_deref(), Some("old"), "内存里也没改");
+        assert_eq!(secrets.get("srv_2.password").unwrap(), None);
+        assert_eq!(std::fs::read(dir.vault()).unwrap(), before);
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(Secrets::new(dir.vault(), keychain).get("srv_1.password").unwrap().as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn existing_only_returns_present_ids() {
+        let dir = TempDir::new("existing");
+        let keychain = MemoryKeychain::default();
+        let secrets = Secrets::new(dir.vault(), keychain.clone());
+        let ids: Vec<String> = ["srv_2.password", "srv_1.password", "key_1.passphrase"].map(String::from).to_vec();
+        assert!(secrets.existing(&ids).unwrap().is_empty(), "还没有保险箱");
+        assert!(keychain.items().is_empty(), "不新建钥匙");
+
+        secrets.set("srv_1.password", "p1").unwrap();
+        secrets.set("srv_2.password", "p2").unwrap();
+        assert_eq!(secrets.existing(&ids).unwrap(), ["srv_2.password", "srv_1.password"]);
+        assert!(secrets.existing(&[]).unwrap().is_empty());
+        assert!(secrets.existing(&[KEY_ACCOUNT.to_owned()]).is_err());
     }
 
     /// 会真的往系统钥匙串写一条测试数据（服务名带 .test 后缀，用完即删），所以默认忽略。

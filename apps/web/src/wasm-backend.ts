@@ -1,4 +1,4 @@
-import init, { WebSession } from '@evershell/ssh-wasm';
+import init, { backupOpen, backupSeal, WebSession } from '@evershell/ssh-wasm';
 import { browserDownload, HostKeyError } from '@evershell/ui';
 import type {
   ConnectOptions,
@@ -32,6 +32,45 @@ function connectError(err: unknown): never {
   }
   rethrow(err);
 }
+
+// packages/ui 的入口没导出这两个类型，从 SshBackend 上取（types.ts 的 BackupPlatform、BackupOpenResult）
+type BackupPlatform = NonNullable<SshBackend['backup']>;
+type BackupOpenResult = Awaited<ReturnType<BackupPlatform['open']>>;
+
+/** 等界面先画出「正在加密…」「正在解密…」再开始算：派生要占住主线程 1～3 秒 */
+function afterPaint(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+}
+
+/**
+ * 完整备份（docs/specs/backup.md），加解密和桌面端是同一份 Rust 代码（crates/vault，经 crates/ssh-wasm 导出）。
+ * 网页端没有保险箱：导出的备份不带密码和私钥；导回时只拿到机密的编号，原文在 WASM 里就清零了，
+ * 所以不提供 applySecrets、pickFile，existingSecrets 总是空的
+ */
+const backup: BackupPlatform = {
+  async seal(passphrase, createdAt, app, data) {
+    ready ??= init();
+    await ready;
+    await afterPaint();
+    try {
+      return backupSeal(passphrase, createdAt, app, data);
+    } catch (err) {
+      rethrow(err);
+    }
+  },
+  async open(passphrase, file) {
+    ready ??= init();
+    await ready;
+    await afterPaint();
+    try {
+      return backupOpen(passphrase, file) as BackupOpenResult;
+    } catch (err) {
+      rethrow(err);
+    }
+  },
+  existingSecrets: async () => [],
+  discard: async () => {},
+};
 
 /** 浏览器里没有钥匙串，界面不提供"记住密码" */
 const noSecrets: SecretStore = {
@@ -195,6 +234,7 @@ export function createWasmBackend(getRelay: () => RelayConfig): SshBackend {
       return new WasmSession(session);
     },
     secrets: noSecrets,
+    backup,
     saveFile: async (name, data) => browserDownload(name, data),
   };
 }

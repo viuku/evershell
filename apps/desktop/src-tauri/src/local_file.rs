@@ -2,7 +2,7 @@
 //!
 //! 网页里的 `<input type="file">` 是 WKWebView 的网页进程去读，OneDrive、iCloud 里“仅在线”的文件
 //! （本机只有占位，读的时候才下载）它读不出来，选了没反应（docs/handbook/pitfalls.md）。
-//! 应用自己的进程去读，系统会先把文件下载下来。
+//! 应用自己的进程去读，系统会先把文件下载下来。选私钥文件、导入完整备份（backup.rs）都走这里。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ pub struct PickedFile {
     text: String,
 }
 
-/// 内容是私钥：交给前端（序列化）以后清零这一份
+/// 内容可能是私钥：交给前端（序列化）以后清零这一份
 impl Drop for PickedFile {
     fn drop(&mut self) {
         self.text.zeroize();
@@ -50,26 +50,42 @@ pub fn pick_one() -> Result<Option<PathBuf>, String> {
 
 /// 读选中的私钥文件。文件在云盘里、本机只有占位时，这里会等系统把它下载下来
 pub fn read_key_file(path: &Path) -> Result<PickedFile, String> {
+    read_text_file(path, MAX_KEY_BYTES).map_err(|e| match e {
+        ReadError::Io(message) => message,
+        ReadError::TooLarge { name } => format!("「{name}」超过 1 MB，可能不是私钥文件"),
+        ReadError::NotText { name } => format!("「{name}」不是文本文件，可能不是私钥文件"),
+    })
+}
+
+/// [`read_text_file`] 失败的原因。超限、不是文本时各个调用方的说法不同，由调用方拼文案
+pub enum ReadError {
+    /// 读不了，已经是完整的提示：「无法读取「文件名」：原因」，云盘里的另加联网的提示
+    Io(String),
+    TooLarge { name: String },
+    NotText { name: String },
+}
+
+/// 读用户选的文本文件（UTF-8），最多 `max_bytes` 字节：多读 1 字节，读到了就是超限。
+/// 内容可能是私钥：出错返回时也清零，交出去的 [`PickedFile`] 丢弃时清零。
+/// 文件在云盘里、本机只有占位时，这里会等系统把它下载下来
+pub fn read_text_file(path: &Path, max_bytes: u64) -> Result<PickedFile, ReadError> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    // 读出来的是私钥，出错返回时也清零
     let mut bytes = Zeroizing::new(Vec::new());
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_KEY_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| {
-            let hint = if in_cloud_folder(path) { "。如文件存放在云盘中，请联网后重试" } else { "" };
-            format!("无法读取「{name}」：{}{hint}", ssh_core::describe_local_io(&e))
-        })?;
-    if bytes.len() as u64 > MAX_KEY_BYTES {
-        return Err(format!("「{name}」超过 1 MB，可能不是私钥文件"));
+    if let Err(e) = std::fs::File::open(path).and_then(|f| f.take(max_bytes + 1).read_to_end(&mut bytes)) {
+        let hint = if in_cloud_folder(path) { "。如文件存放在云盘中，请联网后重试" } else { "" };
+        return Err(ReadError::Io(format!("无法读取「{name}」：{}{hint}", ssh_core::describe_local_io(&e))));
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err(ReadError::TooLarge { name });
     }
     let text = match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => text,
         Err(e) => {
             e.into_bytes().zeroize();
-            return Err(format!("「{name}」不是文本文件，可能不是私钥文件"));
+            return Err(ReadError::NotText { name });
         }
     };
     Ok(PickedFile { name, text })
@@ -107,6 +123,23 @@ mod tests {
         assert!(read_key_file(&binary).err().unwrap().contains("不是文本文件"));
         let huge = temp_file("big.txt", &vec![b'a'; (MAX_KEY_BYTES + 1) as usize]);
         assert!(read_key_file(&huge).err().unwrap().contains("超过 1 MB"));
+    }
+
+    #[test]
+    fn read_text_file_limits_and_checks_utf8() {
+        // 正好 max 字节可以，多 1 字节就超限
+        let exact = temp_file("exact.txt", "文本ab".as_bytes());
+        let Ok(picked) = read_text_file(&exact, 8) else { panic!("8 字节应该读得出来") };
+        assert_eq!((picked.name.as_str(), picked.text.as_str()), ("exact.txt", "文本ab"));
+        assert!(matches!(read_text_file(&exact, 7), Err(ReadError::TooLarge { name }) if name == "exact.txt"));
+
+        let binary = temp_file("blob.bin", &[b'{', 0xff, 0xfe, b'}']);
+        assert!(matches!(read_text_file(&binary, 1024), Err(ReadError::NotText { name }) if name == "blob.bin"));
+
+        let Err(ReadError::Io(message)) = read_text_file(Path::new("/nonexistent/evershell/a.evershell-backup"), 1024) else {
+            panic!("不存在的文件应该报读不了");
+        };
+        assert!(message.starts_with("无法读取「a.evershell-backup」："), "{message}");
     }
 
     #[test]
