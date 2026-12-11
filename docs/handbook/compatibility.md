@@ -89,14 +89,12 @@
 | CentOS 7 | 老内核没有 MemAvailable | 2026-12-09 通过（gawk 4.0.2）。但容器共用宿主机的新内核，`/proc/meminfo` 里有 MemAvailable，老内核的退路仍没实测，要真的 CentOS 7 虚拟机或服务器 |
 | Alpine / BusyBox | 进程列表靠 awk；BusyBox 的 awk 应该支持用到的写法；`getconf` 可能没有，取不到页大小时按 4K 算 | 2026-12-09 通过（Alpine 3.25，BusyBox 1.38）：进程页取到了用户和命令行（BusyBox 的 `ps` 不认 `-eww`，走了退路）；没有 `ss`，网络页显示提示；这个镜像里有 `getconf`，没 `getconf` 的情况没测 |
 | 各种 awk | 用到 `getline` 读进变量、`match`、`split`、`substr`，不碰 `$0` 和字符串常量 | 2026-10-23 在 macOS 自带 awk 上，经 sh / bash / zsh / tcsh / csh 跑过。2026-12-09 同一份 `/proc` 快照分别交给 mawk 1.3.4、gawk 5.2.1、BusyBox 1.37 的 awk，输出一字不差（含名字带括号和空格的进程 `x) y (z`）；在服务器上实跑过 mawk（Debian 13、Ubuntu 20.04 / 24.04）、gawk 5.1.0（Ubuntu 22.04）、gawk 4.0.2（CentOS 7）、BusyBox 1.38 的 awk（Alpine） |
-| Docker 容器里 | `/proc` 显示的是宿主机的内存，用户会误以为内存很多；应读 cgroup 的限制 | 未处理。2026-12-09 实测确认：限了 1 GB 内存的容器显示 16.9 GB（整个 Docker 虚拟机的内存）；磁盘只列出 `/etc/hosts`（Alpine 是 `/etc/hostname`）这一个绑定挂载进来的文件，大小是宿主机那块盘的，容器自己的根目录（overlay）不显示 |
+| Docker 容器里 | `/proc` 显示的是宿主机的内存，用户会误以为内存很多；磁盘里容器的根目录是 overlay，`/etc/hosts` 这类文件是从宿主机绑定挂载进来的 | 2026-12-10 处理：内存读 cgroup 的限制和用量，磁盘列出容器的根目录、不列绑定挂载进来的单个文件，算法见规格 [monitor-tabs.md](../specs/monitor-tabs.md#解析规则)的“容器里的磁盘”“容器里的内存”。同日在 Docker Desktop（cgroup v2）上经 SSH 实测，数字按界面的显示写：限 1 GB 的 Debian 13、Alpine 3.25 容器，内存总量由整个 Docker 虚拟机的 15.7G（16.9 GB）变为 1.0G；限 512 MB 的 CentOS 7 容器变为 512M；不限内存的 Debian 13、Alpine 容器仍为 15.7G。磁盘由 `/etc/hosts`（Alpine 为 `/etc/hostname`）变为 `/`，挂了卷的 Debian 容器为 `/` 和卷 `/data`。没处理的：交换分区、CPU 占用在容器里仍是宿主机的；cgroup v1 和 `memory.stat` 扣缓存的算法只有单元测试，宿主机是 cgroup v2，没有真机实测；`--cgroupns=host` 起的容器、限制只设在上层 cgroup 的照旧显示宿主机内存 |
 | 非英文语言环境 | 命令输出会变 | 命令里已经强制 `LC_ALL=C` |
 | 登录脚本会打印文字 | 污染命令输出和 SFTP 数据 | SFTP 有已知问题（[pitfalls.md](pitfalls.md#sftp-报-packet-length-limit-exceeded2026-10-18)） |
 | 挂死的网络文件系统（NFS） | `df` 卡住不返回，杀也杀不掉 | 2026-11-24 起磁盘单独一条命令，超时只影响磁盘（快照里 `disksStale` 为 true），三次超时后这条连接不再采磁盘（[architecture.md](architecture.md#运行时约定)）；超时逻辑用假服务器测过（`monitor.rs` 的 `hung_df`），没在真 NFS 上试 |
 | macOS / BSD 服务器 | 没有 `/proc` | 应该显示“不支持”而不是报错；test-sshd 上是 `supported=false` |
 | 进程页、网络页开着时 | 同一条命令末尾多跑 `ps`、`ls -l /proc/*/exe`、`ss`（规格 [monitor-tabs.md](../specs/monitor-tabs.md)）。BusyBox 的 `ps` 不认 `user:32`（`-e` 它会忽略），报错后退回 `ps -o pid,user,args`；没有 `ss`（最小化的容器、很老的系统）网络页显示提示；不是 root 登录看不到别的用户的进程：网络页那几行 PID 和名称为「-」，进程页的位置为空 | 2026-12-09 在上面几种 Linux 上以普通用户实测：进程页每台都取到了用户和命令行；有 `ss` 的几台，网络页里测试自己那条 SSH 连接归到了 sshd 的监听端口上（CentOS 7 的 `ss` 是 iproute2-ss170501，已经认 `-H`，不带 `-H` 的退路没测到）；Alpine 没有 `ss`，显示提示 |
-
-建议的改法（做的时候再定）：容器里读 cgroup v2 的 `memory.max` / `memory.current`（附录 C 2.6）。
 
 ## 终端显示
 
@@ -138,8 +136,8 @@
 脚本是 `scripts/compat-matrix.sh`（2026-12-09 加，开头的注释写了用法）。它用 Docker 起各版本的服务器容器，跑[服务器矩阵](#服务器矩阵)里说的三层测试，再加上监控 awk 的对比。
 
 - **Docker 在哪**：本机不用开 Docker。2026-12-09 用的是所有者家里那台 Windows 电脑上的 Docker Desktop。本机只装 Docker 命令行，设 `DOCKER_HOST=ssh://用户@地址`，经 SSH 指挥那边的 Docker；登录用的私钥交给 ssh-agent。那台电脑的地址和账号不写进公开仓库。
-- **步骤**：`scripts/compat-matrix.sh up` 起容器，并在一个 `rust:alpine` 容器里把测试编成 Linux 静态程序；镜像都拉好时约 7 分钟，第一次还要拉镜像。然后 `test` 约 3 分钟（本机那层用的桌面端测试程序要先编好，第一次多几分钟）。最后 `down` 删容器和卷，加 `--images` 连基础镜像一起删。`all` 把三步连着跑。某台没起来时（多半是下载软件包时网络出错），`up 名字…` 只重做那几台。
-- **容器**：每台服务器一个容器，名字以 `evershell-compat-` 开头，装好 OpenSSH（有的还有 Dropbear），加一个测试用户 `tester`。sshd 用发行版的默认配置，只在前面加几行（sshd 取第一次出现的值）：调大 `MaxStartups`、打开详细日志、关掉 `PerSourcePenalties`（原因见 [pitfalls.md](pitfalls.md#新版-openssh-会拒绝连上却不登录的来源连着跑检查时测试偶发失败2026-11-27)），CentOS 7 再加 `UseDNS no`。端口 22110–22179，只绑 Docker 那台机器的 127.0.0.1。
+- **步骤**：`scripts/compat-matrix.sh up` 起容器，并在一个 `rust:alpine` 容器里把测试编成 Linux 静态程序；镜像都拉好时约 7 分钟，第一次还要拉镜像。然后 `test` 约 3 分钟（本机那层用的桌面端测试程序要先编好，第一次多几分钟）。最后 `down` 删容器和卷，加 `--images` 连基础镜像一起删。`all` 把三步连着跑。某台没起来时（多半是下载软件包时网络出错），`up 名字…` 只重做那几台。开跑前先 `docker ps -a` 看那台机器上有没有 `evershell-compat-` 开头的容器：有就是别的会话的矩阵还开着，`up` 会删掉同名的容器重建、`down` 会全删，端口也会冲突，要先问清楚（2026-12-10 遇到过，那次另起了别的名字的容器、不发布端口，只在容器里跑测试）。
+- **容器**：每台服务器一个容器，名字以 `evershell-compat-` 开头，装好 OpenSSH（有的还有 Dropbear），加一个测试用户 `tester`。sshd 用发行版的默认配置，只在前面加几行（sshd 取第一次出现的值）：调大 `MaxStartups`、打开详细日志、关掉 `PerSourcePenalties`（原因见 [pitfalls.md](pitfalls.md#新版-openssh-会拒绝连上却不登录的来源连着跑检查时测试偶发失败2026-11-27)），CentOS 7 再加 `UseDNS no`。端口 22110–22179，只绑 Docker 那台机器的 127.0.0.1。Debian 13 限 1 GB 内存、Alpine 限 512 MB（脚本里的 `mem_limit`，2026-12-10 起 Alpine 也限），汇总里每台记一行监控采到的内存总量和磁盘列表，限了内存的应显示限制的大小。
 - **测试怎么连**：“SFTP 全套”要在服务器本机看文件，所以编好的 `real_server` 放进容器里，以 `tester` 身份连 127.0.0.1；探针（`compat_probe`，脚本运行时生成，不在仓库里）也在容器里跑。“终端”那层由脚本经同一个 SSH 把端口转发到本机的同号端口（测试会核对端口号），再设 `SSH_E2E_ADDR`、`SSH_E2E_USER`、`SSH_E2E_KEY` 跑 `cargo test`。
 - **凭据**：测试用的私钥（Ed25519、ECDSA、RSA 各一把）、一把冒充“钥匙变了”的主机密钥、测试用户的密码，都是 `up` 时临时生成，放在 `target/compat/`，`down` 时删掉。
 - **结果**：汇总在 `target/compat/logs/summary.txt`，每台每层的完整输出在同一目录（`test-in-端口.log`、`test-probe.log`、`test-net-core-端口.log` 等）。已知的测试假设造成的失败（见问题清单最后一条），汇总里会注明。

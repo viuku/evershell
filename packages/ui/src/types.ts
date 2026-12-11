@@ -216,6 +216,7 @@ export interface MonitorSnapshot {
   /** CPU 时间按用途分；第一次采样为 null */
   cpuDetail: CpuDetail | null;
   cpuCores: number;
+  /** 容器里 cgroup 限得比宿主机内存小时，是容器的限制和用量；交换分区总是宿主机的 */
   memTotal: number;
   memUsed: number;
   swapTotal: number;
@@ -229,7 +230,7 @@ export interface MonitorSnapshot {
    * cpuPercent 是两次采样之间的占用，和 top 一样 100 表示占满一个核，可以超过 100；第一次采样为 0。
    */
   procs: { pid: number; name: string; memBytes: number; cpuPercent: number }[];
-  /** 真实文件系统的挂载点（不含 tmpfs、overlay 等）。device 如 /dev/vda1，fsType 如 ext4，拿不到时为空字符串 */
+  /** 真实文件系统的挂载点（不含 tmpfs、overlay 等；容器的根目录 overlay 例外）。device 如 /dev/vda1，fsType 如 ext4，拿不到时为空字符串 */
   disks: { mount: string; size: number; used: number; avail: number; device: string; fsType: string }[];
   /** 磁盘那条命令卡住了（比如挂死的网络盘），disks 是上次的结果；旧后端不给时当 false */
   disksStale?: boolean;

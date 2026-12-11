@@ -8,7 +8,8 @@
 #
 # 测四样：
 #   1. 容器里：real_server 测试编成 Linux 静态程序，在服务器容器里以测试用户运行、连 127.0.0.1
-#      （它的 SFTP 部分要在服务器本机看文件，只能这样跑）
+#      （它的 SFTP 部分要在服务器本机看文件，只能这样跑）。监控采到的内存总量和磁盘列表也记进汇总，
+#      其中 debian13、alpine 两台限制了内存（见 mem_limit），应显示限制的大小
 #   2. 探针（也在容器里）：主机密钥、钥匙对不上能否拦下、密码、走 PAM 的键盘交互、旧算法
 #   3. 监控的 awk：同一份 /proc 快照分别交给 mawk、gawk、BusyBox awk，输出应一字不差
 #   4. 本机经网络：real_server 里不碰本机文件的几项、桌面端 session 测试里的终端几项，连容器
@@ -289,14 +290,22 @@ proxy_env() {
   [ -z "$COMPAT_PROXY" ] || echo "-e http_proxy=$COMPAT_PROXY -e https_proxy=$COMPAT_PROXY"
 }
 
+# 限制内存的几台（docker run --memory 的值）：看监控显示的是容器的限制，还是整台机器（Docker 虚拟机）的内存。
+# 其余几台不限，监控应显示整台机器的内存
+mem_limit() { # 名字
+  case "$1" in
+    debian13) echo 1g ;;
+    alpine) echo 512m ;;
+  esac
+}
+
 setup_server() { # 名字 镜像 端口…
   name=$1 image=$2
   shift 2
   publish=
   for p in "$@"; do publish="$publish -p 127.0.0.1:$p:$p"; done
-  limit=
-  # 这台限制 1 GB 内存，看监控显示的是容器的限制还是整台机器的内存
-  [ "$name" != debian13 ] || limit="--memory 1g"
+  limit=$(mem_limit "$name")
+  [ -z "$limit" ] || limit="--memory $limit"
   docker rm -f "$prefix-$name" > /dev/null 2>&1 || true
   pull "$image"
   # shellcheck disable=SC2046,SC2086
@@ -404,6 +413,24 @@ record() { # 说明 日志
 "
 }
 
+# 监控第一次采样的内存总量和磁盘列表（real_server 的 monitor_two_consecutive_samples 打印的那行）。
+# 限了内存的容器应显示限制的大小，磁盘应有容器的根目录 /、没有 /etc/hosts 这类单个文件
+record_monitor() { # 说明 容器 日志
+  snap=$(grep -m1 '第一次采样' "$3" || true)
+  total=$(printf '%s' "$snap" | grep -o 'mem_total: [0-9]*' | grep -o '[0-9]*$' || true)
+  mounts=$(printf '%s' "$snap" | grep -o 'mount: "[^"]*"' | sed -e 's/^mount: "//' -e 's/"$//' | paste -s -d ' ' - || true)
+  limit=$(mem_limit "$2")
+  if [ -n "$limit" ]; then limit="容器限制 $limit"; else limit="容器不限内存"; fi
+  if [ -z "$total" ]; then
+    line="$1 监控：没取到采样，看 $(basename "$3")"
+  else
+    line="$1 监控：内存总量 $(awk -v b="$total" 'BEGIN { printf "%.0f MiB", b / 1048576 }')（$limit），磁盘 ${mounts:-无}"
+  fi
+  echo "$line"
+  summary="$summary$line
+"
+}
+
 in_container() { # 容器 程序 [环境变量 NAME=值 或 NAME…] -- [测试参数…]
   c=$1 prog=$2
   shift 2
@@ -452,6 +479,7 @@ run_tests() {
     # shellcheck disable=SC2086
     in_container "$c" real_server $e2e -- monitor_ --nocapture --test-threads=1 > "$logs/test-monitor-$port.log" 2>&1 || true
     record "$label 容器里" "$logs/test-in-$port.log"
+    record_monitor "$label 容器里" "$c" "$logs/test-monitor-$port.log"
   done <<EOF
 $TARGETS
 EOF
