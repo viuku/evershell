@@ -494,6 +494,11 @@ export interface SshBackend {
    */
   inspectPrivateKey?: (privateKey: string, passphrase?: string) => Promise<PrivateKeyInfo>;
   /**
+   * 本机装的等宽字体的名字（CSS 里能直接用的字体族名），终端字体选择用（docs/specs/terminal-font.md）。
+   * 平台列不出时返回 null；没有这项或返回 null 时，界面改用 core/fonts.ts 检测常见字体（网页端就是这样）
+   */
+  listFonts?(): Promise<string[] | null>;
+  /**
    * 点了主窗口的关闭按钮（桌面端）：handler 返回 true 才真的关，用来先问一句“确定关闭窗口吗”。
    * 返回取消函数。网页端关页签由浏览器管，没有这项
    */

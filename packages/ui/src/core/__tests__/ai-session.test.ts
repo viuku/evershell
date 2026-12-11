@@ -50,7 +50,7 @@ function setup() {
       } as unknown as SshSession;
     },
   } as unknown as SshBackend;
-  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false });
+  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false });
   const internals = manager as unknown as { connect(entry: unknown): Promise<void>; entries: Map<string, { term: Terminal }> };
   const id = manager.openSession(
     { serverId: 'srv_a', name: 'web', host: 'web.example', port: 22, user: 'root', auth: { type: 'password', password: 'x' } },

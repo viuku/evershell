@@ -375,6 +375,50 @@
   cursor: default;
 }
 
+/* 字体和字号一行（docs/specs/terminal-font.md） */
+.look__font {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line2);
+}
+
+.look__fontField {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.look__fontLabel {
+  font-weight: 500;
+}
+
+.look__fontField .dropdown {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.look__fontBtn {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 240px;
+  min-width: 0;
+  text-align: left;
+}
+
+.look__fontName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .look__size {
   display: flex;
   align-items: center;

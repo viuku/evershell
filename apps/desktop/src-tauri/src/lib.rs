@@ -5,6 +5,7 @@
 pub mod ai_channel;
 pub mod ai_files;
 mod commands;
+mod fonts;
 mod local_file;
 mod local_import;
 pub mod mcp;
@@ -84,6 +85,7 @@ pub fn run() {
             commands::import_find_local,
             commands::import_find_local_commands,
             commands::local_pick_key_file,
+            fonts::local_monospace_fonts,
             commands::key_inspect,
             commands::secret_get,
             commands::secret_set,
