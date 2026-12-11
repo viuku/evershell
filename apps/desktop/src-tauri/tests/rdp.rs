@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use evershell_desktop_lib::outlet::{self, Body, MoveError, Outlets};
 use evershell_desktop_lib::rdp::{RdpConnectError, RdpConnectOpts, RdpConnectReply, RdpManager};
 use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
 use ironrdp_connector::sspi::generator::NetworkRequest;
@@ -134,6 +135,8 @@ enum Seen {
 enum Control {
     /// 告诉客户端“会话已被管理员断开”（Set Error Info PDU），然后关掉连接
     Disconnect,
+    /// 再画一次左上角那块
+    Tile,
 }
 
 struct TestServer {
@@ -274,6 +277,7 @@ async fn serve_one(
                 send_disconnect(&mut framed, &result).await.map_err(other)?;
                 return Ok(());
             }
+            Err(Some(Control::Tile)) => send_tile(&mut framed).await.map_err(other)?,
             Err(None) => return Ok(()),
         }
     }
@@ -720,4 +724,163 @@ async fn impostor_with_recorded_certificate_fails_in_tls() {
             other => panic!("{name}：冒充者不应建成 TLS：{other:?}"),
         }
     }
+}
+
+// ---------- 标签换窗口：出口、暂停、接上（docs/specs/tab-windows.md，src/outlet.rs） ----------
+
+/// 照 rdp_connect 的做法连接：推送经出口送到 `owner` 窗口
+async fn connect_in(
+    manager: &RdpManager,
+    outlets: &Outlets<Body>,
+    server: &mut TestServer,
+    line: &str,
+    owner: &str,
+) -> (String, UnboundedReceiver<Push>) {
+    let (on_event, rx) = pushes();
+    let outlet = outlet::rdp_outlet(owner, Box::new(on_event));
+    let reply = manager.connect_outlet(None, opts(server.port, PASSWORD, line, None), outlet.clone()).await.unwrap();
+    assert!(matches!(server.next().await, Seen::Connected { .. }));
+    outlets.insert(&reply.id, outlet);
+    (reply.id, rx)
+}
+
+/// 收到连上后的那块画面并回执
+async fn first_tile(manager: &RdpManager, id: &str, rx: &mut UnboundedReceiver<Push>) {
+    loop {
+        if let Push::Frame { x, y, w, h, rgba } = next_push(rx).await {
+            assert_eq!((x, y, w, h), (0, 0, TILE, TILE));
+            manager.ack(id, rgba.len()).unwrap();
+            return;
+        }
+    }
+}
+
+/// 暂停：旧窗口一直收到暂停标记为止，标记之后再不该有画面
+async fn detach(outlets: &Outlets<Body>, id: &str, owner: &str, rx: &mut UnboundedReceiver<Push>) {
+    outlets.detach(id, owner, outlet::detached_marker(), outlet::DETACH_TIMEOUT, || {}).unwrap();
+    loop {
+        if let Push::Json(v) = next_push(rx).await
+            && v == json!({ "detached": true })
+        {
+            return;
+        }
+    }
+}
+
+/// 换到新窗口：接上后先推当前大小，再推一整幅画面（session_attach 接上后发 Command::Refresh）。
+/// 暂停期间什么画面都没留，新窗口收到的第一幅就是整幅
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_sends_resized_then_full_frame() {
+    let cert = TestCert::new();
+    let mut server = TestServer::start(&cert);
+    let manager = RdpManager::new();
+    let outlets = Outlets::default();
+    let line = cert.line(server.port);
+    let (id, mut a) = connect_in(&manager, &outlets, &mut server, &line, "main").await;
+    first_tile(&manager, &id, &mut a).await;
+    detach(&outlets, &id, "main", &mut a).await;
+
+    let (on_event, mut b) = pushes();
+    assert_eq!(outlets.get(&id).unwrap().attach("session-1", Box::new(on_event)), Ok(false));
+    manager.refresh(&id).unwrap();
+    let resized = loop {
+        match next_push(&mut b).await {
+            Push::Json(v) if v.get("resized").is_some() => break v,
+            Push::Json(_) => {}
+            Push::Frame { .. } => panic!("大小之前不该先来画面"),
+        }
+    };
+    assert_eq!(resized, json!({ "resized": { "width": WIDTH, "height": HEIGHT } }));
+    let Push::Frame { x, y, w, h, rgba } = next_push(&mut b).await else { panic!("大小之后应紧跟一整幅画面") };
+    assert_eq!((x, y, w, h), (0, 0, WIDTH, HEIGHT));
+    assert_eq!(rgba.len(), usize::from(WIDTH) * usize::from(HEIGHT) * 4);
+    let px = |col: usize, row: usize| &rgba[(row * usize::from(WIDTH) + col) * 4..][..4];
+    assert_eq!(px(0, 0), TILE_RGBA, "整幅里应有之前画的那块");
+    assert_eq!(px(usize::from(TILE) - 1, usize::from(TILE) - 1), TILE_RGBA);
+    manager.ack(&id, rgba.len()).unwrap();
+
+    // 接上以后的新画面照常推给新窗口
+    server.control.send(Control::Tile).unwrap();
+    loop {
+        if let Push::Frame { w, h, .. } = next_push(&mut b).await {
+            assert_eq!((w, h), (TILE, TILE));
+            break;
+        }
+    }
+    assert!(a.try_recv().is_err(), "暂停标记之后旧窗口不该再收到东西");
+    manager.close(&id).unwrap();
+    assert_eq!(wait_exit(&mut b).await, json!({ "kind": "closed", "message": null }));
+}
+
+/// 审查重点 4：暂停期间画面直接丢掉（不占内存），小消息和最后的退出留着，接上后送到新窗口
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_are_dropped_while_detached() {
+    let cert = TestCert::new();
+    let mut server = TestServer::start(&cert);
+    let manager = RdpManager::new();
+    let outlets = Outlets::default();
+    let line = cert.line(server.port);
+    let (id, mut a) = connect_in(&manager, &outlets, &mut server, &line, "main").await;
+    first_tile(&manager, &id, &mut a).await;
+    detach(&outlets, &id, "main", &mut a).await;
+
+    // 服务器先画一块、再断开：同一条连接按序到，退出排进出口时那块画面已经处理过了
+    server.control.send(Control::Tile).unwrap();
+    server.control.send(Control::Disconnect).unwrap();
+    let ended = tokio::time::timeout(WAIT, async {
+        while manager.ack(&id, 0).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "服务器断开后会话应结束");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let outlet = outlets.get(&id).unwrap();
+    assert_eq!(outlet.queued(), 1, "暂停期间只该留下退出，画面要丢掉");
+
+    let (on_event, mut b) = pushes();
+    assert_eq!(outlet.attach("session-1", Box::new(on_event)), Ok(true));
+    match next_push(&mut b).await {
+        Push::Json(v) => assert_eq!(v, json!({ "exit": { "kind": "server", "message": "会话已被管理员断开" } })),
+        Push::Frame { .. } => panic!("暂停期间的画面应丢掉"),
+    }
+    assert!(b.try_recv().is_err());
+    assert!(a.try_recv().is_err());
+}
+
+/// 审查重点 3：会话搬到新窗口后，旧窗口晚到的关闭、输入不认（rdp_close、rdp_input 先核对归属），
+/// 会话照常；新窗口的关闭才算数，退出推给新窗口
+#[tokio::test(flavor = "multi_thread")]
+async fn close_from_old_owner_is_ignored() {
+    let cert = TestCert::new();
+    let mut server = TestServer::start(&cert);
+    let manager = RdpManager::new();
+    let outlets = Outlets::default();
+    let line = cert.line(server.port);
+    let (id, mut a) = connect_in(&manager, &outlets, &mut server, &line, "main").await;
+    first_tile(&manager, &id, &mut a).await;
+    detach(&outlets, &id, "main", &mut a).await;
+    // 移动中谁的都不认
+    assert_eq!(outlets.as_owner(&id, "main", || manager.close(&id)), Err("会话已移到其他窗口".to_string()));
+    let (on_event, mut b) = pushes();
+    outlets.get(&id).unwrap().attach("session-1", Box::new(on_event)).unwrap();
+    manager.refresh(&id).unwrap();
+
+    let key = |code: &str, down: bool| vec![json!({ "t": "key", "code": code, "down": down })];
+    assert_eq!(outlets.as_owner(&id, "main", || manager.close(&id)), Err("会话已移到其他窗口".to_string()));
+    assert_eq!(outlets.as_owner(&id, "main", || manager.input(&id, key("KeyB", true))), Err("会话已移到其他窗口".to_string()));
+    assert_eq!(outlets.guard(&id, "main"), Err(MoveError::NotOwner));
+
+    // 会话还在：新窗口的按键送到服务器，旧窗口那个没送
+    outlets.as_owner(&id, "session-1", || manager.input(&id, key("KeyA", true))).unwrap();
+    loop {
+        if let Seen::Key { code, released } = server.next().await {
+            assert_eq!((code, released), (0x1E, false), "只该收到新窗口的按键");
+            break;
+        }
+    }
+    outlets.as_owner(&id, "session-1", || manager.input(&id, key("KeyA", false))).unwrap();
+    outlets.as_owner(&id, "session-1", || manager.close(&id)).unwrap();
+    assert_eq!(wait_exit(&mut b).await, json!({ "kind": "closed", "message": null }));
+    assert!(a.try_recv().is_err(), "旧窗口在标记之后什么都收不到");
 }

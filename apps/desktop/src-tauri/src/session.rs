@@ -336,6 +336,22 @@ impl SessionManager {
         Ok(())
     }
 
+    /// 会话要换窗口（暂停推送时）：停掉监控、详情复位。进程、网络这些信息页不跟过去，新窗口接上后按需要重开监控
+    pub fn quiet_monitor(&self, id: &str) -> Result<(), Error> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get_mut(id).ok_or(Error::NotFound)?;
+        entry.monitor = None;
+        entry.detail = MonitorDetail::default();
+        Ok(())
+    }
+
+    /// 监控在不在采、采样时顺带取哪些详情（测试、排查用）
+    pub fn monitor_status(&self, id: &str) -> Result<(bool, MonitorDetail), Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        Ok((entry.monitor.is_some(), entry.detail))
+    }
+
     fn send(&self, id: &str, op: Op) -> Result<(), Error> {
         let sessions = self.sessions.lock().unwrap();
         let entry = sessions.get(id).ok_or(Error::NotFound)?;

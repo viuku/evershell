@@ -1,10 +1,11 @@
-import type { FileEntry } from '../types';
+import type { FileDragPayload, FileEntry } from '../types';
 import { basename, isSameOrInside, joinPath, normalizePath } from './paths';
 import { Store } from './store';
 
 // 文件区的剪切、复制、粘贴、移动（docs/specs/file-ops.md「移动和复制」）。
-// 剪贴板全应用只有一份，只在同一个连接里有效：记下是哪个文件区（core/file-browser.ts 的 FileBrowser，每次连接新建一个）
-// 剪切、复制的，换到别的连接的文件区时「粘贴」是灰的；连接断开时清空（FileBrowser.dispose）。
+// 剪贴板每个窗口只有一份：记下是哪个文件区（core/file-browser.ts 的 FileBrowser，每次连接新建一个）剪切、复制的，
+// 连接断开时清空（FileBrowser.dispose）。「剪切」的只能在同一个连接里粘贴；「复制」的在平台支持服务器之间复制
+// （SshSession.copyFrom）时，也能粘贴到同一个窗口里别的连接的文件区（docs/specs/tab-windows.md「在两台服务器之间复制文件」）。
 
 export type ClipMode = 'cut' | 'copy';
 
@@ -15,6 +16,8 @@ export interface FileClip {
   /** 项目所在的文件夹 */
   dir: string;
   entries: readonly FileEntry[];
+  /** 复制的来源会话（粘贴到别的连接时用，FileBrowser.dragPayload 的结果）；剪切时、平台不支持时为 null */
+  source: FileDragPayload | null;
 }
 
 export const fileClipboard = new Store<FileClip | null>(null);

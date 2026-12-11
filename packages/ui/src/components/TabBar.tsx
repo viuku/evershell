@@ -28,6 +28,8 @@ interface Props {
   onEditConnection(sessionId: string): void;
   /** 该远程桌面连接还在连接管理器里，「编辑连接…」可用 */
   canEditConnection(session: SessionInfo): boolean;
+  /** 右键菜单的「移到新窗口」（终端和远程桌面标签）；不传（平台没有独立窗口，如网页端）时不显示 */
+  onMoveOut?: (sessionId: string) => void;
   /** 远程桌面标签右键菜单的「全屏」「退出全屏」；平台不支持全屏时为 null，不显示这一项 */
   onToggleFullscreen: ((sessionId: string) => void) | null;
   /** 窗口现在是否全屏 */
@@ -65,7 +67,7 @@ const INFO_LABEL: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '
 export function TabBar(props: Props) {
   const { tabs, activeId, groups, onSelect, onClose, onToggleGroup, onNewTab, onOpenManager, onShowSidebar, menuItems, leadingInset } = props;
   const { onCloseTabs, onDuplicate, onReconnect, onStopAi, onSendCtrlAltDel, onTypeClipboard, onEditConnection, canEditConnection } = props;
-  const { onToggleFullscreen, fullscreen } = props;
+  const { onToggleFullscreen, fullscreen, onMoveOut } = props;
   const navRef = useRef<HTMLElement>(null);
   const rows = useRows(navRef, tabs, activeId, groups);
   /** 右键菜单开在哪个标签上 */
@@ -87,11 +89,13 @@ export function TabBar(props: Props) {
       typeClipboard: () => sid && onTypeClipboard(sid),
       fullscreen: () => sid && onToggleFullscreen?.(sid),
       editConnection: () => sid && onEditConnection(sid),
+      moveOut: () => sid && onMoveOut?.(sid),
     };
     const entries = tabMenu(t, tabs, {
       stopAi: !!onStopAi,
       fullscreen: onToggleFullscreen ? fullscreen : null,
       editable: !!s && canEditConnection(s),
+      moveOut: !!onMoveOut,
     });
     const items = entries.map((e): MenuItem =>
       e.type === 'separator' ? e : { label: e.label, hint: e.hint, disabled: e.disabled, onSelect: run[e.action] },
@@ -111,6 +115,7 @@ export function TabBar(props: Props) {
     canEditConnection,
     onToggleFullscreen,
     fullscreen,
+    onMoveOut,
   ]);
 
   return (

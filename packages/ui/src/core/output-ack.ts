@@ -23,6 +23,14 @@ export class AckBatcher {
     if (this.pending >= OUTPUT_ACK_BATCH) this.flush();
   }
 
+  /**
+   * 不足一批的也马上回执。标签移到别的窗口前用（docs/specs/tab-windows.md）：新窗口从零开始攒，
+   * 这里攒着的不发掉，每搬一次后端就少收一截回执，搬几次后终端会卡住。还没接上去处时照旧先攒着
+   */
+  flushNow(): void {
+    this.flush();
+  }
+
   private flush(): void {
     if (!this.sink || this.pending === 0) return;
     this.sink(this.pending);

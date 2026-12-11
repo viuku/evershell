@@ -6,6 +6,7 @@ import {
   RdpCertError,
   type RdpConnectOptions,
   type RdpExit,
+  type RdpFacts,
   type RdpHandlers,
   type RdpInputEvent,
   type RdpPlatform,
@@ -22,7 +23,9 @@ import {
 // - 主机含 drop：连上 5 秒后像网络断了一样断开（kind 为 network），看自动重连；
 // - 单击处画一个小方块；打字显示在「此电脑」窗口里（字母、数字、空格、常用符号、Enter、Backspace）；
 //   在假桌面里按 Ctrl+C 把窗口里的文字当成 Windows 那边复制的推给本机，Ctrl+V 粘贴本机推过来的剪贴板；
-// - 「以键盘方式输入剪贴板文字」超过 1000 个字符回 tooLong、空的回 empty；不出声音。
+// - 「以键盘方式输入剪贴板文字」超过 1000 个字符回 tooLong、空的回 empty；不出声音；
+// - 标签移到别的窗口（detach / adopt）在本页内模拟，同桌面端：暂停期间画面丢掉，指针、剪贴板、改分辨率、结束这些
+//   小消息排着（最多 64 条），接上时按顺序补上，再推一整幅画面。
 // 测试跑在 Node 里，没有 canvas，只画色块、不写字。
 
 /** 连上时的远程分辨率 */
@@ -35,6 +38,8 @@ const EXPIRED_NOT_AFTER = '2026-06-08';
 const NOT_AFTER = '2027-06-09';
 /** 和内核一样，「以键盘方式输入剪贴板文字」一次最多这么多个字符 */
 const TYPE_TEXT_MAX = 1000;
+/** 暂停期间最多排这么多条小消息，同桌面端的出口 */
+const PAUSED_MAX = 64;
 
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -300,7 +305,11 @@ function keyChar(code: string, upper: boolean): string | null {
 /** 窗口里最多留这么多个字（只为了不无限长） */
 const TEXT_MAX = 4000;
 
+/** 假会话的平台编号（RdpSession.ref），每连一次换一个 */
+let mockRdpSeq = 0;
+
 class MockRdpSession implements RdpSession {
+  readonly ref = `mock-rdp-${++mockRdpSeq}`;
   readonly fingerprint: string;
   readonly subject: string;
   readonly notAfter: string | null;
@@ -317,12 +326,19 @@ class MockRdpSession implements RdpSession {
   private caps = false;
   private ended = false;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  /** 推送给谁；暂停（detach）之后为 null，小消息排进 paused */
+  private handlers: RdpHandlers | null;
+  private paused: ((h: RdpHandlers) => void)[] = [];
 
   constructor(
     cert: MockCert,
     host: string,
-    private readonly handlers: RdpHandlers,
+    handlers: RdpHandlers,
+    /** 本页所有还在的假会话，按 ref 找（adopt 用） */
+    private readonly registry: Map<string, MockRdpSession>,
   ) {
+    this.handlers = handlers;
+    registry.set(this.ref, this);
     this.fingerprint = cert.fingerprint;
     this.subject = cert.subject;
     this.notAfter = cert.notAfter;
@@ -330,7 +346,7 @@ class MockRdpSession implements RdpSession {
     this.desktop.paintAll(this.text);
     // 和真后端一样，connect 兑现之后才开始推
     this.later(0, () => {
-      handlers.onPointer({ kind: 'default' });
+      this.send((h) => h.onPointer({ kind: 'default' }));
       this.push(this.desktop.full);
     });
     if (/drop/i.test(host)) this.later(MOCK_RDP_DROP_MS, () => this.end({ kind: 'network', message: '连接已被重置' }));
@@ -356,7 +372,7 @@ class MockRdpSession implements RdpSession {
     if (this.ended) return;
     const n = [...text].length;
     if (n === 0 || n > TYPE_TEXT_MAX) {
-      this.later(0, () => this.handlers.onTypeTextError(n === 0 ? 'empty' : 'tooLong'));
+      this.later(0, () => this.send((h) => h.onTypeTextError(n === 0 ? 'empty' : 'tooLong')));
       return;
     }
     this.append(text.replace(/\r\n?/g, '\n'));
@@ -371,7 +387,7 @@ class MockRdpSession implements RdpSession {
     this.desktop = new FakeDesktop(w, h, this.marks);
     this.desktop.paintAll(this.text);
     this.later(0, () => {
-      this.handlers.onResized(w, h);
+      this.send((handlers) => handlers.onResized(w, h));
       this.push(this.desktop.full);
     });
   }
@@ -388,12 +404,28 @@ class MockRdpSession implements RdpSession {
     this.end({ kind: 'closed', message: null });
   }
 
+  async detach(): Promise<void> {
+    // 画面、消息都是经计时器推的，暂停之后到的一律排着或丢掉
+    this.handlers = null;
+  }
+
+  /** 接上 detach 过的会话（RdpPlatform.adopt）：排着的小消息按顺序补上，再推一整幅画面 */
+  reattach(handlers: RdpHandlers): RdpSession {
+    if (this.handlers || !this.registry.has(this.ref)) throw new Error('会话不在移动中');
+    this.handlers = handlers;
+    const queued = this.paused;
+    this.paused = [];
+    for (const deliver of queued) this.send(deliver);
+    this.later(0, () => this.push(this.desktop.full));
+    return this;
+  }
+
   private key(code: string): void {
     const ctrl = this.held.has('ControlLeft') || this.held.has('ControlRight');
     if (ctrl) {
       if (code === 'KeyC' && this.text) {
         const copied = this.text;
-        this.later(0, () => this.handlers.onClipboard(copied));
+        this.later(0, () => this.send((h) => h.onClipboard(copied)));
       } else if (code === 'KeyV' && this.clipboard) this.append(this.clipboard);
       return;
     }
@@ -418,9 +450,19 @@ class MockRdpSession implements RdpSession {
     const desktop = this.desktop;
     const rgba = desktop.surface.read(r);
     this.later(0, () => {
-      // 分辨率已经改了的旧画面不推
-      if (desktop === this.desktop) this.handlers.onFrame(r.x, r.y, r.w, r.h, rgba);
+      // 分辨率已经改了的旧画面不推；暂停期间的画面丢掉，接上时推整幅
+      if (desktop === this.desktop) this.handlers?.onFrame(r.x, r.y, r.w, r.h, rgba);
     });
+  }
+
+  /** 推一条小消息：暂停期间排着，排满了丢掉最早的 */
+  private send(deliver: (h: RdpHandlers) => void): void {
+    if (this.handlers) {
+      deliver(this.handlers);
+      return;
+    }
+    this.paused.push(deliver);
+    if (this.paused.length > PAUSED_MAX) this.paused.shift();
   }
 
   private later(ms: number, fn: () => void): void {
@@ -435,12 +477,20 @@ class MockRdpSession implements RdpSession {
     this.ended = true;
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
-    // 不在 close() 里同步回调界面
-    setTimeout(() => this.handlers.onExit(exit), 0);
+    // 不在 close() 里同步回调界面。结束通知送到后从 registry 拿掉；暂停期间结束的，接上时补上
+    setTimeout(
+      () =>
+        this.send((h) => {
+          this.registry.delete(this.ref);
+          h.onExit(exit);
+        }),
+      0,
+    );
   }
 }
 
 export function createMockRdp(): RdpPlatform {
+  const sessions = new Map<string, MockRdpSession>();
   return {
     async connect(opts: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession> {
       await wait(400 + Math.random() * 400, opts.signal);
@@ -450,7 +500,13 @@ export function createMockRdp(): RdpPlatform {
       const cert = checkCert(opts);
       await wait(200, opts.signal);
       if (!opts.user || !opts.password || opts.password === 'wrong') throw new RdpAuthError();
-      return new MockRdpSession(cert, opts.host, handlers);
+      return new MockRdpSession(cert, opts.host, handlers, sessions);
+    },
+    async adopt(ref: string, _facts: RdpFacts, handlers: RdpHandlers): Promise<RdpSession> {
+      await wait(30);
+      const session = sessions.get(ref);
+      if (!session) throw new Error('会话不在移动中');
+      return session.reattach(handlers);
     },
   };
 }

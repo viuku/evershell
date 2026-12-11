@@ -2,11 +2,12 @@ import { openSearchPanel } from '@codemirror/search';
 import { EditorState, type Text } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { useCallback, useEffect, useReducer, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { editorMenuState, menuOwnsKey } from '../../core/app-menu';
 import { guessLanguage, LANGUAGE_LABEL, type EditLanguage } from '../../core/edit-language';
 import type { EditorDocs, EditorTab } from '../../core/editor-docs';
 import { dragRegion, editorShortcutLabel, isEditorShortcut } from '../../core/platform';
 import { useStore } from '../../core/store';
-import type { EditorWindowHost } from '../../types';
+import type { EditorWindowHost, MenuPlatform } from '../../types';
 import { useDialogs } from '../common/Dialogs';
 import { CloseIcon, FileIcon } from '../common/Icons';
 import { editorExtensions, loadLanguage } from './setup';
@@ -15,6 +16,8 @@ interface Props {
   docs: EditorDocs;
   /** 桌面端的独立编辑窗口：接上关窗口、退出时的询问，关文件的快捷键 */
   host?: EditorWindowHost;
+  /** 系统菜单栏（桌面端 Mac，和 host 一起给）：「关闭」一项显示为「关闭文件」，单击和关闭快捷键一样关当前文件 */
+  menu?: MenuPlatform;
   /** 最后一个文件关掉了，或者点了关闭（浮动窗口用） */
   onClosed(): void;
   /** 标签栏左边让出的宽度（Mac 的红绿灯） */
@@ -83,7 +86,7 @@ function waitSaved(docs: EditorDocs, id: string): Promise<boolean> {
 }
 
 /** 编辑器：上面一排文件标签，中间 CodeMirror，下面状态行。独立窗口和浮动窗口共用 */
-export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, closable }: Props) {
+export function EditorWorkspace({ docs, host, menu, onClosed, inset = 0, stripProps, closable }: Props) {
   const { tabs, activeId } = useStore(docs.store);
   const dialogs = useDialogs();
   const entries = useRef(new Map<string, Entry>());
@@ -237,7 +240,7 @@ export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, c
     return true;
   }, [docs, dialogs, save]);
 
-  // 独立窗口：点关闭、主窗口要关时先问；“关闭”快捷键关当前文件
+  // 独立窗口：点关闭、主窗口要关时先问；“关闭”快捷键、菜单栏的「关闭文件」关当前文件
   useEffect(() => {
     if (!host) return;
     const offClose = host.onCloseRequested(async () => {
@@ -248,19 +251,33 @@ export function EditorWorkspace({ docs, host, onClosed, inset = 0, stripProps, c
     const offQuit = host.onQuitRequested(() => {
       void confirmCloseAll().then((ok) => ok && host.quit());
     });
-    const onKey = (e: KeyboardEvent) => {
-      if (!isEditorShortcut(e, 'w')) return;
-      e.preventDefault();
+    const closeActive = () => {
       const id = docs.store.get().activeId;
       if (id) void closeTab(id);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (!isEditorShortcut(e, 'w')) return;
+      // 菜单栏上配了同一个键、且菜单和网页都会收到时，交给菜单栏（core/app-menu.ts 的 MENU_KEY_ROUTING）
+      if (menuOwnsKey(e, !!menu)) return;
+      e.preventDefault();
+      closeActive();
+    };
+    const offMenu = menu?.onAction((id) => {
+      if (id === 'close') closeActive();
+    });
     window.addEventListener('keydown', onKey);
     return () => {
       offClose();
       offQuit();
+      offMenu?.();
       window.removeEventListener('keydown', onKey);
     };
-  }, [host, docs, confirmCloseAll, closeTab]);
+  }, [host, menu, docs, confirmCloseAll, closeTab]);
+  // 报菜单栏的状态：只有「关闭文件」和不看窗口的几项可用
+  const hasFile = activeId !== null;
+  useEffect(() => {
+    if (host) menu?.setState(editorMenuState(hasFile));
+  }, [host, menu, hasFile]);
 
   const closeAll = async () => {
     if (!(await confirmCloseAll())) return;

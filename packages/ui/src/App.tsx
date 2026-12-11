@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import '@xterm/xterm/css/xterm.css';
 import './styles/base.css';
 import './styles/app.css';
@@ -16,10 +16,9 @@ import { AiAccessDialog } from './components/ai/AiAccessDialog';
 import { DialogsProvider, useDialogs } from './components/common/Dialogs';
 import { TooltipLayer } from './components/common/Tooltip';
 import type { MenuItem } from './components/common/Menu';
-import { RemoteEditContext } from './components/editor/remote-edit-context';
+import { RemoteEditContext, type RemoteEditApi } from './components/editor/remote-edit-context';
 import { ConnectionManager } from './components/manager/ConnectionManager';
 import { InfoTabView } from './components/monitor/InfoTabView';
-import { readLocalClipboard } from './components/rdp/local-clipboard';
 import { RdpView } from './components/rdp/RdpView';
 import { EditConnectionDialog } from './components/manager/EditConnectionDialog';
 import { NewTabPage } from './components/newtab/NewTabPage';
@@ -29,8 +28,10 @@ import { MonitorSidebar } from './components/sidebar/MonitorSidebar';
 import { StatusBar } from './components/StatusBar';
 import { SyncDialog } from './components/sync/SyncDialog';
 import { TabBar } from './components/TabBar';
+import { contentColor, sessionOptions, useFullscreen, useRdpActions, useReconnect, useSessionPrompts, useTerminalLook } from './components/use-session-host';
 import { createAiChannel } from './core/ai-channel';
-import { askServerPassword, describeTarget, resolveAuth } from './core/connect';
+import { menuIsId, menuOwnsKey, menuState, type MenuId } from './core/app-menu';
+import { resolveAuth } from './core/connect';
 import { KeyLibrary, migrateServerKeys } from './core/key-library';
 import {
   getServer,
@@ -45,11 +46,13 @@ import { exportConnections } from './core/importers/export';
 import { parentPath } from './core/paths';
 import { ManagerLink } from './core/manager-link';
 import { AiChannelAccess, AiWindowLink } from './core/ai-link';
-import { closeTopModal, hasOpenModal, onModalsClosed } from './core/modal-stack';
+import { closeTopModal, hasOpenModal } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
-import { TYPE_TEXT_ERRORS } from './core/rdp/controller';
-import { SessionManager, type OpenSessionOptions, type SessionInfo, type TerminalLook } from './core/session-manager';
+import { SessionManager, type SessionInfo } from './core/session-manager';
+import { decodePack, encodePack, mainCloseMessage, MOVE_BLOCK_TEXT } from './core/session-move';
+import { SessionRegistry } from './core/session-registry';
+import { sessionWindowTitle } from './core/session-window';
 import {
   duplicateSessionLabel,
   isAppShortcut,
@@ -59,16 +62,18 @@ import {
   tabKeyAction,
   terminalMenuLabels,
 } from './core/platform';
-import { closeConfirm, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
-import { appearanceClass, appearanceMode, sidebarOpen, useEffectiveScheme } from './core/settings';
+import { closeConfirm, dropTargets, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
+import { appearanceClass, appearanceMode, bottomPanelOpen, sidebarOpen } from './core/settings';
 import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
 import { useStore } from './core/store';
 import { startSync, syncUnavailableReason } from './core/sync';
-import { resolveScheme, tabNeedsEdge, terminalAppearance, terminalBgImage, toXtermTheme } from './core/terminal-appearance';
-import type { AuthConfig, SshBackend } from './types';
+import { terminalBgImage } from './core/terminal-appearance';
+import type { SshBackend } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
 const FloatingEditor = lazy(() => import('./components/editor/FloatingEditor'));
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** 本地存储写不进去时弹框的正文；占空间最多的通常是终端背景图片，有的话提示先清除 */
 function storageFailureText(kind: StorageFailureKind, hasBgImage: boolean): string {
@@ -76,19 +81,6 @@ function storageFailureText(kind: StorageFailureKind, hasBgImage: boolean): stri
   return hasBgImage
     ? '本机存储空间不足，最近的修改尚未保存，重启后将丢失。请在「终端外观」中清除背景图片后重试。'
     : '本机存储空间不足，最近的修改尚未保存，重启后将丢失。';
-}
-
-/** 界面现在的底色，新开的独立窗口先铺上它，深色模式下不会先白一下（见 WindowLink.open） */
-function contentColor(): string | undefined {
-  const app = document.querySelector('.app');
-  const value = app ? getComputedStyle(app).getPropertyValue('--content').trim() : '';
-  return /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
-}
-
-/** 按连接清单里的一条记录开会话的参数；远程桌面带上协议和远程桌面设置 */
-function sessionOptions(server: ServerRecord, auth: AuthConfig): OpenSessionOptions {
-  const base = { serverId: server.id, name: server.name, host: server.host, port: server.port, user: server.user, auth };
-  return server.proto === 'rdp' ? { ...base, proto: 'rdp', rdp: server.rdp } : base;
 }
 
 export interface AppProps {
@@ -114,17 +106,10 @@ export function App(props: AppProps) {
 
 function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   const mode = useStore(appearanceMode);
-  const scheme = useEffectiveScheme();
-  const appearance = useStore(terminalAppearance);
-  const bgImage = useStore(terminalBgImage);
+  const { look, scheme, style } = useTerminalLook();
   const sidebar = useStore(sidebarOpen);
   const dialogs = useDialogs();
 
-  const resolved = useMemo(() => resolveScheme(appearance, scheme), [appearance, scheme]);
-  const look = useMemo<TerminalLook>(
-    () => ({ theme: toXtermTheme(resolved, !!bgImage), fontSize: appearance.fontSize, isLight: resolved.isLight }),
-    [resolved, bgImage, appearance.fontSize],
-  );
   const lookRef = useRef(look);
   lookRef.current = look;
 
@@ -142,22 +127,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     return () => clearInterval(timer);
   }, [backend]);
   useEffect(() => manager.applyLook(look), [manager, look]);
-  useEffect(() => manager.setHostKeyPrompt((problem) => dialogs.hostKey(problem)), [manager, dialogs]);
-  useEffect(() => manager.setRdpCertPrompt((question) => dialogs.rdpCert(question)), [manager, dialogs]);
-  useEffect(() => manager.setPasswordPrompt((target) => askServerPassword(target, backend.secrets, dialogs)), [manager, backend, dialogs]);
-  useEffect(
-    () => manager.setKeyboardInteractivePrompt((target, request, signal) => dialogs.keyboardInteractive({ where: describeTarget(target), request, signal })),
-    [manager, dialogs],
-  );
-  // 模态窗开着时新显示的终端不抢焦点（core/modal-stack.ts）；全部关掉后焦点没处去了，就还给当前终端
-  useEffect(
-    () =>
-      onModalsClosed(() => {
-        const el = document.activeElement;
-        if (!el || el === document.body) manager.focusActive();
-      }),
-    [manager],
-  );
+  // 主机密钥、证书、密码、二次验证的弹框；模态窗关掉后焦点还给终端（components/use-session-host.ts）
+  useSessionPrompts(manager, backend, dialogs);
   // 本地存储写不进去时说一声：没写进去的修改只在内存里，重启后就没了。同一种失败只说一次
   useEffect(() => {
     const told = new Set<string>();
@@ -176,24 +147,46 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     else setSyncOpen(true);
   };
 
-  // 远程文件编辑：桌面端开独立的编辑窗口，网页端浮在主窗口里（两头用一对内存里的消息口）
+  /** 把主窗口切到前面（AI 的确认框、会话放回主窗口后）；只有桌面端有 */
+  const focusMain = useMemo(() => (backend.aiChannel ? () => backend.aiChannel!.focusMain() : undefined), [backend]);
+
+  // 会话总表（docs/specs/tab-windows.md）：AI 控制器和编辑器经它找会话，会话移到小窗、再放回来，编号都不变；
+  // 会话在小窗里时，AI 的调用由它转给那个小窗。标签栏、菜单仍直接用 manager。没有小窗的平台（网页端）它只是原样转给 manager
+  const remoteEditRef = useRef<RemoteEdit | null>(null);
+  const registry = useMemo(
+    () =>
+      new SessionRegistry(manager, {
+        windows: backend.windows ?? null,
+        fileAccess: backend.fileAccess ? (ref) => backend.fileAccess!(ref) : null,
+        remoteEdit: () => remoteEditRef.current,
+        focusMain,
+      }),
+    [backend, manager, focusMain],
+  );
+  useEffect(() => registry.start(), [registry]);
+
+  // 远程文件编辑：桌面端开独立的编辑窗口，网页端浮在主窗口里（两头用一对内存里的消息口）。
+  // 按总表的稳定编号找会话：会话移到小窗后，已经打开的文件照常能保存
   const editorPorts = useMemo(() => (backend.editorWindow ? null : localChannelPair()), [backend]);
   const [floatingEditor, setFloatingEditor] = useState(false);
   const remoteEdit = useMemo(
     () =>
       new RemoteEdit(
         backend.editorWindow ?? editorPorts![0],
-        (sid) => {
-          const c = manager.connected(sid);
-          return c ? { session: c.session, host: `${c.info.user}@${c.info.name}` } : null;
-        },
+        (sid) => registry.files(sid),
         () => (backend.editorWindow ? backend.editorWindow.open(contentColor()) : setFloatingEditor(true)),
-        (sid, path) => manager.getFiles(sid)?.refreshIfShowing(parentPath(path) ?? '/'),
-        manager,
+        (sid, path) => registry.refreshFiles(sid, parentPath(path) ?? '/'),
+        registry,
       ),
-    [backend, manager, editorPorts],
+    [backend, registry, editorPorts],
   );
+  remoteEditRef.current = remoteEdit;
   useEffect(() => remoteEdit.start(), [remoteEdit]);
+  /** 文件区双击文件：本窗口的标签编号换成总表的稳定编号再交给编辑器 */
+  const remoteEditApi = useMemo<RemoteEditApi>(
+    () => ({ open: (sessionId, path, onProgress) => remoteEdit.open(registry.stableId(sessionId), path, onProgress) }),
+    [remoteEdit, registry],
+  );
   // 启动时默认打开一个新标签页
   useEffect(() => {
     if (manager.getSnapshot().tabs.length === 0) manager.openNewTab();
@@ -208,25 +201,9 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   const activeRdp = !!session && !active?.info && session.kind === 'rdp';
 
   // 窗口全屏（远程桌面工具栏的「全屏」、⌃⌘F / F11）。全屏时选中远程桌面标签就只留画面，标签栏、状态栏、侧栏都收起
-  const [fullscreen, setFullscreen] = useState(false);
+  const { fullscreen, toggle: toggleFullscreen } = useFullscreen(backend);
   const fullscreenRef = useRef(false);
   fullscreenRef.current = fullscreen;
-  useEffect(() => {
-    let alive = true;
-    void backend
-      .isFullscreen?.()
-      .then((on) => alive && setFullscreen(on))
-      .catch(() => {});
-    const off = backend.onFullscreenChange?.((on) => setFullscreen(on));
-    return () => {
-      alive = false;
-      off?.();
-    };
-  }, [backend]);
-  const toggleFullscreen = useMemo(
-    () => (backend.setFullscreen ? () => void backend.setFullscreen?.(!fullscreenRef.current).catch(() => {}) : null),
-    [backend],
-  );
   const immersive = fullscreen && activeRdp;
   /** 远程桌面标签右键菜单的「全屏」：先切到这个标签再全屏；已经全屏时退出 */
   const toggleFullscreenOf = useMemo(
@@ -239,35 +216,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         : null,
     [manager, toggleFullscreen],
   );
-  /** 远程桌面标签右键菜单的「发送 Ctrl+Alt+Del」：切到这个标签再发，焦点回到画面 */
-  const sendCtrlAltDel = useCallback(
-    (sessionId: string) => {
-      manager.activate(sessionId);
-      manager.rdp(sessionId)?.sendCtrlAltDel();
-      manager.focus(sessionId);
-    },
-    [manager],
-  );
-  /**
-   * 远程桌面标签右键菜单的「以键盘方式输入剪贴板文字」：切到这个标签，读本机剪贴板，交给控制器逐字输入。
-   * 剪贴板读不到、没有文字、超过 1000 个字符时弹框说明（工具栏上的同一按钮在画面里提示）
-   */
-  const typeClipboard = useCallback(
-    async (sessionId: string) => {
-      const ctl = manager.rdp(sessionId);
-      if (!ctl) return;
-      manager.activate(sessionId);
-      const text = await readLocalClipboard(manager.clipboard);
-      let problem: string | null = '无法读取剪贴板';
-      if (text !== null) {
-        const err = ctl.typeText(text);
-        problem = err ? TYPE_TEXT_ERRORS[err] : null;
-      }
-      if (problem) await dialogs.alert('以键盘方式输入剪贴板文字', problem);
-      else manager.focus(sessionId);
-    },
-    [manager, dialogs],
-  );
+  /** 远程桌面标签右键菜单的「发送 Ctrl+Alt+Del」「以键盘方式输入剪贴板文字」：切到这个标签再做（components/use-session-host.ts） */
+  const { sendCtrlAltDel, typeClipboard } = useRdpActions(manager, dialogs);
 
   const [managerOpen, setManagerOpen] = useState(false);
   const [managerImport, setManagerImport] = useState(false);
@@ -337,7 +287,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   );
   useEffect(() => managerLink?.start(), [managerLink]);
 
-  // 点主窗口的关闭按钮先问一句（照 FinalShell）；连着会话的话说清会断开
+  // 点主窗口的关闭按钮（菜单栏的「退出 EverShell」也走这里）先问一句（照 FinalShell）；连着会话的话说清会断开。
+  // 有小窗时小窗一起关，小窗里连着的会话也算进去（core/session-move.ts 的 mainCloseMessage）
   const askingClose = useRef(false);
   useEffect(
     () =>
@@ -345,10 +296,10 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         if (askingClose.current) return false;
         askingClose.current = true;
         try {
-          const n = manager.connectedCount();
+          const away = (await backend.windows?.stats().catch(() => null)) ?? { windows: 0, sessions: 0 };
           return await dialogs.confirm({
             title: '关闭窗口',
-            message: n > 0 ? `确定要关闭窗口吗？当前连接的 ${n} 个会话将断开。` : '确定要关闭窗口吗？',
+            message: mainCloseMessage(manager.connectedCount() + away.sessions, away.windows),
             okText: '关闭',
           });
         } finally {
@@ -379,34 +330,26 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
 
   /**
    * 重连：按连接管理器里的最新设置连（用齿轮改过的这时生效）；记录已经删了就照上次的连。
-   * restart：连着的先断开再连（标签右键菜单的「重新连接」），认证信息凑齐了才断，取消选私钥时连接照旧
+   * restart：连着的先断开再连（标签右键菜单的「重新连接」）。断线后在终端里按回车键也走这里（components/use-session-host.ts）
    */
-  const reconnect = useCallback(
-    async (s: SessionInfo, restart = false) => {
-      const server = getServer(hostsStore.get(), s.serverId);
-      if (!server || server.deletedAt) {
-        if (restart) manager.disconnect(s.id);
-        return manager.reconnect(s.id);
-      }
-      const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
-      if (!auth) return;
-      if (restart) manager.disconnect(s.id);
-      manager.reconnect(s.id, sessionOptions(server, auth));
-    },
-    [backend, manager, dialogs, keyLibrary],
-  );
-  // 断线后在终端里按回车键：和点命令栏的闪电一样走上面的重连
-  useEffect(() => manager.setReconnectRequest(reconnect), [manager, reconnect]);
+  const reconnect = useReconnect(manager, backend, dialogs, keyLibrary);
 
   // AI 接入（docs/specs/ai-channel.md）：只在主窗口建控制器；平台不支持（网页端）时为 null，界面不显示任何入口。
   // 认证信息和手动连接一样凑（resolveAuth）：没存密码、没选私钥照常弹框问坐在电脑前的人
+  // 控制器经会话总表找会话；确认框在会话所在的窗口弹（会话在小窗里就在小窗弹，否则照旧在主窗口）
   const ai = useMemo(
-    () => createAiChannel(backend, manager, (server) => resolveAuth(server, backend.secrets, dialogs, keyLibrary)),
-    [backend, manager, dialogs, keyLibrary],
+    () =>
+      createAiChannel(backend, registry, (server) => resolveAuth(server, backend.secrets, dialogs, keyLibrary), {
+        focusFor: (serverId) => registry.focusFor(serverId),
+      }),
+    [backend, registry, dialogs, keyLibrary],
   );
   useEffect(() => ai?.start(), [ai]);
-  useEffect(() => ai?.setConfirmPrompt((request, signal) => dialogs.aiConfirm(request, signal)), [ai, dialogs]);
-  const stopAi = useMemo(() => (ai ? (sessionId: string) => ai.stopAi(sessionId) : undefined), [ai]);
+  useEffect(
+    () => ai?.setConfirmPrompt((request, signal) => registry.confirm(request, signal, (r, s) => dialogs.aiConfirm(r, s))),
+    [ai, registry, dialogs],
+  );
+  const stopAi = useMemo(() => (ai ? (sessionId: string) => ai.stopAi(registry.stableId(sessionId)) : undefined), [ai, registry]);
   // 「AI 接入」的界面：桌面端是独立窗口，开关、勾选发消息回来由这里的控制器做（core/ai-link.ts）；网页端是弹窗
   const aiAccess = useMemo(() => (ai ? new AiChannelAccess(ai) : null), [ai]);
   useEffect(() => aiAccess?.start(), [aiAccess]);
@@ -433,18 +376,23 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         .getSnapshot()
         .tabs.filter((t) => ids.includes(t.id) && !t.info)
         .flatMap((t) => (t.session ? [t.session] : []));
+      // 编辑器按总表的稳定编号记文件（放回来的会话，本窗口的编号和它不同）
       const ask = closeConfirm(
-        sessions.map((s) => ({ name: s.name, connected: s.status === 'connected', unsaved: remoteEdit.unsavedIn(s.id) })),
+        sessions.map((s) => ({
+          name: s.name,
+          connected: s.status === 'connected',
+          unsaved: remoteEdit.unsavedIn(registry.stableId(s.id)),
+        })),
       );
       if (ask && !(await dialogs.confirm({ ...ask, okText: '关闭' }))) return;
       // 编辑器里这些会话打开的文件改按服务器找连接，同一台服务器重新连上就能接着保存
-      for (const s of sessions) remoteEdit.releaseSession(s, manager);
+      for (const s of sessions) remoteEdit.releaseSession({ ...s, id: registry.stableId(s.id) }, registry);
       // 先选中留下的那个，免得一个个关的时候选中跳到别处、把别的收起的组展开
       const activeId = manager.getSnapshot().activeId;
       if (keep && activeId && ids.includes(activeId)) manager.activate(keep);
       for (const id of ids) manager.closeTab(id);
     },
-    [manager, dialogs, remoteEdit],
+    [manager, dialogs, remoteEdit, registry],
   );
   const closeTab = useCallback((id: string) => closeTabs([id]), [closeTabs]);
   /** 右键菜单的「关闭其他标签」「关闭右侧标签」 */
@@ -486,12 +434,75 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     manager.focus(tab.session.id);
   }, [manager]);
 
+  /**
+   * 把会话标签移到新的小窗（右键菜单、菜单栏的「移到新窗口」；AI 标签页、命令正在执行时也可以），docs/specs/tab-windows.md。
+   * 不能移时弹框说明原因；小窗没开出来时会话总表已在原位接回，弹框说明。at：小窗标题栏放在哪（屏幕坐标），不给由平台定
+   */
+  const moveOut = useCallback(
+    async (sessionId: string, at?: { x: number; y: number }) => {
+      const windows = backend.windows;
+      if (!windows) return;
+      const block = manager.moveBlock(sessionId);
+      if (block) {
+        await dialogs.alert('移到新窗口', MOVE_BLOCK_TEXT[block]);
+        return;
+      }
+      // 移走的是主窗口唯一的会话时，标签栏会补一个新标签页；没移成、原位接回后把它去掉
+      const alone = manager.getSnapshot().tabs.every((t) => t.session?.id === sessionId);
+      try {
+        await registry.moveOut(sessionId, (pack) =>
+          windows.open(encodePack(pack), { title: sessionWindowTitle(pack.info), background: contentColor(), at }),
+        );
+      } catch (err) {
+        const { tabs } = manager.getSnapshot();
+        if (alone && tabs.some((t) => t.session?.id)) for (const t of tabs) if (!t.session) manager.closeTab(t.id);
+        await dialogs.alert('移到新窗口', `移到新窗口失败：${errorText(err)}`);
+      }
+    },
+    [backend, manager, registry, dialogs],
+  );
+
+  // 小窗把会话放回来（「放回主窗口」、拖回标签栏）：插到指着的位置（slot 是 dropTargets 的下标，null 放最后），选中它，
+  // 主窗口切到前面。接上了返回 true（小窗随后关掉）；没接上返回 false，会话留在小窗
+  useEffect(() => {
+    const windows = backend.windows;
+    if (!windows) return;
+    return windows.onReturn(async (from, json, slot) => {
+      const pack = decodePack(json);
+      if (!pack) return false;
+      const { tabs, groups } = manager.getSnapshot();
+      const before = slot === null ? null : (dropTargets(tabs, groups)[slot] ?? null);
+      // 主窗口只剩一个新标签页时（多半是会话移走时补上的），放回来以后不再留着它
+      const blank = tabs.length === 1 && tabs[0]!.session === null ? tabs[0]!.id : null;
+      try {
+        await registry.takeBack(from, pack, before);
+      } catch {
+        return false;
+      }
+      if (blank !== null && manager.getSnapshot().tabs.length > 1) manager.closeTab(blank);
+      focusMain?.();
+      return true;
+    });
+  }, [backend, manager, registry, focusMain]);
+
+  /** 关掉选中的标签（关闭快捷键、菜单栏的「关闭标签」）。问「确定要关闭吗」还没答时，连按的那几下不再问一遍（确认框弹出来之前就按了第二下） */
+  const closingByKey = useRef(false);
+  const closeActiveTab = useCallback(() => {
+    const id = manager.getSnapshot().activeId;
+    if (!id || closingByKey.current) return;
+    closingByKey.current = true;
+    void closeTab(id).finally(() => {
+      closingByKey.current = false;
+    });
+  }, [manager, closeTab]);
+
   // 快捷键：连接管理器、新标签页、关闭标签、搜索、切标签、复制会话、清空终端内容，按键见 core/platform.ts
   // （浏览器里 ⌘T、⌘W、⌘ 数字这些可能被浏览器自己接管）
-  // ⌘W 问“确定要关闭吗”还没答时，连按的那几下不再问一遍（确认框弹出来之前就按了第二下）
-  const closingByKey = useRef(false);
   useEffect(() => {
+    const hasMenu = !!backend.menu;
     const onKey = (e: KeyboardEvent) => {
+      // 菜单栏上配了同一个键、且菜单和网页都会收到时，交给菜单栏（core/app-menu.ts 的 MENU_KEY_ROUTING）
+      if (menuOwnsKey(e, hasMenu)) return;
       // 浮动编辑器里的 ⌘W、⌘F 归编辑器
       if ((e.target as HTMLElement | null)?.closest?.('.ed-float')) return;
       const tabKey = tabKeyAction(e);
@@ -548,14 +559,9 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         e.preventDefault();
         manager.openNewTab();
       } else if (isAppShortcut(e, 'w')) {
-        const id = manager.getSnapshot().activeId;
-        if (id) {
+        if (manager.getSnapshot().activeId) {
           e.preventDefault();
-          if (closingByKey.current) return;
-          closingByKey.current = true;
-          void closeTab(id).finally(() => {
-            closingByKey.current = false;
-          });
+          closeActiveTab();
         }
       } else if (isAppShortcut(e, 'f')) {
         const { tabs, activeId } = manager.getSnapshot();
@@ -568,7 +574,114 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [manager, closeTab, openFind, openManager, duplicateSession, clearActiveTerminal, toggleFullscreen]);
+  }, [backend, manager, closeActiveTab, openFind, openManager, duplicateSession, clearActiveTerminal, toggleFullscreen]);
+
+  /** 导出连接（≡ 菜单、菜单栏） */
+  const exportAll = useCallback(() => {
+    void exportConnections(hostsStore.get(), null, (name, bytes) => backend.saveFile(name, bytes))
+      .then((where) => dialogs.alert('导出连接', where ? `已导出至 ${where}（不含密码和私钥）` : '暂无可导出的连接'))
+      .catch((e: unknown) => dialogs.alert('导出失败', e instanceof Error ? e.message : String(e)));
+  }, [backend, dialogs]);
+
+  // 菜单栏（桌面端 Mac，docs/specs/tab-windows.md「菜单栏」）：报本窗口各项的状态（core/app-menu.ts），单击了哪项就做哪项。
+  // 每项都接到已有的操作上，只是多一个入口；「退出」「更新日志」「报告问题」由桌面端自己办
+  const bottomOpen = useStore(bottomPanelOpen);
+  const menuJson = backend.menu
+    ? JSON.stringify(
+        menuState({
+          role: 'main',
+          tab: active,
+          fullscreen,
+          sidebarOpen: sidebarShown,
+          bottomOpen,
+          appearance: mode,
+          hasWindows: !!backend.windows,
+          aiAvailable: !!ai,
+          editable: !!editableServer,
+        }),
+      )
+    : null;
+  useEffect(() => {
+    if (menuJson !== null) backend.menu?.setState(JSON.parse(menuJson));
+  }, [backend, menuJson]);
+  const onMenu = useRef<(id: MenuId) => void>(() => {});
+  onMenu.current = (id) => {
+    // 模态窗开着时：「关闭」关掉最上面的模态窗（同关闭快捷键），外观照常切换，其余各项不作用于后面的标签
+    if (id === 'close') {
+      if (hasOpenModal()) closeTopModal();
+      else closeActiveTab();
+      return;
+    }
+    if (id === 'appearance-system' || id === 'appearance-light' || id === 'appearance-dark') {
+      appearanceMode.set(id === 'appearance-system' ? 'system' : id === 'appearance-light' ? 'light' : 'dark');
+      return;
+    }
+    if (hasOpenModal()) return;
+    const snap = manager.getSnapshot();
+    const tab = snap.tabs.find((t) => t.id === snap.activeId) ?? null;
+    /** 选中的会话标签（不是信息页、新标签页）的会话 */
+    const s = tab && !tab.info ? tab.session : null;
+    const ssh = s?.kind === 'ssh' ? s : null;
+    switch (id) {
+      case 'sync':
+        return openSync();
+      case 'ai-access':
+        if (ai) openAiAccess();
+        return;
+      case 'new-tab':
+        return void manager.openNewTab();
+      case 'manager':
+        return openManager();
+      case 'import':
+        return openManager(true);
+      case 'export':
+        return exportAll();
+      case 'find':
+        if (ssh && tab) openFind(tab.id);
+        return;
+      case 'clear':
+        return clearActiveTerminal();
+      case 'sidebar':
+        if (!immersive) (sidebarShown ? hideSidebar : showSidebar)();
+        return;
+      case 'bottom':
+        if (ssh) bottomPanelOpen.set((open) => !open);
+        return;
+      case 'look':
+        if (ssh) setLookOpen((open) => !open);
+        return;
+      case 'fullscreen':
+        return toggleFullscreen?.();
+      case 'prev-tab':
+      case 'next-tab': {
+        const next = relativeTab(snap.tabs, snap.groups, snap.activeId, id === 'next-tab' ? 1 : -1);
+        if (next) manager.activate(next);
+        return;
+      }
+    }
+    if (!s) return;
+    switch (id) {
+      case 'reconnect':
+        return void reconnect(s, true);
+      case 'disconnect':
+        return manager.disconnect(s.id);
+      case 'duplicate':
+        if (ssh) void duplicateSession(ssh.id);
+        return;
+      case 'edit-connection':
+        return editConnectionOf(s.id);
+      case 'ctrl-alt-del':
+        return sendCtrlAltDel(s.id);
+      case 'type-clipboard':
+        return void typeClipboard(s.id);
+      case 'move-out':
+        return void moveOut(s.id);
+      default:
+        // 放回主窗口只在小窗里有；退出、更新日志、报告问题不会发过来
+        return;
+    }
+  };
+  useEffect(() => backend.menu?.onAction((id) => menuIsId(id) && onMenu.current(id)), [backend]);
 
   const menuItems: MenuItem[] = [
     { label: '连接管理器…', hint: shortcutLabel('o'), onSelect: () => openManager() },
@@ -595,16 +708,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       label: '导入连接…',
       onSelect: () => openManager(true),
     },
-    {
-      label: '导出连接…',
-      onSelect: () => {
-        void exportConnections(hostsStore.get(), null, (name, bytes) => backend.saveFile(name, bytes))
-          .then((where) =>
-            dialogs.alert('导出连接', where ? `已导出至 ${where}（不含密码和私钥）` : '暂无可导出的连接'),
-          )
-          .catch((e: unknown) => dialogs.alert('导出失败', e instanceof Error ? e.message : String(e)));
-      },
-    },
+    { label: '导出连接…', onSelect: exportAll },
     { label: '云同步…', onSelect: openSync },
     ...(ai ? [{ label: 'AI 接入…', onSelect: openAiAccess } as MenuItem] : []),
     { type: 'separator' },
@@ -615,21 +719,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     ...(menuExtras && menuExtras.length > 0 ? [{ type: 'separator' } as MenuItem, ...menuExtras] : []),
   ];
 
-  // 终端配色暴露成变量：终端区底色（也是选中会话标签的底色）、前景色
-  const style = {
-    '--t-bg': resolved.bg,
-    '--t-fg': resolved.fg,
-    // 选中标签的背景跟终端底色走，文字要和它有对比，而不是和界面深浅色走
-    '--tab-on-fg': resolved.isLight ? '#1D1D1F' : '#ECECEE',
-    '--tab-on-dim': resolved.isLight ? '#5C5C63' : '#A3A3AA',
-    '--tab-on-edge': tabNeedsEdge(resolved.bg, scheme) ? 'var(--strip-sep)' : undefined,
-    // 选中标签上的「AI」徽标同理按终端底色取 base.css 里浅色 / 深色的那组 --group-0（styles/ai.css）
-    '--tab-on-ai': resolved.isLight ? '#8944ab' : '#bf5af2',
-    '--tab-on-ai-fg': resolved.isLight ? '#ffffff' : '#1c1c1e',
-  } as CSSProperties;
-
   return (
-    <RemoteEditContext.Provider value={remoteEdit}>
+    <RemoteEditContext.Provider value={remoteEditApi}>
       <div className={`app ${appearanceClass(mode)}`} style={style}>
         {sidebarShown && (
           <MonitorSidebar
@@ -663,6 +754,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               canEditConnection={canEditConnection}
               onToggleFullscreen={toggleFullscreenOf}
               fullscreen={fullscreen}
+              onMoveOut={backend.windows ? (id) => void moveOut(id) : undefined}
               onToggleGroup={(id) => manager.toggleGroup(id)}
               onNewTab={() => manager.openNewTab()}
               onOpenManager={() => openManager()}

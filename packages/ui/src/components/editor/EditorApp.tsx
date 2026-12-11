@@ -5,19 +5,21 @@ import '../../styles/editor.css';
 import { EditorDocs } from '../../core/editor-docs';
 import { appearanceClass, appearanceMode } from '../../core/settings';
 import { useStore } from '../../core/store';
-import type { EditorWindowHost } from '../../types';
+import type { EditorWindowHost, MenuPlatform } from '../../types';
 import { DialogsProvider } from '../common/Dialogs';
 import { TooltipLayer } from '../common/Tooltip';
 import { EditorWorkspace } from './EditorWorkspace';
 
 export interface EditorAppProps {
   host: EditorWindowHost;
+  /** 系统菜单栏（桌面端 Mac）：「关闭文件」一项接到关当前文件上 */
+  menu?: MenuPlatform;
   /** 系统窗口按钮叠在左上角时占的宽度（Mac 的红绿灯），文件标签要让开 */
   windowButtonsInset?: number;
 }
 
 /** 桌面端独立编辑窗口的整个界面 */
-export default function EditorApp({ host, windowButtonsInset }: EditorAppProps) {
+export default function EditorApp({ host, menu, windowButtonsInset }: EditorAppProps) {
   const mode = useStore(appearanceMode);
   const docs = useMemo(() => new EditorDocs(host, (dirty) => host.setDirty(dirty)), [host]);
   useEffect(() => {
@@ -36,7 +38,7 @@ export default function EditorApp({ host, windowButtonsInset }: EditorAppProps) 
     <div className={`app-root ${appearanceClass(mode)}`}>
       <DialogsProvider>
         <div className={`ed-window ${appearanceClass(mode)}`}>
-          <EditorWorkspace docs={docs} host={host} onClosed={() => host.close()} inset={windowButtonsInset} />
+          <EditorWorkspace docs={docs} host={host} menu={menu} onClosed={() => host.close()} inset={windowButtonsInset} />
         </div>
       </DialogsProvider>
       <TooltipLayer />

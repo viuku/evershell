@@ -24,8 +24,8 @@ use ironrdp_tokio::{TokioFramed, TokioStream};
 use rdp_core::{CertCheck, Command, ConnectError, Event, Exit, ExitKind, InputEvent, Pointer, TlsUpgrade, Upgraded};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{State, WebviewWindow};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
@@ -34,6 +34,7 @@ use tokio_rustls::rustls::ProtocolVersion;
 use tokio_rustls::rustls::pki_types::ServerName;
 use zeroize::Zeroizing;
 
+use crate::outlet::{self, Outlet, Outlets};
 use crate::transfer::RecentKeys;
 
 /// 协商、TLS、NLA、能力交换合起来最多等多久（TCP 那一步另有时限，见 ssh_core::connect_tcp）
@@ -186,8 +187,36 @@ impl RdpManager {
     where
         F: Fn(InvokeResponseBody) + Send + Sync + 'static,
     {
+        let on_event = Arc::new(on_event);
+        let on_exit = on_event.clone();
+        self.connect_with(key, opts, move |body| on_event(body), move |body| on_exit(body)).await
+    }
+
+    /// 同 [`Self::connect`]，推送经出口 `outlet`（会话事件 push、退出 finish），标签换窗口时能换 Channel（outlet.rs）
+    pub async fn connect_outlet(
+        &self,
+        key: Option<&str>,
+        opts: RdpConnectOpts,
+        outlet: Arc<Outlet<InvokeResponseBody>>,
+    ) -> Result<RdpConnectReply, RdpConnectError> {
+        let on_exit = outlet.clone();
+        self.connect_with(key, opts, move |body| outlet.push(body), move |body| on_exit.finish(body)).await
+    }
+
+    /// 会话事件交给 `on_event`，最后的退出交给 `on_exit`
+    async fn connect_with<F, G>(
+        &self,
+        key: Option<&str>,
+        opts: RdpConnectOpts,
+        on_event: F,
+        on_exit: G,
+    ) -> Result<RdpConnectReply, RdpConnectError>
+    where
+        F: Fn(InvokeResponseBody) + Send + Sync + 'static,
+        G: FnOnce(InvokeResponseBody) + Send + 'static,
+    {
         let Some(key) = key else {
-            return self.open(opts, on_event).await;
+            return self.open(opts, on_event, on_exit).await;
         };
         if self.cancelled_early.take(key) {
             return Err(RdpConnectError::cancelled());
@@ -197,7 +226,7 @@ impl RdpManager {
         let result = tokio::select! {
             // 连接先完成就以它为准：会话已经在跑了，界面拿到后发现取消了会自己关
             biased;
-            r = self.open(opts, on_event) => r,
+            r = self.open(opts, on_event, on_exit) => r,
             Ok(()) = rx => Err(RdpConnectError::cancelled()),
         };
         self.pending.lock().unwrap().remove(key);
@@ -214,9 +243,10 @@ impl RdpManager {
         }
     }
 
-    async fn open<F>(&self, opts: RdpConnectOpts, on_event: F) -> Result<RdpConnectReply, RdpConnectError>
+    async fn open<F, G>(&self, opts: RdpConnectOpts, on_event: F, on_exit: G) -> Result<RdpConnectReply, RdpConnectError>
     where
         F: Fn(InvokeResponseBody) + Send + Sync + 'static,
+        G: FnOnce(InvokeResponseBody) + Send + 'static,
     {
         let RdpConnectOpts { host, port, user, password, domain, width, height, scale, clipboard, audio, known_hosts, trust_once } =
             opts;
@@ -269,7 +299,7 @@ impl RdpManager {
             };
             sessions.lock().unwrap().remove(&task_id);
             log::info!("[{task_id}] 远程桌面会话结束：{:?} {:?}", exit.kind, exit.message);
-            on_event(exit_body(&exit));
+            on_exit(exit_body(&exit));
         });
 
         log::info!("[{id}] 远程桌面已连接 {host:?}:{port}");
@@ -300,6 +330,11 @@ impl RdpManager {
     /// 界面画完了这么多字节的画面
     pub fn ack(&self, id: &str, bytes: usize) -> Result<(), Error> {
         self.send(id, Command::Ack(bytes))
+    }
+
+    /// 换了接收画面的窗口（session_attach）：先推当前大小，再推一整幅画面
+    pub fn refresh(&self, id: &str) -> Result<(), Error> {
+        self.send(id, Command::Refresh)
     }
 
     /// 断开。之后推一次 `{"exit":{"kind":"closed","message":null}}`
@@ -431,21 +466,21 @@ fn tls_version(version: Option<ProtocolVersion>) -> String {
 
 // ---------- Tauri 命令 ----------
 
-/// 连接。`connect_id` 有值时可以用 rdp_connect_cancel 中途取消（关掉还在连接的标签）
+/// 连接。`connect_id` 有值时可以用 rdp_connect_cancel 中途取消（关掉还在连接的标签）。
+/// 推送经出口送到发起连接的窗口，标签换窗口时由 session_detach / session_attach 换 Channel（outlet.rs）
 #[tauri::command]
 pub async fn rdp_connect(
+    window: WebviewWindow,
     state: State<'_, RdpManager>,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
     opts: RdpConnectOpts,
     connect_id: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<RdpConnectReply, RdpConnectError> {
-    state
-        .connect(connect_id.as_deref(), opts, move |body| {
-            if let Err(e) = on_event.send(body) {
-                log::debug!("前端已不在，丢弃远程桌面推送: {e}");
-            }
-        })
-        .await
+    let outlet = outlet::rdp_outlet(window.label(), outlet::channel_sink(on_event));
+    let reply = state.connect_outlet(connect_id.as_deref(), opts, outlet.clone()).await?;
+    outlets.insert(&reply.id, outlet);
+    Ok(reply)
 }
 
 /// 取消 rdp_connect 里带同一个 `connect_id` 的那次连接
@@ -454,35 +489,68 @@ pub fn rdp_connect_cancel(state: State<'_, RdpManager>, connect_id: String) {
     state.cancel_connect(&connect_id);
 }
 
+// 输入、改分辨率、剪贴板、关闭只认会话现在所在的窗口：标签搬走以后旧窗口晚到的不算数（Outlets::as_owner）
+
 #[tauri::command]
-pub fn rdp_input(state: State<'_, RdpManager>, id: String, events: Vec<serde_json::Value>) -> Result<(), String> {
-    state.input(&id, events).map_err(|e| e.to_string())
+pub fn rdp_input(
+    window: WebviewWindow,
+    state: State<'_, RdpManager>,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
+    id: String,
+    events: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    outlets.as_owner(&id, window.label(), || state.input(&id, events))
 }
 
 #[tauri::command]
-pub fn rdp_type_text(state: State<'_, RdpManager>, id: String, text: String) -> Result<(), String> {
-    state.type_text(&id, text).map_err(|e| e.to_string())
+pub fn rdp_type_text(
+    window: WebviewWindow,
+    state: State<'_, RdpManager>,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
+    id: String,
+    text: String,
+) -> Result<(), String> {
+    outlets.as_owner(&id, window.label(), || state.type_text(&id, text))
 }
 
 #[tauri::command]
-pub fn rdp_resize(state: State<'_, RdpManager>, id: String, width: u16, height: u16, scale: u32) -> Result<(), String> {
-    state.resize(&id, width, height, scale).map_err(|e| e.to_string())
+pub fn rdp_resize(
+    window: WebviewWindow,
+    state: State<'_, RdpManager>,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
+    id: String,
+    width: u16,
+    height: u16,
+    scale: u32,
+) -> Result<(), String> {
+    outlets.as_owner(&id, window.label(), || state.resize(&id, width, height, scale))
 }
 
 #[tauri::command]
-pub fn rdp_clipboard(state: State<'_, RdpManager>, id: String, text: String) -> Result<(), String> {
-    state.clipboard(&id, text).map_err(|e| e.to_string())
+pub fn rdp_clipboard(
+    window: WebviewWindow,
+    state: State<'_, RdpManager>,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
+    id: String,
+    text: String,
+) -> Result<(), String> {
+    outlets.as_owner(&id, window.label(), || state.clipboard(&id, text))
 }
 
-/// 回执画完的画面字节数，不和输入排队（画面积压时 rdp-core 正等着它）
+/// 回执画完的画面字节数，不和输入排队（画面积压时 rdp-core 正等着它）。不核对窗口：都是真实画完的字节
 #[tauri::command]
 pub fn rdp_ack(state: State<'_, RdpManager>, id: String, bytes: usize) -> Result<(), String> {
     state.ack(&id, bytes).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn rdp_close(state: State<'_, RdpManager>, id: String) -> Result<(), String> {
-    state.close(&id).map_err(|e| e.to_string())
+pub fn rdp_close(
+    window: WebviewWindow,
+    state: State<'_, RdpManager>,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
+    id: String,
+) -> Result<(), String> {
+    outlets.as_owner(&id, window.label(), || state.close(&id))
 }
 
 #[cfg(test)]

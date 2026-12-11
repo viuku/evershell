@@ -5,6 +5,7 @@ import {
   type RdpCertProblem,
   type RdpConnectOptions,
   type RdpExit,
+  type RdpFacts,
   type RdpHandlers,
   type RdpInputEvent,
   type RdpPlatform,
@@ -17,6 +18,7 @@ import { recordConnectFail, recordConnectOk, type ConnectStatusData } from '../c
 import { DEFAULT_RDP, getServer, hostsStore, normalizeRdp, type RdpOptions } from '../hosts-store';
 import { rdpCertLine, type KnownHostsStore } from '../known-hosts';
 import type { OpenSessionOptions, SessionInfo } from '../session-manager';
+import { MOVE_BLOCK_TEXT } from '../session-move';
 import type { Store } from '../store';
 import { ClipboardSync } from './clipboard-sync';
 import { Framebuffer } from './framebuffer';
@@ -27,6 +29,8 @@ import { retryDelay, shouldRetry } from './reconnect';
 // 管连接的全过程：取密码（连接参数 → 保险箱 → 密码框）→ 连接 → 证书没通过就问用户（照 SSH 的主机密钥）→ 连上；
 // 网络类断开时倒计时自动重连。画面先画进自己的整幅画面（framebuffer.ts），再交给挂着的视图，
 // 切到别的标签时视图摘下，回来时补一整幅。状态写进 SessionInfo.rdp，界面照常订阅 SessionManager 的快照。
+// 标签移到别的窗口（docs/specs/tab-windows.md）：原窗口的控制器 exportState 交出状态，新窗口的控制器带着它建（deps.adopt），
+// 视图挂上时接上同一条连接，不重新连。
 
 /** 画面怎么显示：跟随窗口大小（改远程分辨率）、缩放以适应窗口、原始大小（一比一） */
 export type RdpDisplayMode = 'follow' | 'fit' | 'original';
@@ -46,6 +50,25 @@ export interface RdpTabState {
   clipboardShared: boolean;
   /** 工具栏「跟随窗口大小 ▾」选的是哪种。初始值按连接设置：跟随窗口大小为 follow，固定分辨率为 fit */
   display: RdpDisplayMode;
+}
+
+/** 指针在包里的样子：包经 JSON 转交，指针图形存成数组 */
+export type RdpMovePointer =
+  | Exclude<RdpPointer, { kind: 'bitmap' }>
+  | { kind: 'bitmap'; w: number; h: number; hotX: number; hotY: number; rgba: number[] };
+
+/** 远程桌面标签移到别的窗口时带过去的状态（core/session-move.ts 的 RdpPack.rdp） */
+export interface RdpMoveState {
+  /** 这条连接的证书信息和现在的远程分辨率，接上时交给 RdpPlatform.adopt；没连着为 null */
+  facts: RdpFacts | null;
+  tab: RdpTabState;
+  pointer: RdpMovePointer;
+  /** 工具栏的界面状态（是否固定等）：由 components/rdp/ 读写 RdpController.toolbar，控制器只保管、原样带过去 */
+  toolbar: unknown;
+  /** 「仅本次接受」的证书行：搬过去以后断网自动重连照样沿用 */
+  trustOnce: string;
+  /** 最近一次告诉 Windows 的缩放比例；接上后屏幕的比例不同时随调分辨率补上 */
+  scale: number;
 }
 
 /** 证书框的回答：trust 接受并保存、once 仅本次接受、update 已核实，更新证书、cancel 取消 */
@@ -127,6 +150,11 @@ export interface RdpControllerDeps {
    * 不给时读 globalThis.devicePixelRatio，没有时按 1；测试里注入
    */
   devicePixelRatio?(): number;
+  /**
+   * 从别的窗口搬来的（SessionManager.importSession）：视图第一次挂上时用 ref 接上同一条连接，不重新连；
+   * ref 为 null（搬的时候没连着）时只恢复界面，等手动重连
+   */
+  adopt?: { ref: string | null; state: RdpMoveState };
 }
 
 /** 远程桌面设置：按连接清单里的最新值（连接管理器里改了，下次连接生效）；快速连接、记录没了时用打开时带的或默认值 */
@@ -196,6 +224,14 @@ export class RdpController {
   private pointer: RdpPointer = { kind: 'default' };
   private readonly clip = new ClipboardSync();
   private readonly keyboard: RdpKeyboard;
+  /** 搬来的、视图还没挂上：start 时接上 */
+  private adoptFrom: { ref: string | null; state: RdpMoveState } | null = null;
+  /** 正在接上搬来的连接；兑现之前就补来的画面先记着回执多少，接上后一并回执 */
+  private adopting: { acks: number } | null = null;
+  /** 正在搬出（等后端暂停）：按键、鼠标等不再发 */
+  private exporting = false;
+  /** 工具栏的界面状态（是否固定等），由 components/rdp/ 读写；搬到别的窗口时原样带过去 */
+  toolbar: unknown = null;
 
   constructor(
     options: OpenSessionOptions,
@@ -204,8 +240,19 @@ export class RdpController {
     this.options = options;
     this.password = passwordOf(options.auth);
     this.settings = rdpSettingsFor(options.serverId, options.rdp);
-    this.state = initialRdpState(this.settings);
     this.keyboard = new RdpKeyboard(this.settings.cmdAsCtrl, deps.mac);
+    const adopt = deps.adopt;
+    if (!adopt) {
+      this.state = initialRdpState(this.settings);
+      return;
+    }
+    const { tab, pointer, toolbar, trustOnce, scale } = adopt.state;
+    this.state = tab;
+    this.pointer = pointerFromMove(pointer);
+    this.toolbar = toolbar;
+    this.trustOnce = trustOnce;
+    this.sentScale = scale;
+    this.adoptFrom = adopt;
   }
 
   /** 当前状态（建 SessionInfo 时用；之后以 SessionInfo.rdp 为准，两者一样） */
@@ -222,6 +269,17 @@ export class RdpController {
     return this.session !== null;
   }
 
+  /** 正在连接（含问密码、问证书）、等自动重连、正在接上搬来的连接：这时不能移到别的窗口 */
+  get waiting(): boolean {
+    if (this.disposed) return false;
+    return this.deps.info().status === 'connecting' || this.retry !== null || this.connecting !== null || this.adopting !== null;
+  }
+
+  /** 发输入用的会话：没连上、正在搬出时为 null */
+  private get live(): RdpSession | null {
+    return this.exporting ? null : this.session;
+  }
+
   // ---------- 连接 ----------
 
   /**
@@ -233,6 +291,12 @@ export class RdpController {
     if (this.started) return this.resize(size.width, size.height);
     this.wanted = clampRdpSize(size);
     this.started = true;
+    const adopt = this.adoptFrom;
+    if (adopt) {
+      this.adoptFrom = null;
+      if (adopt.ref !== null) void this.adoptSession(adopt.ref, adopt.state.facts);
+      return;
+    }
     void this.connect();
   }
 
@@ -275,6 +339,60 @@ export class RdpController {
     if (!r || this.disposed) return;
     this.abandon();
     this.setState({ reconnect: null, clipboardShared: false }, { status: 'closed', error: r.message });
+  }
+
+  /**
+   * 搬出（标签移到别的窗口）：松开所有按键 → 后端暂停推送 → 交出状态。之后本控制器等同关掉，但不关连接，
+   * 由新窗口按 ref 接上。正在连接、等自动重连时不能搬；暂停没成功时一切照旧并抛错。
+   * options 带着这次会话里用的密码（连接参数里的、保险箱里取的或密码框里输入的），新窗口自动重连时不用再问
+   */
+  async exportState(): Promise<{ ref: string | null; options: OpenSessionOptions; state: RdpMoveState }> {
+    if (this.disposed) throw new Error('会话不存在或已关闭');
+    if (this.waiting) throw new Error(MOVE_BLOCK_TEXT.connecting);
+    if (this.exporting) throw new Error('该会话正在移动');
+    let ref: string | null = null;
+    let facts: RdpFacts | null = null;
+    const pending = this.adoptFrom;
+    const session = this.session;
+    if (pending) {
+      // 搬进来以后视图还没挂上、还没接过：原样交出去
+      ref = pending.ref;
+      facts = pending.state.facts;
+    } else if (session) {
+      if (!session.detach || session.ref === undefined) throw new Error('当前平台不支持移动会话');
+      this.exporting = true;
+      try {
+        // 先松开所有按着的键和鼠标键：搬的途中松手，Windows 那边收不到
+        session.input(this.keyboard.releaseAll());
+        await session.detach();
+      } finally {
+        this.exporting = false;
+      }
+      if (this.disposed) throw new Error('会话不存在或已关闭');
+      if (this.session === session) {
+        ref = session.ref;
+        const { fingerprint, subject, notAfter, tlsVersion, nla } = session;
+        facts = { fingerprint, subject, notAfter, tlsVersion, nla, width: this.state.width, height: this.state.height };
+      } else if (this.waiting) {
+        // 暂停期间网络断了，已经在等自动重连：留在原处
+        throw new Error(MOVE_BLOCK_TEXT.connecting);
+      }
+      // 暂停期间连接结束了（服务器断开等）：当作没连着的搬
+    }
+    const state: RdpMoveState = {
+      facts,
+      tab: this.state,
+      pointer: pointerToMove(this.pointer),
+      toolbar: this.toolbar,
+      trustOnce: this.trustOnce,
+      scale: this.sentScale,
+    };
+    const options: OpenSessionOptions = { ...this.options, auth: { type: 'password', password: this.password } };
+    // 连接归新窗口：不关，只是不再管
+    this.session = null;
+    this.adoptFrom = null;
+    this.dispose();
+    return { ref, options, state };
   }
 
   /** 关标签 */
@@ -336,7 +454,7 @@ export class RdpController {
    * false 表示是应用自己的快捷键（关标签、切标签、全屏等）或没连上，不拦
    */
   key(e: RdpKeyEvent): boolean {
-    const session = this.session;
+    const session = this.live;
     if (!session || isAppShortcut(e, this.deps.mac)) return false;
     const events = this.keyboard.handle(e);
     if (events.length > 0) session.input(events);
@@ -345,13 +463,14 @@ export class RdpController {
 
   /** 鼠标、滚轮、锁定键同步等，坐标是远程画面上的像素。没连上时丢掉 */
   input(events: RdpInputEvent[]): void {
-    if (this.session && events.length > 0) this.session.input(events);
+    const session = this.live;
+    if (session && events.length > 0) session.input(events);
   }
 
   /** 松开所有按着的键和鼠标键：画面失去焦点、窗口失活时调（切标签摘下视图时控制器自己调） */
   releaseAll(): void {
     const events = this.keyboard.releaseAll();
-    this.session?.input(events);
+    this.live?.input(events);
   }
 
   /** 工具栏、右键菜单的「Ctrl+Alt+Del」 */
@@ -371,7 +490,7 @@ export class RdpController {
     let n = 0;
     for (const _ of text) if (++n > TYPE_TEXT_MAX) return 'tooLong';
     if (n === 0) return 'empty';
-    this.session?.typeText(text);
+    this.live?.typeText(text);
     return null;
   }
 
@@ -381,12 +500,13 @@ export class RdpController {
    */
   localClipboard(text: string | null): void {
     if (!this.settings.clipboard || text === null) return;
-    if (!this.session) {
+    const session = this.live;
+    if (!session) {
       if (!this.clip.hasBaseline) this.clip.localChanged(text);
       return;
     }
     const push = this.clip.localChanged(text);
-    if (push !== null) this.session.setClipboard(push);
+    if (push !== null) session.setClipboard(push);
   }
 
   // ---------- 内部 ----------
@@ -471,6 +591,51 @@ export class RdpController {
     const { serverId } = this.options;
     if (!serverId || !this.deps.secrets.available) return '';
     return (await this.deps.secrets.get(secretKeys.password(serverId)).catch(() => null)) ?? '';
+  }
+
+  /**
+   * 接上从别的窗口搬来的连接（不重新连）。整幅画面先按搬之前的分辨率备好，后端补来的画面画进去；
+   * 接不上时显示断开和原因，可以手动重连
+   */
+  private async adoptSession(ref: string, facts: RdpFacts | null): Promise<void> {
+    const attempt = ++this.attempt;
+    const current = () => !this.disposed && this.attempt === attempt;
+    const adopting = { acks: 0 };
+    this.adopting = adopting;
+    try {
+      const rdp = this.deps.rdp;
+      if (!rdp?.adopt) throw new Error('当前平台不支持移动会话');
+      if (!facts) throw new Error('会话数据已损坏');
+      this.sizeFramebuffer(facts.width, facts.height);
+      const session = await rdp.adopt(ref, facts, this.handlers(attempt));
+      if (!current()) {
+        // 接上之前标签已被关掉
+        session.close();
+        return;
+      }
+      this.adopting = null;
+      this.onAdopted(session, adopting.acks);
+    } catch (err) {
+      if (!current()) return;
+      this.adopting = null;
+      this.setState({ reconnect: null, clipboardShared: false }, { status: 'closed', error: errorMessage(err) });
+    } finally {
+      if (this.adopting === adopting) this.adopting = null;
+    }
+  }
+
+  private onAdopted(session: RdpSession, acks: number): void {
+    this.session = session;
+    if (acks > 0) session.ack(acks);
+    this.setState({ reconnect: null, clipboardShared: this.settings.clipboard }, { status: 'connected', error: null });
+    const fb = this.fb;
+    if (this.view && fb) {
+      this.view.resized(fb.width, fb.height);
+      this.view.frame(0, 0, fb.width, fb.height, fb.data);
+    }
+    // 新窗口的画面区域和原来的分辨率不同（跟随窗口大小时），或屏幕的缩放比例不同：照常改分辨率
+    this.requested = null;
+    if (this.state.display === 'follow' && this.wanted) this.scheduleResize();
   }
 
   private onConnected(session: RdpSession): void {
@@ -582,10 +747,12 @@ export class RdpController {
         if (!current()) return;
         try {
           this.fb?.blit(x, y, w, h, rgba);
-          this.view?.frame(x, y, w, h, rgba);
+          // 正在接上搬来的连接：先只画进整幅画面，接上后一起交给视图
+          if (!this.adopting) this.view?.frame(x, y, w, h, rgba);
         } finally {
-          // 收下就回执：整幅画面在 fb 里，视图不在也不会丢
-          this.session?.ack(rgba.byteLength);
+          // 收下就回执：整幅画面在 fb 里，视图不在也不会丢。接上之前补来的，接上后一并回执
+          if (this.session) this.session.ack(rgba.byteLength);
+          else if (this.adopting) this.adopting.acks += rgba.byteLength;
         }
       },
       onResized: (width, height) => {
@@ -680,7 +847,7 @@ export class RdpController {
   }
 
   private applyResize(): void {
-    const session = this.session;
+    const session = this.live;
     const want = this.wanted;
     if (!session || !want || this.state.display !== 'follow') return;
     const scale = this.scale();
@@ -753,6 +920,67 @@ export function rdpCertText(q: RdpCertQuestion): {
     ],
   };
 }
+
+function pointerToMove(p: RdpPointer): RdpMovePointer {
+  return p.kind === 'bitmap' ? { ...p, rgba: Array.from(p.rgba) } : p;
+}
+
+/** 指针图形的数据和宽高对不上时按默认指针 */
+function pointerFromMove(p: RdpMovePointer): RdpPointer {
+  if (p.kind !== 'bitmap') return p;
+  if (p.rgba.length !== p.w * p.h * 4) return { kind: 'default' };
+  return { ...p, rgba: Uint8ClampedArray.from(p.rgba) };
+}
+
+const DISPLAY_MODES: readonly RdpDisplayMode[] = ['follow', 'fit', 'original'];
+
+/** 包里的远程桌面状态（RdpPack.rdp）：结构不对返回 null */
+export function parseRdpMoveState(x: unknown): RdpMoveState | null {
+  if (!isObj(x) || !('toolbar' in x) || !isStr(x.trustOnce) || !isNum(x.scale) || x.scale <= 0) return null;
+  const { facts, tab, pointer } = x;
+  const factsOk =
+    facts === null ||
+    (isObj(facts) &&
+      isStr(facts.fingerprint) &&
+      isStr(facts.subject) &&
+      isStrOrNull(facts.notAfter) &&
+      isStr(facts.tlsVersion) &&
+      typeof facts.nla === 'boolean' &&
+      isNum(facts.width) &&
+      isNum(facts.height) &&
+      facts.width > 0 &&
+      facts.height > 0);
+  const reconnect = isObj(tab) ? tab.reconnect : undefined;
+  const tabOk =
+    isObj(tab) &&
+    isNum(tab.width) &&
+    isNum(tab.height) &&
+    isStrOrNull(tab.fingerprint) &&
+    isStrOrNull(tab.tlsVersion) &&
+    typeof tab.nla === 'boolean' &&
+    (reconnect === null || (isObj(reconnect) && isNum(reconnect.attempt) && isNum(reconnect.at))) &&
+    typeof tab.clipboardShared === 'boolean' &&
+    DISPLAY_MODES.includes(tab.display as RdpDisplayMode);
+  const pointerOk =
+    isObj(pointer) &&
+    (pointer.kind === 'default' ||
+      pointer.kind === 'hidden' ||
+      (pointer.kind === 'bitmap' &&
+        isNum(pointer.w) &&
+        isNum(pointer.h) &&
+        isNum(pointer.hotX) &&
+        isNum(pointer.hotY) &&
+        Array.isArray(pointer.rgba) &&
+        pointer.rgba.every(isNum)));
+  return factsOk && tabOk && pointerOk ? (x as unknown as RdpMoveState) : null;
+}
+
+function isObj(x: unknown): x is Record<string, unknown> {
+  return typeof x === 'object' && x !== null && !Array.isArray(x);
+}
+const isStr = (x: unknown): x is string => typeof x === 'string';
+const isStrOrNull = (x: unknown) => x === null || isStr(x);
+const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 
 function passwordOf(auth: AuthConfig): string {
   return auth.type === 'password' ? auth.password : '';

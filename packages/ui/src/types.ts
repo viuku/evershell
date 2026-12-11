@@ -348,6 +348,24 @@ export interface SshSession {
    * 打包时进度的 total 为 0。signal 中止时停下，删掉两头的临时包（服务器上还在打包的，打完再删）。网页端没有这项
    */
   packDownload?(dir: string, names: string[], onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string[]>;
+  /**
+   * 暂停推送：标签要移到别的窗口（docs/specs/tab-windows.md）。兑现时，暂停前的输出都已交给 onData；
+   * 之后本对象不再收到任何回调。连接不断，由别的窗口用 SshBackend.adopt 接上。没有独立窗口的平台不提供
+   */
+  detach?(): Promise<void>;
+  /**
+   * 从另一条会话复制一项到本会话：两台服务器之间直接传，不经本机磁盘。source 是对方会话的 ref，
+   * from 是对方服务器上的路径，to 是本服务器上复制出来的那一项自己的路径；已存在的文件覆盖，文件夹合并。
+   * signal 中止时停下，目标上不留写了一半的文件，同 upload 以失败结束。平台不支持时不提供
+   */
+  copyFrom?(
+    source: string,
+    from: string,
+    to: string,
+    isDir: boolean,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
 }
 
 /** 密码、私钥这类机密的保存位置。桌面端是加密的保险箱（钥匙在系统钥匙串里），网页端不支持。 */
@@ -577,6 +595,24 @@ export interface RdpSession {
   ack(bytes: number): void;
   /** 断开。之后会收到一次 kind 为 closed 的 onExit */
   close(): void;
+  /**
+   * 暂停推送：标签要移到别的窗口（同 SshSession.detach）。暂停期间画面和声音丢掉，接上时先补一整幅画面。
+   * 没有独立窗口的平台不提供
+   */
+  detach?(): Promise<void>;
+  /** 平台后端里这条会话的编号，别的窗口用 RdpPlatform.adopt 接上时用；没有独立窗口的平台不提供 */
+  readonly ref?: string;
+}
+
+/** 接上一条搬过来的远程桌面会话时，RdpSession 上那几项只读信息（由搬出的窗口带过来） */
+export interface RdpFacts {
+  fingerprint: string;
+  subject: string;
+  notAfter: string | null;
+  tlsVersion: string;
+  nla: boolean;
+  width: number;
+  height: number;
 }
 
 export interface RdpPlatform {
@@ -585,6 +621,8 @@ export interface RdpPlatform {
    * 其他失败抛 Error（文案直接给用户看）
    */
   connect(opts: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession>;
+  /** 接上一条别的窗口 detach 过的会话（docs/specs/tab-windows.md）。没有独立窗口的平台不提供 */
+  adopt?(ref: string, facts: RdpFacts, handlers: RdpHandlers): Promise<RdpSession>;
 }
 
 /** 远程桌面证书没通过校验的情况，和桌面端 rdp.rs 的 RdpConnectError::Cert 对应 */
@@ -633,6 +671,22 @@ export class RdpAuthError extends Error {
 
 export interface SshBackend {
   connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession>;
+  /**
+   * 接上一条别的窗口 detach 过的会话（标签移到别的窗口，docs/specs/tab-windows.md）。排着的输出按序补给 handlers，
+   * 补发可能在兑现之前开始。没有独立窗口的平台不提供
+   */
+  adopt?(ref: string, facts: { hostKeyFingerprint: string | null }, handlers: ShellHandlers): Promise<SshSession>;
+  /**
+   * 只按后端会话号做文件操作的句柄：会话在别的窗口里时，主窗口的编辑器用它读写文件。
+   * 只许用文件类方法，不许 write、resize、close、watchMonitor。没有独立窗口的平台不提供
+   */
+  fileAccess?(ref: string): SshSession;
+  /** 独立的会话窗口（小窗），主窗口这一头。只在主窗口提供；网页端没有 */
+  readonly windows?: WindowsPlatform;
+  /** 系统菜单栏。网页端没有 */
+  readonly menu?: MenuPlatform;
+  /** 把文件拖到别的窗口的文件区（服务器之间复制）。网页端没有 */
+  readonly fileDrag?: FileDragPlatform;
   /**
    * 远程桌面（docs/specs/remote-desktop.md）。网页端 M3 才有：没有这项时界面不显示远程桌面的入口
    */
@@ -790,6 +844,127 @@ export interface StorageSync {
   publish(key: string, json: string): void;
   /** 收别的窗口写的；返回取消函数 */
   subscribe(handler: (key: string, json: string) => void): () => void;
+}
+
+// ---------- 标签移到独立窗口（小窗）、系统菜单栏、跨窗口拖文件（docs/specs/tab-windows.md） ----------
+// 会话的界面状态打成「包」（core/session-move.ts 的 encodePack），包里有连接参数，平台只在内存里转交，不进日志、不落盘
+
+export interface SessionWindowOptions {
+  /** 小窗标题，如「web-01（203.0.113.11）」 */
+  title: string;
+  /** 界面现在的底色（#rrggbb），小窗的网页画出来之前先露出这个颜色（同 WindowLink.open） */
+  background?: string;
+  /** 屏幕坐标：小窗标题栏中点放在这里；不给由平台定 */
+  at?: { x: number; y: number };
+}
+
+/** 主窗口标签栏能放下小窗的区域（窗口内坐标），拖回时平台据此判断指针在不在标签栏上 */
+export interface DropZone {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** 各插入位置的 x，从左到右，窗口内坐标；和 core/tab-list.ts 的 dropTargets 一一对应 */
+  slots: number[];
+}
+
+/** 拖出中的小窗：平台自己让它跟着指针走，松手就停 */
+export interface TearOff {
+  /** 小窗的名字，登记进会话总表用 */
+  readonly label: string;
+  /** 松手后：把包交给它 */
+  drop(pack: string): Promise<void>;
+  /** 不拖了：小窗收起来 */
+  cancel(): void;
+}
+
+/** 主窗口这一头：开小窗、接回小窗放回来的会话、和小窗收发消息 */
+export interface WindowsPlatform {
+  /** 开一个小窗并把包交给它，返回小窗的名字 */
+  open(pack: string, opts: SessionWindowOptions): Promise<string>;
+  /**
+   * 交给小窗后它迟迟没报接上（或报了没接上）：收回。ref 是包里的后端会话号（没连着为 null）。
+   * 小窗已经接上了兑现 false（会话留在小窗）；没接上就删掉小窗还没取走的包、关掉小窗，兑现 true，主窗口用自己留着的包原位接回
+   */
+  reclaim(label: string, ref: string | null): Promise<boolean>;
+  /**
+   * 小窗要把会话放回来；handler 兑现 true 表示已经接上（小窗随后关掉），false 表示没接上（会话留在小窗）。
+   * slot 是 DropZone.slots 的下标，null 放最后。返回取消函数
+   */
+  onReturn(handler: (from: string, pack: string, slot: number | null) => Promise<boolean>): () => void;
+  /** 小窗拖到标签栏上方时，指针对着的插入位置；离开时为 null。返回取消函数 */
+  onReturnHover(handler: (slot: number | null) => void): () => void;
+  /** 标签栏的位置变了就报；全屏的远程桌面、有模态窗时给 null（不接受拖回） */
+  setDropZone(zone: DropZone | null): void;
+  /** 开始拖出一个标签：平台亮出一个小窗跟着指针走 */
+  beginTearOff(opts: SessionWindowOptions): Promise<TearOff>;
+  /** 小窗有几个、小窗里连着的会话有几个（关主窗口前的确认用） */
+  stats(): Promise<{ windows: number; sessions: number }>;
+  /** 把某个小窗切到前面（AI 的确认框在小窗里弹时） */
+  focus(label: string): void;
+  /** 给某个小窗发消息（内容由 core/window-rpc.ts 定） */
+  post(label: string, message: unknown): void;
+  /** 收各小窗发来的消息；小窗没了时收到 { type: 'gone' }。返回取消函数 */
+  listen(handler: (label: string, message: unknown) => void): () => void;
+}
+
+/** 小窗这一头（由入口传给 SessionWindowApp） */
+export interface SessionWindowHost {
+  /** 取给本窗口的包，只能取到一次；还没有时为 null（等 onPack） */
+  take(): Promise<string | null>;
+  /** 包到了（拖出时窗口先建、包后给）。返回取消函数 */
+  onPack(handler: () => void): () => void;
+  /**
+   * 把会话放回主窗口；兑现 true 表示主窗口已经接上。slot 同 WindowsPlatform.onReturn；ref 是包里的后端会话号
+   * （没连着为 null），主窗口没答复时平台按它查会话实际归谁，免得两边都接上
+   */
+  putBack(pack: string, slot: number | null, ref: string | null): Promise<boolean>;
+  /** 小窗拖到主窗口标签栏上松了手，slot 是插入位置。返回取消函数 */
+  onDrop(handler: (slot: number) => void): () => void;
+  /** 点了小窗的关闭按钮。handler 返回 false 就不关。返回取消函数 */
+  onCloseRequested(handler: () => Promise<boolean>): () => void;
+  /** 关掉小窗（不再问） */
+  close(): void;
+  setTitle(title: string): void;
+  /** 给主窗口发消息（内容由 core/window-rpc.ts 定） */
+  post(message: unknown): void;
+  /** 收主窗口发来的消息。返回取消函数 */
+  listen(handler: (message: unknown) => void): () => void;
+}
+
+/** 系统菜单栏（桌面端）。各项的 id 和可用状态由 core/app-menu.ts 算 */
+export interface MenuPlatform {
+  /** 报本窗口这些项的状态；哪个窗口在前面，菜单栏就用哪个窗口报的 */
+  setState(patch: Record<string, { enabled?: boolean; checked?: boolean; label?: string }>): void;
+  /** 单击了菜单项（只发给有焦点的窗口）。返回取消函数 */
+  onAction(handler: (id: string) => void): () => void;
+}
+
+/** 跨窗口拖的文件：从哪条会话、哪个目录拖出来的哪几项 */
+export interface FileDragPayload {
+  /** 来源会话的后端编号（SshSession.ref） */
+  ref: string;
+  /** 显示用的连接名 */
+  server: string;
+  /** host:port:user，判断是不是同一台 */
+  hostKey: string;
+  dir: string;
+  entries: FileEntry[];
+}
+
+/** 拖出本窗口的文件：平台自己跟踪指针、认出指针下面的窗口、得知松手 */
+export interface FileDrag {
+  /** 指针回到本窗口、按了 Esc：不放了 */
+  cancel(): void;
+}
+
+export interface FileDragPlatform {
+  /** 指针拖出本窗口时开始。onEnd：在窗口外松了手（dropped 表示有窗口接了） */
+  begin(payload: FileDragPayload, label: string, onEnd: (dropped: boolean) => void): FileDrag;
+  /** 别的窗口拖着文件经过本窗口：x、y 是本窗口内的坐标，label 是指针旁显示的文字；离开时为 null。返回取消函数 */
+  onOver(handler: (over: { x: number; y: number; label: string } | null) => void): () => void;
+  /** 别的窗口拖来的文件在本窗口松了手。返回取消函数 */
+  onDrop(handler: (payload: FileDragPayload, at: { x: number; y: number }) => void): () => void;
 }
 
 /** 编辑窗口这一头，只在有独立编辑窗口的平台上有 */

@@ -156,7 +156,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 终端的字符编码 | `crates/ssh-core/src/charset.rs`（`encoding_rs`） | |
 | 导入导出 | `packages/ui/src/core/importers/<来源>.ts`，样例在 `__fixtures__`，测试在 `__tests__`；快捷命令的导入在 `importers/commands/`（规格 [command-import.md](../specs/command-import.md)）；一键导入查的默认位置在 `apps/desktop/src-tauri/src/local_import.rs` | 新来源照现有的抄一份，补样例和测试；有固定配置位置的，在位置表里加一行 |
 | 窗口大小、标题栏、红绿灯 | `apps/desktop/src-tauri/tauri.macos.conf.json`（Mac 专属）、`tauri.conf.json`（共用）；编辑器、连接管理器、「AI 接入」这几个独立窗口是 Rust 建的，在 `apps/desktop/src-tauri/src/windows.rs`；前端按窗口标签决定显示哪个界面（`apps/desktop/src/main.tsx`） | |
-| 窗口权限（拖动等） | `apps/desktop/src-tauri/capabilities/` 下一个窗口一份：`default.json` 是主窗口，`editor.json` 是编辑窗口，`manager.json` 是连接管理器，`ai.json` 是「AI 接入」窗口 | |
+| 窗口权限（拖动等） | `apps/desktop/src-tauri/capabilities/` 下一个窗口一份：`default.json` 是主窗口，`editor.json` 是编辑窗口，`manager.json` 是连接管理器，`ai.json` 是「AI 接入」窗口，`session.json` 是会话小窗（只列它用到的核心权限，不用 `core:default`；有单元测试核对） | |
 | 几个窗口之间同步本地数据 | `packages/ui/src/core/storage.ts` 的 `connectStorageSync`，桌面端在 `apps/desktop/src/main.tsx` 接上（Tauri 事件 `store-sync`），规格 [docs/specs/manager-window.md](../specs/manager-window.md) | |
 | 双击远程文件编辑 | 主窗口这头 `packages/ui/src/core/remote-edit.ts`，编辑窗口这头 `core/editor-docs.ts`，界面 `components/editor/`（CodeMirror 的配置在 `setup.ts`），规格 [docs/specs/remote-edit.md](../specs/remote-edit.md) | |
 | 编辑器的语法颜色、按文件名猜语法 | `packages/ui/src/styles/editor.css` 的 `--ed-*`、`packages/ui/src/core/edit-language.ts` | |

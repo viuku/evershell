@@ -5,6 +5,7 @@ import { tabsToClose } from './tab-list';
 // 标签上单击右键弹出的菜单有哪几项（components/TabBar.tsx 按 action 接上各自的操作）。
 // 终端标签：复制会话、重新连接（AI 标签页再加「停止 AI 使用」）；远程桌面标签：重新连接、Ctrl+Alt+Del、
 // 以键盘方式输入剪贴板文字、全屏、编辑连接，没有「复制会话」（同一个 Windows 账号再开一个连接会把前一个挤下线）。
+// 平台有独立窗口时，这两种标签再加一组「移到新窗口」（docs/specs/tab-windows.md）。
 // 后面都是关闭的三项；信息页、新标签页只有这三项
 
 export type TabMenuAction =
@@ -15,6 +16,7 @@ export type TabMenuAction =
   | 'typeClipboard'
   | 'fullscreen'
   | 'editConnection'
+  | 'moveOut'
   | 'close'
   | 'closeOthers'
   | 'closeRight';
@@ -28,6 +30,8 @@ export interface TabMenuOptions {
   fullscreen: boolean | null;
   /** 远程桌面标签的连接还在连接管理器里（没删除），可以编辑 */
   editable: boolean;
+  /** 平台有独立窗口（SshBackend.windows）：终端和远程桌面标签显示「移到新窗口」。不给当作没有 */
+  moveOut?: boolean;
   /** 给测试用 */
   mac?: boolean;
 }
@@ -43,6 +47,8 @@ export function tabMenu(tab: TabInfo, tabs: readonly TabInfo[], opts: TabMenuOpt
   ];
   const s = tab.session;
   if (!s || tab.info) return close;
+  // 正在连接、有传输没完成时也能点：单击后弹框说明为什么不能移（core/session-move.ts 的 moveBlock）
+  const moveOut: TabMenuEntry[] = opts.moveOut ? [{ action: 'moveOut', label: '移到新窗口' }, SEP] : [];
   if (s.kind === 'rdp') {
     const connected = s.status === 'connected';
     const fullscreen: TabMenuEntry[] =
@@ -55,6 +61,7 @@ export function tabMenu(tab: TabInfo, tabs: readonly TabInfo[], opts: TabMenuOpt
       ...fullscreen,
       { action: 'editConnection', label: '编辑连接…', disabled: !opts.editable },
       SEP,
+      ...moveOut,
       ...close,
     ];
   }
@@ -62,6 +69,7 @@ export function tabMenu(tab: TabInfo, tabs: readonly TabInfo[], opts: TabMenuOpt
     { action: 'duplicate', label: '复制会话', hint: duplicateSessionLabel(mac) },
     { action: 'reconnect', label: '重新连接', disabled: s.status === 'connecting' },
     SEP,
+    ...moveOut,
     ...(s.ai && opts.stopAi ? [{ action: 'stopAi', label: '停止 AI 使用' } as TabMenuEntry, SEP] : []),
     ...close,
   ];

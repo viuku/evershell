@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
+import { SerializeAddon } from '@xterm/addon-serialize';
 import { Terminal } from '@xterm/xterm';
 import { describe, expect, it } from 'vitest';
 import {
   AI_TIMING,
   AiError,
+  AiMoved,
   AiShell,
   displayWidth,
   echoRows,
@@ -16,6 +18,7 @@ import {
   shellProfile,
   tailLines,
   type AiClock,
+  type AiShellState,
   type RunOutcome,
 } from '../ai-shell';
 
@@ -634,5 +637,600 @@ describe('read_terminal 只取新内容', () => {
     const r = await t.shell.readText({ since: true, waitMs: 0, markSeen: true });
     expect(r.scrolledOut).toBe(true);
     expect(r.lines.at(-1)).toBe('100');
+  });
+});
+
+// ---------- 搬家：会话移到另一个窗口（docs/specs/tab-windows.md「主窗口的会话总表」） ----------
+//
+// 搬家照 session-manager 的步骤做：等装钩子那一小会儿过去（settled）、等 xterm 写完、导出状态，
+// 用 @xterm/addon-serialize 把终端内容写进同样大小的新终端，restore，接上连接后 resume。
+// 状态经 JSON 往返一次（包是 JSON 字符串）。
+
+const PM = (code: number) => `\x1b]7797;${TOKEN};P;${code}\x07`;
+const CM = `\x1b]7797;${TOKEN};C\x07`;
+const DM = (code: number) => `\x1b]7797;${TOKEN};D;${code}\x07`;
+
+interface Size {
+  cols: number;
+  rows: number;
+  scrollback: number;
+}
+
+function serialize(term: Terminal): string {
+  const addon = new SerializeAddon();
+  term.loadAddon(addon);
+  const data = addon.serialize();
+  addon.dispose();
+  return data;
+}
+
+/** 和 setup 一样的一套，但能搬家：term、shell 换成新窗口里的 */
+function harness(opts: Partial<Size> = {}) {
+  const size: Size = { cols: opts.cols ?? 80, rows: opts.rows ?? 24, scrollback: opts.scrollback ?? 5000 };
+  const clock = manualClock();
+  const now = () => 1_000_000 + clock.time();
+  const sent: string[] = [];
+  const send = (s: string) => void sent.push(s);
+  let term = new Terminal({ ...size, allowProposedApi: true });
+  let shell = new AiShell(term, { token: TOKEN, clock, now });
+  const flush = () => new Promise<void>((r) => term.write('', r));
+  /** 交给状态机，不等 xterm 写完（录下来的样例块数多，每块都等太慢） */
+  const feed = (data: string | Uint8Array) => shell.output(typeof data === 'string' ? enc.encode(data) : data, () => {});
+  const out = async (data: string | Uint8Array) => {
+    feed(data);
+    await flush();
+  };
+  return {
+    clock,
+    sent,
+    send,
+    get term() {
+      return term;
+    },
+    get shell() {
+      return shell;
+    },
+    flush,
+    feed,
+    out,
+    async nextSent(): Promise<string> {
+      for (let i = 0; i < 200 && sent.length === 0; i++) await tick();
+      const s = sent.shift();
+      if (s === undefined) throw new Error('状态机没有发出任何内容');
+      return s;
+    },
+    screen: () => tailLines(term.buffer.active, 1000),
+    /**
+     * 搬到另一个窗口。before：resume 之前就到了的输出（Rust 里排着的输出可能比 adopt 的回复先到）；
+     * into：新终端的回滚区大小不同时
+     */
+    async move(o: { before?: string; into?: Partial<Size> } = {}): Promise<AiShellState> {
+      await shell.settled();
+      await flush();
+      const state = shell.exportState();
+      if (!state) throw new Error('没有导出状态');
+      const data = serialize(term);
+      const next = new Terminal({ ...size, ...o.into, allowProposedApi: true });
+      await new Promise<void>((r) => next.write(data, r));
+      const copy = JSON.parse(JSON.stringify(state)) as AiShellState;
+      term = next;
+      shell = AiShell.restore(next, copy, { clock, now });
+      if (o.before !== undefined) await out(o.before);
+      // 连着的才接上；断开的等所有者重连时照常 attach
+      if (copy.phase === 'ready') shell.resume(send);
+      // 让等着的调用到新位置重来
+      for (let i = 0; i < 2; i++) await tick();
+      return copy;
+    },
+  };
+}
+
+type Harness = ReturnType<typeof harness>;
+
+/** 准备好一个 AI 标签页：钩子（zsh，有 C 标记）、逐条标记（sh 回 N）、按安静判断（探测没回应） */
+async function ready(mode: 'hook' | 'marker' | 'quiet', size: Partial<Size> = {}): Promise<Harness> {
+  const h = harness(size);
+  h.shell.attach(h.send);
+  await h.out('Welcome\r\n$ ');
+  h.clock.advance(AI_TIMING.settleQuiet);
+  expect(await h.nextSent()).toBe(probeLine(TOKEN));
+  if (mode === 'quiet') {
+    h.clock.advance(AI_TIMING.markerWait);
+    await h.flush();
+  } else {
+    await h.out(`\x1b]7797;${TOKEN};S;${mode === 'hook' ? '/bin/zsh' : '/bin/sh'}\x07`);
+    expect(await h.nextSent()).toBe(installLine(TOKEN));
+    await h.out(`\x1b]7797;${TOKEN};${mode === 'hook' ? 'P;0' : 'N'}\x07$ `);
+  }
+  expect(h.shell.mode).toBe(mode);
+  return h;
+}
+
+/** 照会话总表的做法执行一条命令：runStart，再 runWait；以 AiMoved 结束的等搬完，到新位置按同一个编号、按剩余时间接着等 */
+async function runAcross(h: Harness, command: string, timeoutMs: number): Promise<RunOutcome> {
+  const start = await h.shell.runStart(command);
+  if (start.kind === 'busy') return start;
+  const deadline = h.clock.time() + timeoutMs;
+  for (;;) {
+    const shell = h.shell;
+    try {
+      const r = await shell.runWait(start.run, deadline - h.clock.time());
+      return start.earlier ? { ...r, earlier: start.earlier } : r;
+    } catch (err) {
+      if (!(err instanceof AiMoved)) throw err;
+      for (let i = 0; i < 1000 && h.shell === shell; i++) await tick();
+      if (h.shell === shell) throw new Error('搬家没有完成');
+    }
+  }
+}
+
+/** 搬家时会以 AiMoved 结束的调用：先接住，免得在断言之前被当成没人处理的拒绝 */
+function caught(p: Promise<unknown>): Promise<unknown> {
+  return p.catch((e: unknown) => e);
+}
+
+/** 命令记录和每条的输出 */
+async function logOf(shell: AiShell) {
+  const list = await shell.listCommands();
+  const out = [];
+  for (const c of list) out.push(await shell.commandOutput(c.id));
+  return out;
+}
+
+/**
+ * 和 replay 一样喂录下来的字节，但命令走 runStart + runWait（how 为 'run' 时照旧用 run，当对照组）。
+ * moves(命令, 第几块) 返回几，就在那一块输出之后搬几次家（-1：刚发出命令、还没有输出时）
+ */
+async function replayMoving(name: string, moves: (command: string, chunk: number) => number, how: 'steps' | 'run' = 'steps') {
+  const fx = load(name);
+  const h = harness({ cols: fx.cols, rows: fx.rows });
+  h.shell.attach(h.send);
+  const results = new Map<string, RunOutcome>();
+  let pending: { command: string; promise: Promise<RunOutcome> } | null = null;
+  let current: string | null = null;
+  let chunk = 0;
+  let moved = 0;
+  const move = async (n: number) => {
+    for (let i = 0; i < n; i++, moved++) await h.move();
+  };
+  const settle = async () => {
+    if (!pending) return;
+    await h.flush();
+    results.set(pending.command, await pending.promise);
+    pending = null;
+  };
+  for (const ev of fx.events) {
+    if ('out' in ev) {
+      // 一块一块交给状态机（顺序和分块都照录的），只在搬家前等 xterm 写完（move 自己会等）
+      h.feed(Uint8Array.from(Buffer.from(ev.out, 'base64')));
+      if (current !== null) await move(moves(current, chunk++));
+      continue;
+    }
+    if (ev.step === 'probe') {
+      h.clock.advance(AI_TIMING.settleQuiet);
+      expect(await h.nextSent()).toBe(ev.in);
+    } else if (ev.step === 'install') {
+      expect(await h.nextSent()).toBe(ev.in);
+    } else {
+      await settle();
+      const command = ev.command!;
+      pending = { command, promise: how === 'run' ? h.shell.run(command, 60_000) : runAcross(h, command, 60_000) };
+      // 搬过家以后下一条命令也是直接发，不重新探测、装钩子
+      expect(await h.nextSent()).toBe(ev.in);
+      current = ev.command!;
+      chunk = 0;
+      await move(moves(current, -1));
+    }
+  }
+  await settle();
+  return { h, results, moved };
+}
+
+const FIXTURES = ['bash-3.2', 'zsh', 'dash', 'tcsh'];
+
+/** 录下来的样例每个只跑一次、几个测试共用：不搬家、一口气用 run 跑完的对照组，和不搬家、两步分开调的 */
+const baselines = new Map<string, ReturnType<typeof replayMoving>>();
+function baseline(name: string): ReturnType<typeof replayMoving> {
+  let p = baselines.get(name);
+  if (!p) baselines.set(name, (p = replayMoving(name, () => 0, 'run')));
+  return p;
+}
+const twoStepRuns = new Map<string, ReturnType<typeof replayMoving>>();
+function twoSteps(name: string): ReturnType<typeof replayMoving> {
+  let p = twoStepRuns.get(name);
+  if (!p) twoStepRuns.set(name, (p = replayMoving(name, () => 0)));
+  return p;
+}
+
+/** 录下来的样例块数多，要多跑一会儿 */
+const SLOW = 30_000;
+
+describe('执行分两步：runStart、runWait', () => {
+  for (const name of FIXTURES) {
+    it(
+      `run_equals_runStart_plus_runWait（${name}）：两步分开调和 run 的结果逐字相同`,
+      async () => {
+        const base = await baseline(name);
+        const two = await twoSteps(name);
+        expect(two.results).toEqual(base.results);
+        expect(two.h.screen()).toEqual(base.h.screen());
+      },
+      SLOW,
+    );
+  }
+
+  it('run_equals_runStart_plus_runWait：所有者先执行过的命令由 runStart 给出，忙的时候照旧返回 busy', async () => {
+    const h = await ready('hook');
+    h.shell.ownerInput('uptime\r');
+    await h.out(`uptime\r\n${CM} 10:00 up 3 days\r\n${PM(0)}$ `);
+    h.sent.splice(0);
+    const s = await h.shell.runStart('echo hi');
+    expect(s).toEqual({ kind: 'started', run: 1, earlier: [expect.objectContaining({ id: 1, by: 'owner', command: 'uptime', exitCode: 0 })] });
+    expect(h.sent.splice(0)).toEqual(['echo hi\r']);
+    expect(await h.shell.runStart('ls')).toEqual({ kind: 'busy', reason: '上一条命令仍在运行', recent: ['Welcome', '$ uptime', ' 10:00 up 3 days', '$'] });
+    await h.out(`echo hi\r\n${CM}hi\r\n${PM(0)}$ `);
+    expect(await h.shell.runWait(1, 5000)).toEqual({ kind: 'done', exitCode: 0, output: ['hi'], scrolledOut: false });
+    // 编号接着往下排，告诉过的不再给
+    expect(await h.shell.runStart('echo 2')).toEqual({ kind: 'started', run: 2 });
+  });
+
+  it('runWait_can_be_called_again_after_timeout：到时限返回到目前为止的输出，再调一次等到结束', async () => {
+    const h = await ready('hook');
+    expect(await h.shell.runStart('make')).toEqual({ kind: 'started', run: 1 });
+    await h.out(`make\r\n${CM}step 1\r\n`);
+    const first = h.shell.runWait(1, 1000);
+    h.clock.advance(1000);
+    expect(await first).toEqual({ kind: 'running', output: ['step 1'], scrolledOut: false });
+    // 时限为 0：不等，直接取到目前为止的
+    expect(await h.shell.runWait(1, 0)).toEqual({ kind: 'running', output: ['step 1'], scrolledOut: false });
+    const second = h.shell.runWait(1, 5000);
+    await h.out(`step 2\r\n${PM(2)}$ `);
+    expect(await second).toEqual({ kind: 'done', exitCode: 2, output: ['step 1', 'step 2'], scrolledOut: false });
+  });
+
+  it('runWait_returns_lastDone_when_already_finished：没人等的时候结束的，后来的 runWait 直接取到', async () => {
+    const h = await ready('marker');
+    const s = await h.shell.runStart('false');
+    expect(s).toEqual({ kind: 'started', run: 1 });
+    await h.out(`false; printf …\r\n${DM(1)}$ `);
+    expect(h.shell.commandRunning).toBe(false);
+    const done = { kind: 'done', exitCode: 1, output: [], scrolledOut: false };
+    expect(await h.shell.runWait(1, 1000)).toEqual(done);
+    expect(await h.shell.runWait(1, 1000)).toEqual(done);
+    // 只留最近一次
+    await h.shell.runStart('true');
+    await h.out(`true; printf …\r\n${DM(0)}$ `);
+    expect(await h.shell.runWait(2, 1000)).toMatchObject({ kind: 'done', exitCode: 0 });
+    await expect(h.shell.runWait(1, 1000)).rejects.toThrow(AiError);
+  });
+
+  it('runWait_with_unknown_run_throws：编号对不上抛 AiError（不是 AiMoved）；断开后按断开的原因答复', async () => {
+    const h = await ready('hook');
+    const err = await h.shell.runWait(7, 1000).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AiError);
+    expect(err).not.toBeInstanceOf(AiMoved);
+    expect((err as Error).message).toBe('无法获取该命令的执行结果');
+    await h.shell.runStart('sleep 100');
+    h.shell.detach('连接已断开：网络中断');
+    await expect(h.shell.runWait(1, 1000)).rejects.toThrow('连接已断开：网络中断');
+  });
+});
+
+describe('状态导出和恢复（会话移到另一个窗口）', () => {
+  for (const name of FIXTURES) {
+    it(
+      `state_round_trip_keeps_command_outputs（${name}）：跑完几条命令后搬家，命令记录、每条的输出、屏幕文字与搬之前相同`,
+      async () => {
+        const r = await twoSteps(name);
+        const before = await logOf(r.h.shell);
+        const screen = r.h.screen();
+        expect(before.map((o) => o?.info.command)).toEqual([...r.results.keys()]);
+        expect(before).toEqual(await logOf((await baseline(name)).h.shell));
+        await r.h.move();
+        expect(await logOf(r.h.shell)).toEqual(before);
+        expect(r.h.screen()).toEqual(screen);
+      },
+      SLOW,
+    );
+  }
+
+  it('state_round_trip_keeps_command_outputs：所有者的命令（有 C、没有 C、一次粘贴两行、还在运行的）、read_terminal 的新内容也一样', async () => {
+    const go = async (moving: boolean) => {
+      const h = await ready('hook');
+      h.shell.ownerInput('ls\r');
+      await h.out(`ls\r\n${CM}a.txt\r\n${PM(0)}$ `);
+      h.shell.ownerInput('pwd\rid\r');
+      await h.out(`pwd\r\n${CM}/root\r\n${PM(0)}$ id\r\n${CM}uid=0\r\n${PM(0)}$ `);
+      // 没有 C 标记的（bash 4.4 以前）
+      h.shell.ownerInput('uname\r');
+      await h.out(`uname\r\nLinux\r\n${PM(0)}$ `);
+      // AI 读过了：since 从这里算，前面的命令不再提醒
+      await h.shell.readText({ since: true, waitMs: 0, markSeen: true });
+      h.shell.ownerInput('tail -f log\r');
+      await h.out(`tail -f log\r\n${CM}line 1\r\n`);
+      if (moving) await h.move();
+      await h.out('line 2\r\n');
+      const running = await logOf(h.shell);
+      h.shell.ownerInput('\x03');
+      await h.out(`^C\r\n${PM(130)}$ `);
+      return {
+        running,
+        log: await logOf(h.shell),
+        since: await h.shell.readText({ since: true, waitMs: 0, markSeen: true }),
+        screen: h.screen(),
+      };
+    };
+    const a = await go(false);
+    expect(a.log.map((o) => [o?.info.command, o?.info.exitCode, o?.output])).toEqual([
+      ['ls', 0, ['a.txt']],
+      ['pwd', 0, ['/root']],
+      ['id', 0, ['uid=0']],
+      ['uname', 0, ['Linux']],
+      ['tail -f log', 130, ['line 1', 'line 2', '^C']],
+    ]);
+    expect(a.running[4]).toMatchObject({ info: { state: 'running' }, output: ['line 1', 'line 2'] });
+    expect(a.since.lines).toEqual(['tail -f log', 'line 1', 'line 2', '^C', '$']);
+    expect(await go(true)).toEqual(a);
+  });
+
+  for (const name of FIXTURES) {
+    it(
+      `running_command_survives_move（${name}）：每条命令输出到一半搬家（含刚发出、还没有输出时，连搬两次），结果与不搬时逐字相同`,
+      async () => {
+        const base = await baseline(name);
+        const m = await replayMoving(name, (_c, i) => (i === -1 || i === 1 || i % 10 === 5 ? 1 : i === 2 ? 2 : 0));
+        expect(m.moved).toBeGreaterThan(20);
+        expect(m.results).toEqual(base.results);
+        expect(m.h.screen()).toEqual(base.h.screen());
+        expect(await logOf(m.h.shell)).toEqual(await logOf(base.h.shell));
+        // 搬家没有往服务器多发任何东西
+        expect(m.h.sent).toEqual([]);
+      },
+      SLOW,
+    );
+  }
+
+  it('running_command_survives_move：按安静判断的也一样', async () => {
+    const go = async (moving: boolean) => {
+      const h = await ready('quiet');
+      const run = runAcross(h, 'uptime', 60_000);
+      expect(await h.nextSent()).toBe('uptime\r');
+      await h.out('uptime\r\n');
+      h.clock.advance(1000);
+      if (moving) await h.move();
+      await h.out(' 10:00 up 3 days\r\n$ ');
+      h.clock.advance(AI_TIMING.quietDone);
+      return { result: await run, log: await logOf(h.shell) };
+    };
+    const a = await go(false);
+    expect(a.result).toEqual({ kind: 'done', exitCode: null, output: [' 10:00 up 3 days'], scrolledOut: false });
+    expect(await go(true)).toEqual(a);
+  });
+
+  it('running_command_survives_move：命令在备用屏幕里（less、vim 这类）时搬家，退出备用屏幕后结果与不搬时相同', async () => {
+    const go = async (moves: number) => {
+      const h = await ready('hook');
+      h.shell.ownerInput('echo before\r');
+      await h.out(`echo before\r\n${CM}before\r\n${PM(0)}$ `);
+      h.sent.splice(0);
+      const run = runAcross(h, 'journalctl', 60_000);
+      expect(await h.nextSent()).toBe('journalctl\r');
+      await h.out(`journalctl\r\n${CM}\x1b[?1049h\x1b[Hpage 1\r\npage 2`);
+      // 命令运行中 AI 读了一次终端：since 的位置记在备用屏幕上
+      const read = await h.shell.readText({ since: true, waitMs: 0, markSeen: true });
+      for (let i = 0; i < moves; i++) await h.move();
+      await h.out('\r\npage 3');
+      const during = await h.shell.readText({ since: true, waitMs: 0, markSeen: false });
+      await h.out(`\x1b[?1049lbye\r\n${PM(0)}$ `);
+      return { read, during, result: await run, log: await logOf(h.shell), screen: h.screen() };
+    };
+    const a = await go(0);
+    expect(a.result).toMatchObject({ kind: 'done', exitCode: 0, output: ['bye'], scrolledOut: false });
+    expect(await go(1)).toEqual(a);
+    expect(await go(2)).toEqual(a);
+  });
+
+  it('run_timeout_counts_from_the_first_deadline：搬家后按剩余时间等，到最初的时限返回 running，输出与不搬时相同', async () => {
+    const go = async (moving: boolean) => {
+      const h = await ready('hook');
+      let result: RunOutcome | null = null;
+      const run = runAcross(h, 'make', 5000).then((r) => (result = r));
+      expect(await h.nextSent()).toBe('make\r');
+      await h.out(`make\r\n${CM}step 1\r\n`);
+      h.clock.advance(3000);
+      if (moving) await h.move();
+      await h.out('step 2\r\n');
+      h.clock.advance(1999);
+      await h.flush();
+      await tick();
+      expect(result).toBeNull();
+      h.clock.advance(1);
+      await run;
+      return result;
+    };
+    const a = await go(false);
+    expect(a).toEqual({ kind: 'running', output: ['step 1', 'step 2'], scrolledOut: false });
+    expect(await go(true)).toEqual(a);
+  });
+
+  it('command_finishing_right_after_resume_is_kept_for_late_wait：接上后先到完成标记，后来的 runWait 照样取到；编号接着排', async () => {
+    const h = await ready('hook');
+    expect(await h.shell.runStart('echo hi')).toEqual({ kind: 'started', run: 1 });
+    const wait = caught(h.shell.runWait(1, 60_000));
+    await h.out(`echo hi\r\n${CM}hi\r\n`);
+    await h.move();
+    expect(await wait).toBeInstanceOf(AiMoved);
+    await h.out(`${PM(0)}$ `);
+    expect(h.shell.commandRunning).toBe(false);
+    const done = { kind: 'done', exitCode: 0, output: ['hi'], scrolledOut: false };
+    expect(await h.shell.runWait(1, 60_000)).toEqual(done);
+    expect(await h.shell.runWait(1, 0)).toEqual(done);
+    h.sent.splice(0);
+    expect(await h.shell.runStart('ls')).toEqual({ kind: 'started', run: 2 });
+  });
+
+  it('marker_before_resume_is_not_lost：排着的输出比 resume 先到，完成标记照样认（钩子、逐条标记）', async () => {
+    const h = await ready('hook');
+    await h.shell.runStart('make');
+    await h.out(`make\r\n${CM}built\r\n`);
+    await h.move({ before: `done\r\n${PM(2)}$ ` });
+    expect(await h.shell.runWait(1, 1000)).toEqual({ kind: 'done', exitCode: 2, output: ['built', 'done'], scrolledOut: false });
+    expect(h.shell.phase).toBe('ready');
+    expect(h.shell.busyReason()).toBeNull();
+
+    const m = await ready('marker');
+    await m.shell.runStart('make');
+    await m.out(`make; printf …\r\nbuilt\r\n`);
+    await m.move({ before: `${DM(0)}$ ` });
+    expect(await m.shell.runWait(1, 1000)).toEqual({ kind: 'done', exitCode: 0, output: ['built'], scrolledOut: false });
+  });
+
+  it('export_waits_for_install_window：settled() 在等安静、探测、安装时不兑现，装完才兑现；这期间导出报错，状态机照常', async () => {
+    const h = harness();
+    await h.shell.settled();
+    h.shell.attach(h.send);
+    let settled = false;
+    void h.shell.settled().then(() => (settled = true));
+    await h.out('$ ');
+    await tick();
+    expect(h.shell.phase).toBe('settling');
+    expect(settled).toBe(false);
+    expect(() => h.shell.exportState()).toThrow();
+    h.clock.advance(AI_TIMING.settleQuiet);
+    expect(await h.nextSent()).toBe(probeLine(TOKEN));
+    await tick();
+    expect(settled).toBe(false);
+    await h.out(`\x1b]7797;${TOKEN};S;/bin/bash\x07`);
+    expect(await h.nextSent()).toBe(installLine(TOKEN));
+    await tick();
+    expect(h.shell.phase).toBe('installing');
+    expect(settled).toBe(false);
+    await h.out(`\x1b]7797;${TOKEN};P;0\x07$ `);
+    await tick();
+    expect(settled).toBe(true);
+    expect(h.shell.mode).toBe('hook');
+    await h.shell.settled();
+
+    // 装钩子期间断开：也兑现，不报错
+    const u = harness();
+    u.shell.attach(u.send);
+    const p = u.shell.settled();
+    u.shell.detach('连接已断开');
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it('restored_shell_runs_next_command_without_reinstalling：搬过去不探测、不装钩子，口令原样带过去', async () => {
+    for (const mode of ['hook', 'marker'] as const) {
+      const h = await ready(mode);
+      const state = await h.move();
+      expect(state.token).toBe(TOKEN);
+      expect(h.shell.token).toBe(TOKEN);
+      expect(h.shell.phase).toBe('ready');
+      expect(h.shell.mode).toBe(mode);
+      // 多调一次 resume 也不重新装
+      h.shell.resume(h.send);
+      h.clock.advance(AI_TIMING.settleMax + AI_TIMING.markerWait * 2);
+      await tick();
+      expect(h.sent).toEqual([]);
+      const run = h.shell.run('echo hi', 5000);
+      expect(await h.nextSent()).toBe(mode === 'hook' ? 'echo hi\r' : markerInput('echo hi', TOKEN, '?'));
+      // 别的口令的标记不认
+      await h.out(`\x1b]7797;ffffffffffffffff;${mode === 'hook' ? 'P' : 'D'};9\x07`);
+      expect(h.shell.commandRunning).toBe(true);
+      await h.out(mode === 'hook' ? `echo hi\r\n${CM}hi\r\n${PM(0)}$ ` : `echo hi; printf …\r\nhi\r\n${DM(0)}$ `);
+      expect(await run).toMatchObject({ kind: 'done', exitCode: 0, output: ['hi'] });
+    }
+  });
+
+  it('export_when_off_keeps_command_log：断开的 AI 标签页也能搬，命令记录还在，重连时照常重新装钩子；停止使用后导出为 null', async () => {
+    const h = await ready('hook');
+    h.shell.ownerInput('ls\r');
+    await h.out(`ls\r\n${CM}a.txt\r\n${PM(0)}$ `);
+    h.shell.detach('连接已断开：网络中断');
+    const before = await logOf(h.shell);
+    const state = await h.move();
+    expect(state.phase).toBe('off');
+    expect(h.shell.phase).toBe('off');
+    expect(await logOf(h.shell)).toEqual(before);
+    expect(before[0]).toMatchObject({ info: { command: 'ls', state: 'done' }, output: ['a.txt'] });
+    await expect(h.shell.whenReady()).rejects.toThrow(AiError);
+    // 重连：新连接上没有钩子，照常探测、安装（误调 resume 也一样）
+    h.sent.splice(0);
+    h.shell.resume(h.send);
+    expect(h.shell.phase).toBe('settling');
+    await h.out('$ ');
+    h.clock.advance(AI_TIMING.settleQuiet);
+    expect(await h.nextSent()).toBe(probeLine(TOKEN));
+
+    const u = await ready('hook');
+    u.shell.dispose('用户已停止 AI 使用该会话');
+    expect(u.shell.exportState()).toBeNull();
+  });
+
+  it('scrolled_out_positions_stay_scrolled_out：搬之前已滚出缓冲区的位置搬过去仍按滚出处理；新终端回滚区小、开头少了几行，按最后一行换算的位置照样对得上', async () => {
+    const go = async (moving: boolean, into?: Partial<Size>) => {
+      const h = await ready('hook', { rows: 5, scrollback: 20 });
+      h.shell.ownerInput('ls\r');
+      await h.out(`ls\r\n${CM}a.txt\r\n${PM(0)}$ `);
+      await h.shell.readText({ since: true, waitMs: 0, markSeen: true });
+      h.shell.ownerInput('seq 1 30\r');
+      await h.out(`seq 1 30\r\n${CM}${SEQ.slice(0, 30).join('\r\n')}\r\n${PM(0)}$ `);
+      h.shell.ownerInput('echo hi\r');
+      await h.out(`echo hi\r\n${CM}hi\r\n${PM(0)}$ `);
+      if (moving) await h.move({ into });
+      return { log: await logOf(h.shell), since: await h.shell.readText({ since: true, waitMs: 0, markSeen: false }) };
+    };
+    const a = await go(false);
+    expect(a.log[0]).toMatchObject({ info: { command: 'ls' }, output: [], gone: true });
+    expect(a.log[1]).toMatchObject({ info: { command: 'seq 1 30' }, scrolledOut: true, gone: false });
+    expect(a.log[2]).toMatchObject({ info: { command: 'echo hi' }, output: ['hi'], scrolledOut: false });
+    expect(a.since.scrolledOut).toBe(true);
+    expect(await go(true)).toEqual(a);
+    const small = await go(true, { scrollback: 10 });
+    expect(small.log[0]).toEqual(a.log[0]);
+    expect(small.log[2]).toEqual(a.log[2]);
+    expect(small.log[1]).toMatchObject({ scrolledOut: true });
+  });
+
+  it('pending_read_with_wait_rejects_with_AiMoved：导出后等着的读取、runWait 马上以 AiMoved 结束，之后的调用也是；原终端里不写任何提示', async () => {
+    const h = await ready('hook');
+    const old = h.shell;
+    const oldTerm = h.term;
+    const read = caught(old.read(5, 30_000));
+    const readText = caught(old.readText({ since: true, waitMs: 30_000, markSeen: true }));
+    await tick();
+    const screen = tailLines(oldTerm.buffer.active, 100);
+    await h.move();
+    // 不拨钟：不等到 30 秒
+    expect(await read).toBeInstanceOf(AiMoved);
+    expect(await readText).toEqual(new AiMoved());
+    expect((await readText as Error).message).toBe('会话已移到其他窗口');
+    expect(tailLines(oldTerm.buffer.active, 100)).toEqual(screen);
+    await expect(old.runStart('ls')).rejects.toBeInstanceOf(AiMoved);
+    await expect(old.run('ls', 1000)).rejects.toBeInstanceOf(AiMoved);
+    await expect(old.runWait(1, 1000)).rejects.toBeInstanceOf(AiMoved);
+    await expect(old.listCommands()).rejects.toBeInstanceOf(AiMoved);
+    await expect(old.commandOutput(1)).rejects.toBeInstanceOf(AiMoved);
+    await expect(old.input('x')).rejects.toBeInstanceOf(AiMoved);
+    await expect(old.whenReady()).rejects.toBeInstanceOf(AiMoved);
+    expect(() => old.exportState()).toThrow();
+    // 晚到的调用不伤新位置
+    old.ownerInput('x');
+    old.detach('连接已断开');
+    old.dispose('用户已关闭该 AI 标签页');
+    expect(h.sent).toEqual([]);
+    expect(h.shell.phase).toBe('ready');
+    expect(await h.shell.read(5, 0)).toEqual(['Welcome', '$']);
+
+    // 命令在跑：等着的 runWait、带等待的读取同样以 AiMoved 结束
+    const s = await h.shell.runStart('sleep 100');
+    expect(s.kind).toBe('started');
+    const before = h.shell;
+    const wait = caught(before.runWait(1, 60_000));
+    const read2 = caught(before.read(5, 30_000));
+    await h.move();
+    expect(await wait).toBeInstanceOf(AiMoved);
+    expect(await read2).toBeInstanceOf(AiMoved);
+    expect(h.shell.commandRunning).toBe(true);
   });
 });

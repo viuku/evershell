@@ -1,4 +1,13 @@
-import { App, createMockBackend, guardStrayFileDrops, type MenuItem, type SshBackend } from '@evershell/ui';
+import {
+  App,
+  createMockBackend,
+  guardStrayFileDrops,
+  SessionWindowApp,
+  type MenuItem,
+  type OpenSessionOptions,
+  type SessionWindowHost,
+  type SshBackend,
+} from '@evershell/ui';
 import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RelaySettingsDialog, loadRelay } from './relay-bar';
@@ -6,7 +15,8 @@ import { createWasmBackend, type RelayConfig } from './wasm-backend';
 import './web.css';
 
 // URL 带 ?mock 时用假后端，不连服务器也能完整预览界面
-const useMock = new URLSearchParams(location.search).has('mock');
+const params = new URLSearchParams(location.search);
+const useMock = params.has('mock');
 
 let relay = loadRelay();
 const backend: SshBackend = useMock ? createMockBackend() : createWasmBackend(() => relay);
@@ -33,11 +43,34 @@ function WebApp() {
   );
 }
 
+// 预览桌面端的小窗（只放一个会话的独立窗口）：?mock&view=session-window，加 &kind=rdp 看远程桌面。
+// 网页版自己没有小窗；这里没有主窗口，「放回主窗口」、编辑文件不起作用
+const previewSession: OpenSessionOptions | null =
+  useMock && params.get('view') === 'session-window'
+    ? params.get('kind') === 'rdp'
+      ? // 假后端预置的远程桌面（packages/ui/src/mock/mock-rdp.ts）
+        { serverId: 'mock-rdp-win-test', name: 'win-test', host: '10.1.0.50', port: 3389, user: 'Administrator', auth: { type: 'password', password: 'mock' }, proto: 'rdp' }
+      : { serverId: null, name: 'web-01', host: '10.0.0.11', port: 22, user: 'root', auth: { type: 'password', password: 'mock' } }
+    : null;
+
+/** 小窗的平台那一头：预览里什么都不做，标题写到网页标题上 */
+const previewHost: SessionWindowHost = {
+  take: async () => null,
+  onPack: () => () => {},
+  putBack: async () => false,
+  onDrop: () => () => {},
+  onCloseRequested: () => () => {},
+  close: () => {},
+  setTitle: (title) => {
+    document.title = title;
+  },
+  post: () => {},
+  listen: () => () => {},
+};
+
 // 文件拖到没人接的地方时不让浏览器把页面换成那个文件
 guardStrayFileDrops();
 
 createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <WebApp />
-  </StrictMode>,
+  <StrictMode>{previewSession ? <SessionWindowApp backend={backend} host={previewHost} preview={previewSession} /> : <WebApp />}</StrictMode>,
 );

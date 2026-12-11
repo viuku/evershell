@@ -1,7 +1,9 @@
 /**
  * 拖动实验的两种窗口（调试版专用，标签拖成独立窗口之前的风险实验；用完和 src-tauri/src/lab.rs 一起删）：
- * - `lab`：「拖动实验」窗口。顶上一条假标签栏，中间两个色块（① 网页带着小窗走、② Rust 自己跟着指针挪），下面是结果板
- * - `lab-probe-<n>`：实验小窗。顶上一条是系统拖动区域（③ 拖到假标签栏上，看蓝线和半透明能不能实时出现）
+ * - `lab`：「拖动实验」窗口。顶上一条假标签栏，中间三个色块（① 网页带着小窗走、② Rust 自己跟着指针挪、
+ *   ⑤ Rust 查指针下面是哪个窗口），再下面一行是 ⑤ 的实时结果和 ⑥ 的开关，最下面是结果板
+ * - `lab-probe-<n>`：实验小窗。顶上一条是系统拖动区域（③ 拖到假标签栏上，看蓝线和半透明能不能实时出现）；
+ *   ⑤ 拖到它上面时 Rust 发事件过来，边框变蓝
  *
  * 计时、读鼠标键、写日志都在 Rust；这里只记网页这一头收到了什么。正式版里 main.tsx 不加载本文件。
  */
@@ -21,6 +23,8 @@ type Hit = { cell: number | null; insert: number; x: number };
 type HoverMsg = { inside: boolean; hit: Hit | null; sentAt: number };
 type ReleasedMsg = { kind: 'j' | 'r' | 'drag'; sentAt: number; hit?: Hit | null };
 type DropMsg = { line: string; counted: boolean; hit: Hit | null };
+/** ⑤ 指针下面是哪个窗口；name 为 null 是这次结束了。below：② 里查的是小窗下面 */
+type UnderMsg = { name: string | null; below: boolean };
 
 const CSS = `
 .lab, .lab-probe {
@@ -43,6 +47,11 @@ const CSS = `
 }
 .lab-block.j { background: #2f6fde; }
 .lab-block.r { background: #278a50; }
+.lab-block.p { background: #b4581e; font-size: 15px; }
+.lab-row { flex: none; display: flex; align-items: center; gap: 16px; padding: 0 12px 10px; font-size: 13px; }
+.lab-row b { font-weight: 600; }
+.lab-row label { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.lab-probe.hot { outline: 4px solid #0a84ff; outline-offset: -4px; }
 .lab-block.busy { outline: 3px solid #ffd60a; outline-offset: -3px; }
 .lab-board {
   flex: 1; min-height: 0; margin: 0 12px 12px; padding: 8px 12px; overflow: auto;
@@ -79,8 +88,14 @@ export default function Lab({ probe }: { probe: boolean }) {
 /** 实验小窗。在拖动区域按下时先告诉 Rust（这个请求在系统接手拖动之前到），Rust 开始盯指针 */
 function Probe() {
   const n = getCurrentWebviewWindow().label.replace('lab-probe-', '');
+  // ⑤ 指针被别的窗口按着拖过来时，这个窗口自己收不到指针事件，靠 Rust 告诉它
+  const [hot, setHot] = useState(false);
+  useEffect(() => {
+    const off = getCurrentWebviewWindow().listen<{ hot: boolean }>('lab-hot', (e) => setHot(e.payload.hot));
+    return () => void off.then((f) => f());
+  }, []);
   return (
-    <div className="lab-probe">
+    <div className={`lab-probe${hot ? ' hot' : ''}`}>
       {/* 文字直接放在这一层，不包子元素：拖动区域只认直接点在它身上的 */}
       <div
         className="lab-strip"
@@ -95,6 +110,8 @@ function Probe() {
         <b>实验小窗 {n}</b>
         <br />
         拖着它经过「拖动实验」窗口的假标签栏时，看蓝线和半透明是按着的时候就有，还是松手后才出现。
+        <br />
+        {hot ? '⑤ 指针在本窗口上（边框应为蓝色）' : '⑤ 按住色块 ⑤ 拖到本窗口上时，边框应变蓝'}
       </div>
     </div>
   );
@@ -148,7 +165,10 @@ function Bench() {
   const [lines, setLines] = useState<string[]>([]);
   const [logPath, setLogPath] = useState('');
   const [hover, setHover] = useState<Hit | null>(null);
-  const [busy, setBusy] = useState<'j' | 'r' | null>(null);
+  const [busy, setBusy] = useState<'j' | 'r' | 'p' | null>(null);
+  const [under, setUnder] = useState<UnderMsg | null>(null);
+  const [prevent, setPrevent] = useState(false);
+  const preventRef = useRef(false);
   const tabsRef = useRef<HTMLDivElement>(null);
   const boardRef = useRef<HTMLDivElement>(null);
   const edges = useRef<number[]>([]);
@@ -225,6 +245,7 @@ function Bench() {
           setTimeout(() => reportJRef.current(false), 500);
         }
       }),
+      w.listen<UnderMsg>('lab-under', (e) => setUnder(e.payload.name === null ? null : e.payload)),
       w.listen<DropMsg>('lab-drop', (e) => {
         const { delays, releaseDelay } = q3.current;
         q3.current = { delays: [], releaseDelay: null };
@@ -247,6 +268,24 @@ function Bench() {
     ];
     return () => offs.forEach((p) => void p.then((off) => off()));
   }, []);
+
+  // ⑥ 捕获阶段收 ⌘J 的 keydown，按开关决定 preventDefault；时刻和 Rust 收到菜单事件的时刻比谁先
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.metaKey || e.code !== 'KeyJ' || e.repeat) return;
+      const at = now();
+      if (preventRef.current) e.preventDefault();
+      void invoke('lab_key', { at, prevented: preventRef.current });
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  const togglePrevent = (on: boolean) => {
+    preventRef.current = on;
+    setPrevent(on);
+    void invoke('lab_key_mode', { prevent: on });
+  };
 
   // ───── ① 方式 J ─────
   const jDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -316,6 +355,18 @@ function Bench() {
     setBusy(null);
   };
 
+  // ───── ⑤ 指针下面是哪个窗口：按下就让 Rust 开始查，不建窗口 ─────
+  const pDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setBusy('p');
+    void invoke('lab_point_start');
+  };
+  const pUp = () => {
+    void invoke('lab_point_up');
+    setBusy(null);
+  };
+
   const insertAt = hover ? edges.current[Math.min(hover.insert, edges.current.length - 1)] : undefined;
 
   return (
@@ -350,6 +401,19 @@ function Bench() {
         >
           ② 按住我，拖到窗口外面再松手
         </div>
+        <div className={`lab-block p${busy === 'p' ? ' busy' : ''}`} onPointerDown={pDown} onPointerUp={pUp}>
+          ⑤ 按住我，拖到小窗上停一下，再拖到别的应用的窗口上停一下，松手
+        </div>
+      </div>
+      <div className="lab-row">
+        <span>
+          {under?.below ? '② 小窗下面' : '指针下面'}：<b>{under?.name ?? '—'}</b>
+        </span>
+        <span>⑥ 先单击本窗口，再按 ⌘J（菜单栏「实验」中有同一项）</span>
+        <label>
+          <input type="checkbox" checked={prevent} onChange={(e) => togglePrevent(e.target.checked)} />
+          keydown 中 preventDefault
+        </label>
       </div>
       <div className="lab-board" ref={boardRef}>
         <div className="lab-board-head">结果（每次实验一行，同时记在 {logPath || '…'}）</div>

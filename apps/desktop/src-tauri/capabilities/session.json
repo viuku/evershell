@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "session",
+  "description": "会话小窗（docs/specs/tab-windows.md，标签名 session-<序号>，含藏着的备用小窗）。只列小窗前端实际调用的核心接口，不用 core:default（含菜单、托盘、向指定窗口发事件，小窗都用不到）：事件的监听和广播（收提醒、关窗前询问、全屏状态、同步本地数据）；拖动窗口和双击缩放、改自己的标题、远程桌面全屏；关闭前先问，问完自己销毁。和主窗口之间的消息、放回请求、菜单单击走 Rust 的收件箱，不用事件。增减时同步改 session_windows.rs 的 session_capability_lists_only_what_small_window_uses",
+  "windows": ["session-*"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:event:allow-emit",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-set-title",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-destroy"
+  ]
+}

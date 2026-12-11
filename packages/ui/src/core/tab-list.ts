@@ -43,6 +43,15 @@ export function relativeTab(tabs: readonly TabInfo[], groups: Groups, activeId: 
   return visible[(i + dir + visible.length) % visible.length]!.id;
 }
 
+/**
+ * 小窗拖回标签栏时能插进去的位置，从左到右，每个位置给出「插在哪个标签前面」，最后一个是 null（末尾）。
+ * 只取组的边界：会话标签和它的信息页是一组，不插进组里面。和 types.ts 的 DropZone.slots 一一对应
+ */
+export function dropTargets(tabs: readonly TabInfo[], groups: Groups): (string | null)[] {
+  const inGroup = (t: TabInfo) => !!t.info && !!t.session && !!groups[t.session.id];
+  return [...tabs.filter((t) => !inGroup(t)).map((t) => t.id), null];
+}
+
 export type CloseScope = 'others' | 'right';
 
 /**
@@ -56,6 +65,16 @@ export function tabsToClose(tabs: readonly TabInfo[], id: string, scope: CloseSc
   if (scope === 'right') return tabs.slice(i + 1).map((t) => t.id);
   const owner = tab.info ? tab.session?.id : undefined;
   return tabs.filter((t) => t.id !== id && !(owner && !t.info && t.session?.id === owner)).map((t) => t.id);
+}
+
+/** 只关一个会话、编辑器里有它没保存的文件时，接在文件名后面的那句（关小窗的确认也用，core/session-move.ts） */
+export const UNSAVED_ONE = '关闭会话后，需重新连接该服务器才能保存。';
+
+/** 「a.conf」尚未保存。/「a.conf」等 N 个文件尚未保存。没有文件时为 null */
+export function unsavedWhat(files: readonly string[]): string | null {
+  const first = files[0];
+  if (first === undefined) return null;
+  return files.length === 1 ? `「${first}」尚未保存。` : `「${first}」等 ${files.length} 个文件尚未保存。`;
 }
 
 /** 要关的会话：关掉以后会断开、编辑器里没保存的文件存不回去 */
@@ -74,10 +93,9 @@ export function closeConfirm(sessions: readonly ClosingSession[]): { title: stri
   const files = sessions.flatMap((s) => s.unsaved);
   const connected = sessions.filter((s) => s.connected);
   const single = sessions.length === 1;
-  const first = files[0];
-  if (first !== undefined) {
-    const what = files.length === 1 ? `「${first}」尚未保存。` : `「${first}」等 ${files.length} 个文件尚未保存。`;
-    if (single) return { title: '关闭会话', message: `${what}关闭会话后，需重新连接该服务器才能保存。确定要关闭吗？` };
+  const what = unsavedWhat(files);
+  if (what !== null) {
+    if (single) return { title: '关闭会话', message: `${what}${UNSAVED_ONE}确定要关闭吗？` };
     const drop = connected.length > 0 ? `将断开 ${connected.length} 个会话。` : '';
     return { title: '关闭标签', message: `${drop}${what}关闭会话后，需重新连接对应的服务器才能保存。确定要关闭吗？` };
   }

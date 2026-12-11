@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Tauri 会把这份并进应用的 Info.plist（只有 Mac 用）。
+  声明应用有中文和英文：macOS 自动往菜单里加的项（「编辑」里的开始听写、表情与符号，「窗口」里的平铺）、关于面板、
+  系统的打开 / 保存面板和网页里的右键菜单才会按系统语言显示中文。菜单栏我们自己的项是写死的中文
+  （src/menu.rs，所有者 2026-12-10 要菜单栏全改中文，docs/specs/tab-windows.md）。
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh_CN</string>
+    <string>en</string>
+  </array>
+</dict>
+</plist>

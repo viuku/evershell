@@ -1,5 +1,6 @@
 //! 主窗口以外的独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md）、
-//! AI 接入（docs/specs/ai-channel.md）。
+//! AI 接入（docs/specs/ai-channel.md）。标签移出来的会话小窗（docs/specs/tab-windows.md）可以有好几个，
+//! 在 session_windows.rs；建窗口的写法（`builder`）和这里共用，关主窗口、窗口销毁时也经过这里。
 //!
 //! 各自同一时刻只有一个。文件读写、连接、AI 接入的控制器都在主窗口，独立窗口和主窗口用 `editor-msg`、`manager-msg`、
 //! `ai-msg` 事件收发消息；这里只管开窗口，以及关窗口时别把编辑器里没保存的修改丢了。
@@ -11,7 +12,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::window::Color;
-use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
+
+use crate::session_windows;
 
 pub const MAIN: &str = "main";
 pub const EDITOR: &str = "editor";
@@ -37,7 +40,7 @@ pub struct EditorState {
 }
 
 /// `#rrggbb` → 颜色；格式不对返回 None
-fn parse_color(hex: &str) -> Option<Color> {
+pub(crate) fn parse_color(hex: &str) -> Option<Color> {
     let hex = hex.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.is_ascii() {
         return None;
@@ -58,31 +61,30 @@ const EDITOR_SPEC: Spec = Spec { label: EDITOR, title: "编辑器", size: (980.0
 const MANAGER_SPEC: Spec = Spec { label: MANAGER, title: "连接管理器", size: (940.0, 640.0), min: (640.0, 400.0) };
 const AI_SPEC: Spec = Spec { label: AI, title: "AI 接入", size: (600.0, 680.0), min: (520.0, 480.0) };
 
-fn reveal(w: &WebviewWindow) {
+pub(crate) fn reveal(w: &WebviewWindow) {
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
 }
 
-/// 打开某个独立窗口，已经有了（开着或藏着）就亮出来、切到前面。和主窗口加载同一个页面，前端按窗口标签决定显示哪个界面。
-/// `visible` 为 false 时只建好、先藏着。
+/// 独立窗口共同的建法（这里的几个和会话小窗都用）：和主窗口加载同一个页面，前端按窗口标签决定显示哪个界面。
 /// `background` 是界面现在的底色：网页还没画出来时系统默认铺白底，深色模式下一开窗口会白一下，
-/// 设了底色就露出这个颜色，看不出来
-fn open_window(app: &AppHandle, spec: &Spec, background: Option<String>, visible: bool) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window(spec.label) {
-        if visible {
-            reveal(&w);
-        }
-        return Ok(());
-    }
-    let builder = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App("index.html".into()))
-        .title(spec.title)
-        .inner_size(spec.size.0, spec.size.1)
-        .min_inner_size(spec.min.0, spec.min.1)
-        .visible(visible)
+/// 设了底色就露出这个颜色，看不出来。调用方再定藏不藏、放在哪，然后 build
+pub(crate) fn builder<'a>(
+    app: &'a AppHandle,
+    label: &str,
+    title: &str,
+    size: (f64, f64),
+    min: (f64, f64),
+    background: Option<&str>,
+) -> WebviewWindowBuilder<'a, Wry, AppHandle> {
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .title(title)
+        .inner_size(size.0, size.1)
+        .min_inner_size(min.0, min.1)
         // 拖进窗口的文件交给网页处理（导入连接的拖放区），见 docs/handbook/pitfalls.md
         .disable_drag_drop_handler();
-    let builder = match background.as_deref().and_then(parse_color) {
+    let builder = match background.and_then(parse_color) {
         Some(color) => builder.background_color(color),
         None => builder,
     };
@@ -92,7 +94,21 @@ fn open_window(app: &AppHandle, spec: &Spec, background: Option<String>, visible
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(14.0, 21.0));
-    builder.build().map_err(|e| format!("无法打开「{}」窗口：{e}", spec.title))?;
+    builder
+}
+
+/// 打开某个独立窗口，已经有了（开着或藏着）就亮出来、切到前面。`visible` 为 false 时只建好、先藏着
+fn open_window(app: &AppHandle, spec: &Spec, background: Option<String>, visible: bool) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(spec.label) {
+        if visible {
+            reveal(&w);
+        }
+        return Ok(());
+    }
+    builder(app, spec.label, spec.title, spec.size, spec.min, background.as_deref())
+        .visible(visible)
+        .build()
+        .map_err(|e| format!("无法打开「{}」窗口：{e}", spec.title))?;
     Ok(())
 }
 
@@ -166,8 +182,9 @@ pub fn main_close_confirmed(app: AppHandle, state: State<'_, EditorState>) {
     }
 }
 
-/// 要关主窗口了。先让主窗口问一句“确定关闭窗口吗”；点了关闭以后，编辑窗口有没保存的就再让编辑窗口问；
-/// 都没问题就把独立窗口一起关掉。主窗口一关，会话就都没了，独立窗口留着也没用
+/// 要关主窗口了。先让主窗口问一句“确定关闭窗口吗”（有会话小窗时连小窗一起问，只问这一次）；点了关闭以后，
+/// 编辑窗口有没保存的就再让编辑窗口问；都没问题就把独立窗口、会话小窗（含藏着的备用小窗）一起关掉。
+/// 主窗口一关等于退出：会话都要断，独立窗口留着也没用，藏着的窗口还会让应用退不出去
 pub fn on_main_close_requested(app: &AppHandle, api: &CloseRequestApi) {
     let state = app.state::<EditorState>();
     // 编辑窗口问完、选了保存或不保存再来关的，不用再问一遍
@@ -192,13 +209,24 @@ pub fn on_main_close_requested(app: &AppHandle, api: &CloseRequestApi) {
             let _ = w.destroy();
         }
     }
+    // 小窗自己的「确定要关闭该窗口吗」不再问：destroy 不经过关闭请求。归小窗的会话随窗口销毁关掉（lib.rs）
+    session_windows::close_all(app);
     #[cfg(all(debug_assertions, target_os = "macos"))]
     crate::lab::close_all(app);
 }
 
-/// 独立窗口没了：告诉主窗口，它攒着的消息、记着的文档都可以忘了
+/// 独立窗口没了：告诉主窗口，它攒着的消息、记着的文档都可以忘了。会话小窗的见 session_windows.rs
 pub fn on_window_destroyed(app: &AppHandle, label: &str) {
+    if label.starts_with(session_windows::PREFIX) {
+        session_windows::on_destroyed(app, label);
+        return;
+    }
     let event = match label {
+        // 平常主窗口经 on_main_close_requested 关，小窗已经一起销毁；万一主窗口是别的路子没的，也不留小窗
+        MAIN => {
+            session_windows::close_all(app);
+            return;
+        }
         EDITOR => {
             app.state::<EditorState>().dirty.store(false, Ordering::Relaxed);
             EDITOR_MSG
@@ -214,7 +242,10 @@ pub fn on_window_destroyed(app: &AppHandle, label: &str) {
 /// - `EVERSHELL_OPEN=manager`：启动 4 秒后（主窗口已经把它预先建好了）把连接管理器亮出来，也能看出预先建好的窗口是不是一亮就有内容
 /// - `EVERSHELL_OPEN=ai`：启动 4 秒后打开「AI 接入」窗口（不预先建，现建）
 /// - `EVERSHELL_OPEN=close`：启动 4 秒后像点了主窗口的关闭按钮一样，看“确定关闭窗口吗”
-/// - `EVERSHELL_OPEN=lab`：启动 4 秒后打开「拖动实验」窗口（Mac，src/lab.rs，标签拖成独立窗口的风险实验，用完删）
+/// - `EVERSHELL_OPEN=session`：启动 1 秒后像主窗口那样预先建好备用小窗，4 秒后像「移到新窗口」那样把它亮出来，
+///   标题「会话窗口」，不带包（小窗里是「该窗口中没有会话」）。看小窗的标题栏、红绿灯、底色
+/// - `EVERSHELL_OPEN=lab`：启动 4 秒后打开「拖动实验」窗口和旁边一个实验小窗，菜单栏多一个「实验」菜单
+///   （Mac，src/lab.rs，标签拖成独立窗口的风险实验，用完删）
 #[cfg(debug_assertions)]
 pub fn open_from_env(app: &AppHandle) {
     #[cfg(target_os = "macos")]
@@ -231,6 +262,18 @@ pub fn open_from_env(app: &AppHandle) {
             std::thread::sleep(std::time::Duration::from_secs(4));
             if let Some(w) = app.get_webview_window(MAIN) {
                 let _ = w.close();
+            }
+        });
+    }
+    if std::env::var("EVERSHELL_OPEN").as_deref() == Ok("session") {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            session_windows::spare_fill(&app, Some("#1c1c1e"));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let state = app.state::<session_windows::SessionWindows>();
+            if let Err(e) = session_windows::open(&app, &state, None, "会话窗口", Some("#1c1c1e".into()), None) {
+                log::warn!("{e}");
             }
         });
     }

@@ -9,7 +9,15 @@
 //! - ③ 用系统的拖动（小窗顶上的拖动区域）拖小窗：Rust 每 16 毫秒读指针，在假标签栏上时通知实验窗口、把小窗调成半透明，
 //!   看这些在按着的时候能不能送到、松手能不能马上知道（`lab_q3_arm`，备用的启动点是 `on_moved`）。
 //!
-//! 结果显示在实验窗口的结果板上，同时追加写进临时目录的 `evershell-lab.log`。只记时间、次数、坐标，不记任何用户数据。
+//! 第 2 版计划补的两件（施工计划任务 1 的 ⑤⑥）：
+//! - ⑤ 指针下面最上层是我们的哪个窗口（`NSWindow` 的 `windowNumberAtPoint`，要在主线程上调），被别的应用的窗口挡住时
+//!   认不认得出「不是我们的」。色块 ⑤ 按下就每 8 毫秒查一次、松手停（`lab_point_start`），指针在实验小窗上时给小窗发事件，
+//!   小窗边框变蓝；② 跟着指针挪小窗时也每轮顺带查一次小窗下面是谁。实验窗口打开时在旁边先开一个实验小窗。
+//! - ⑥ 菜单项配了快捷键时，菜单和网页的 keydown 谁先收到（`add_menu`、`lab_key`）。只在 `EVERSHELL_OPEN=lab` 时
+//!   在默认菜单后面加「实验」菜单，里面一项配 ⌘J。
+//!
+//! 结果显示在实验窗口的结果板上，同时追加写进临时目录的 `evershell-lab.log`。只记时间、次数、坐标、我们自己的窗口名，
+//! 不记任何用户数据（别的应用的窗口只记成「其他」）。
 //!
 //! 坐标一律用「逻辑点、全局、主屏左上角为原点」，和 tao 设置窗口位置、WKWebView 的 screenX/screenY 一样。
 //! NSEvent 给的指针位置以主屏左下角为原点，用主屏高度翻过来（tao 也是这样翻的）。
@@ -22,17 +30,26 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSWindow};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::CapabilityBuilder;
+use tauri::menu::{MenuItem, Submenu};
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 /// 「拖动实验」窗口
 pub const LAB: &str = "lab";
+const LAB_SIZE: (f64, f64) = (860.0, 520.0);
 /// 实验小窗：每次新建一个，标签名后面接序号，免得旧窗口还没销毁完就重名
 pub const PROBE_PREFIX: &str = "lab-probe-";
 const PROBE_SIZE: (f64, f64) = (420.0, 260.0);
+/// ⑤ 指针下面不是我们的窗口（别的应用的窗口、桌面）。别的应用叫什么不记
+const OTHER: &str = "其他";
+/// ⑥ 「实验」菜单里那一项
+const MENU_KEY: &str = "lab-key-j";
+/// ⑥ 菜单事件和网页的 keydown 在这段时间里先后到的，算同一次按键
+const KEY_ROUND: Duration = Duration::from_millis(300);
 /// 小窗跟着指针走时，指针落在小窗里的这个位置：顶上拖动条里、红绿灯右边
 const GRIP: (f64, f64) = (120.0, 20.0);
 /// 和所有者平时用的深色一样的底色，网页画出来之前不白一下
@@ -50,6 +67,10 @@ pub struct Lab {
     run: Mutex<Option<Arc<Run>>>,
     /// 最近一次按下色块时，网页给的指针坐标和 Rust 从 NSEvent 读到的差多少点（这时指针没动，差的就是坐标换算的误差）
     coord_diff: Mutex<Option<f64>>,
+    /// ⑤ 最近一次按色块 ⑤ 起的轮询。和上面的 run 分开放，不影响 ①②③
+    point: Mutex<Option<Arc<Run>>>,
+    /// ⑥ 按键实验
+    keys: Mutex<Keys>,
 }
 
 /// 实验窗口报上来的假标签栏
@@ -103,6 +124,8 @@ enum Kind {
     R,
     /// ③ 系统拖动
     Drag,
+    /// ⑤ 色块 ⑤：只查指针下面是哪个窗口，不建窗口、不挪窗口
+    Point,
 }
 
 impl Kind {
@@ -111,6 +134,7 @@ impl Kind {
             Kind::J => "j",
             Kind::R => "r",
             Kind::Drag => "drag",
+            Kind::Point => "point",
         }
     }
 }
@@ -195,6 +219,173 @@ struct Stats {
     alpha: Vec<Alpha>,
     after_release_main: Option<f64>,
     travel: f64,
+    // ⑤（② 和色块 ⑤ 都记）
+    under: Under,
+    /// 色块 ⑤：现在边框是蓝的那个实验小窗，给小窗发过几次「变蓝」，开始时有没有实验小窗
+    hot: Option<String>,
+    hot_sent: u32,
+    no_probe: bool,
+}
+
+/// ⑤ 查「指针下面是哪个窗口」攒下的数
+#[derive(Default)]
+struct Under {
+    n: u32,
+    /// windowNumberAtPoint 本身
+    query_sum: f64,
+    query_max: f64,
+    /// 连同和我们各个窗口的窗口号比对
+    total_sum: f64,
+    total_max: f64,
+    /// 指针在我们某个窗口的范围里、最上层却是别的窗口（被挡住）的次数，和被挡住的是哪几个
+    covered: u32,
+    covered_names: Vec<&'static str>,
+    /// 认出的窗口名随时间的变化：（开始后几秒，名字），只留前 TRAIL_MAX 次
+    trail: Vec<(f64, &'static str)>,
+    last: Option<&'static str>,
+    changes: u32,
+}
+
+const TRAIL_MAX: usize = 16;
+
+impl Under {
+    /// 记一次查询，返回认出的窗口是不是和上一次不同
+    fn record(&mut self, at: f64, f: &Found) -> bool {
+        self.n += 1;
+        self.query_sum += f.query;
+        self.query_max = self.query_max.max(f.query);
+        self.total_sum += f.total;
+        self.total_max = self.total_max.max(f.total);
+        if f.name == OTHER && !f.covered.is_empty() {
+            self.covered += 1;
+            for name in &f.covered {
+                if !self.covered_names.contains(name) {
+                    self.covered_names.push(name);
+                }
+            }
+        }
+        if self.last == Some(f.name) {
+            return false;
+        }
+        self.last = Some(f.name);
+        self.changes += 1;
+        if self.trail.len() < TRAIL_MAX {
+            self.trail.push((at, f.name));
+        }
+        true
+    }
+
+    fn summary(&self) -> String {
+        if self.n == 0 {
+            return "一次也没查".into();
+        }
+        let n = f64::from(self.n);
+        let trail: Vec<String> = self.trail.iter().map(|(t, name)| format!("{name}（{t:.1} 秒）")).collect();
+        let more = if self.changes as usize > self.trail.len() { format!(" → …，共变了 {} 次", self.changes) } else { String::new() };
+        let covered = if self.covered == 0 {
+            "没遇到指针在我们的窗口范围里、上面却盖着别的窗口".to_string()
+        } else {
+            format!(
+                "指针在{}的范围里、上面盖着别的窗口 {} 次，这时认出的是「{OTHER}」",
+                self.covered_names.join("、"),
+                self.covered
+            )
+        };
+        format!(
+            "查 {} 次，windowNumberAtPoint 平均 {:.3}、最长 {:.3} 毫秒，连同比对我们的窗口平均 {:.3}、最长 {:.3} 毫秒；经过：{}{more}；{covered}",
+            self.n,
+            self.query_sum / n,
+            self.query_max,
+            self.total_sum / n,
+            self.total_max,
+            trail.join(" → ")
+        )
+    }
+}
+
+/// ⑤ 一次查询的结果
+struct Found {
+    /// 认出的窗口名，不是我们的就是 OTHER
+    name: &'static str,
+    /// 是我们的窗口时，它的标签名
+    label: Option<String>,
+    /// 指针在这些我们的窗口的范围里，但最上层不是它们
+    covered: Vec<&'static str>,
+    /// windowNumberAtPoint 本身，毫秒
+    query: f64,
+    /// 连同比对窗口号，毫秒
+    total: f64,
+}
+
+fn window_name(label: &str) -> &'static str {
+    if label == LAB {
+        "拖动实验"
+    } else if label.starts_with(PROBE_PREFIX) {
+        "实验小窗"
+    } else if label == "main" {
+        "主窗口"
+    } else {
+        "EverShell 的其他窗口"
+    }
+}
+
+/// 窗口号，和指针（NSEvent 的坐标，主屏左下角为原点）在不在这个窗口的范围里：看得见、在当前桌面上的才算。只能在主线程上调
+fn window_info(w: &WebviewWindow, (px, py): (f64, f64)) -> Option<(isize, bool)> {
+    let ptr = w.ns_window().ok()?;
+    // SAFETY: 在主线程上；ns_window 是这个窗口还活着的 NSWindow
+    let ns: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+    let f = ns.frame();
+    let inside = ns.isVisible()
+        && ns.isOnActiveSpace()
+        && px >= f.origin.x
+        && px < f.origin.x + f.size.width
+        && py >= f.origin.y
+        && py < f.origin.y + f.size.height;
+    Some((ns.windowNumber(), inside))
+}
+
+/// ⑤ 指针下面最上层是哪个窗口。windowNumberAtPoint 要主线程，所以只能在主线程上调。
+/// 给了 below 时从这个窗口下面开始找：② 里跳过跟着指针走的小窗本身，看它下面是谁
+fn window_under(app: &AppHandle, mtm: MainThreadMarker, below: Option<&WebviewWindow>) -> Found {
+    let p = NSEvent::mouseLocation();
+    let point = (p.x, p.y);
+    let below = below.and_then(|w| window_info(w, point)).map_or(0, |(n, _)| n);
+    let t0 = Instant::now();
+    let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(p, below, mtm);
+    let query = ms(t0.elapsed());
+    let mut label = None;
+    let mut inside = Vec::new();
+    for (l, w) in app.webview_windows() {
+        let Some((n, ins)) = window_info(&w, point) else { continue };
+        if n == number {
+            label = Some(l);
+        } else if ins && n != below {
+            inside.push(window_name(&l));
+        }
+    }
+    let total = ms(t0.elapsed());
+    let name = label.as_deref().map_or(OTHER, window_name);
+    Found { name, label, covered: inside, query, total }
+}
+
+/// ⑥ 按键实验
+#[derive(Default)]
+struct Keys {
+    /// 网页那边「keydown 里 preventDefault」开着没有
+    prevent: bool,
+    round: Option<KeyRound>,
+    n: u32,
+    menu_total: usize,
+    web_total: usize,
+}
+
+/// ⑥ 一次按键（KEY_ROUND 之内先后到的菜单事件和 keydown）
+struct KeyRound {
+    prevent: bool,
+    /// 菜单事件到 Rust 时（epoch 毫秒），和那时拖动实验窗口在不在最前面
+    menu: Vec<(f64, bool)>,
+    /// 网页 keydown 处理函数里读的时刻（epoch 毫秒，网页的钟）
+    web: Vec<f64>,
 }
 
 struct Alpha {
@@ -250,6 +441,15 @@ fn epoch_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
+fn secs_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64()
+}
+
+/// ⑤ 结果板上实时显示指针下面是哪个窗口；name 为 None 是这次结束了。below：② 里查的是小窗下面
+fn emit_under(app: &AppHandle, name: Option<&str>, below: bool) {
+    let _ = app.emit_to(LAB, "lab-under", serde_json::json!({ "name": name, "below": below }));
+}
+
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
@@ -297,12 +497,34 @@ fn result(app: &AppHandle, line: &str) {
 /// 调试版启动时调：管理实验的状态，给两种实验窗口加权限（读事件、用拖动区域拖窗口）
 pub fn register(app: &tauri::App) -> tauri::Result<()> {
     app.manage(Lab::default());
+    if std::env::var("EVERSHELL_OPEN").as_deref() == Ok(LAB)
+        && let Err(e) = add_menu(app)
+    {
+        log::warn!("无法加「实验」菜单：{e}");
+    }
     app.add_capability(
         CapabilityBuilder::new("lab")
             .windows([LAB, "lab-probe-*"])
             .permission("core:default")
             .permission("core:window:allow-start-dragging"),
     )
+}
+
+/// ⑥ 在默认菜单（Tauri 在 setup 之前就建好了）后面加一个「实验」菜单，里面一项配 ⌘J
+fn add_menu(app: &tauri::App) -> tauri::Result<()> {
+    let Some(menu) = app.menu() else {
+        log::warn!("没有默认菜单，「实验」菜单没加");
+        return Ok(());
+    };
+    let item = MenuItem::with_id(app, MENU_KEY, "⑥ 快捷键实验", true, Some("CmdOrCtrl+J"))?;
+    let sub = Submenu::with_items(app, "实验", true, &[&item])?;
+    menu.append(&sub)?;
+    app.on_menu_event(|app, event| {
+        if event.id() == MENU_KEY {
+            on_menu_key(app);
+        }
+    });
+    Ok(())
 }
 
 /// 显示器的排列，副屏的问题要靠它看。不记显示器名字
@@ -329,15 +551,35 @@ fn monitors(app: &AppHandle) -> String {
 /// `EVERSHELL_OPEN=lab` 时启动 4 秒后调（windows.rs 的 open_from_env），在普通线程里
 pub fn open(app: &AppHandle) {
     app.state::<Lab>().write(&format!("=== 拖动实验开始；{}", monitors(app)));
+    // 实验窗口和 ⑤ 要用的实验小窗左右并排、一起放在主屏中间
+    let (screen_w, screen_h) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let s = m.scale_factor();
+            (f64::from(m.size().width) / s, f64::from(m.size().height) / s)
+        })
+        .unwrap_or((1440.0, 900.0));
+    let gap = 16.0;
+    let x = ((screen_w - LAB_SIZE.0 - gap - PROBE_SIZE.0) / 2.0).max(0.0);
+    let y = ((screen_h - LAB_SIZE.1) / 2.0).max(40.0);
     let built = WebviewWindowBuilder::new(app, LAB, WebviewUrl::App("index.html".into()))
         .title("拖动实验")
-        .inner_size(720.0, 440.0)
-        .min_inner_size(600.0, 400.0)
+        .inner_size(LAB_SIZE.0, LAB_SIZE.1)
+        .min_inner_size(760.0, 480.0)
+        .position(x, y)
         .background_color(BACKGROUND)
         .disable_drag_drop_handler()
         .build();
     if let Err(e) = built {
         log::warn!("无法打开拖动实验窗口：{e}");
+        return;
+    }
+    // ⑤ 要把指针拖到实验小窗上，先开一个（② 会关掉它、换新的）
+    let at = (x + LAB_SIZE.0 + gap + GRIP.0, y + 60.0 + GRIP.1);
+    if let Err(e) = new_probe(app, &app.state::<Lab>(), at) {
+        log::warn!("{e}");
     }
 }
 
@@ -626,20 +868,29 @@ fn follow(app: AppHandle, run: Arc<Run>) {
         drop(s);
         let asked = Instant::now();
         let r = run.clone();
+        let a = app.clone();
         let _ = app.run_on_main_thread(move || {
             let exec = Instant::now();
             r.pending.store(false, Ordering::SeqCst);
             let target = *lock(&r.target);
             let (p, _) = pointer(r.screen_h);
-            if let Some(w) = r.probe() {
+            let probe = r.probe();
+            if let Some(w) = &probe {
                 let _ = w.set_position(LogicalPosition::new(target.0 - GRIP.0, target.1 - GRIP.1));
             }
+            // ⑤ 顺带查一次：小窗下面是谁（跳过小窗本身）
+            let found = MainThreadMarker::new().map(|mtm| window_under(&a, mtm, probe.as_ref()));
             let mut s = lock(&r.stats);
             let delay = ms(exec - asked);
             s.main_n += 1;
             s.main_sum += delay;
             s.main_max = s.main_max.max(delay);
             s.moved(exec, dist(p, target));
+            let changed = found.as_ref().is_some_and(|f| s.under.record(secs_since(r.started), f));
+            drop(s);
+            if let (true, Some(f)) = (changed, &found) {
+                emit_under(&a, Some(f.name), true);
+            }
         });
     }
     run.released.store(true, Ordering::SeqCst);
@@ -663,8 +914,10 @@ fn follow(app: AppHandle, run: Arc<Run>) {
         format!("线程读鼠标键：{}", if s.seen_pressed { "正常" } else { "一直读到松开" }),
         format!("网页收到松手：{}", if s.web_up_at.is_some() { "是" } else { "否" }),
         s.release_part(),
+        format!("⑤ 小窗下面：{}", s.under.summary()),
     ];
     drop(s);
+    emit_under(&app, None, true);
     parts.push(coord_part(&lab));
     parts.push(scales(&app, &run));
     result(&app, &format!("② 方式 R：{}", parts.join("；")));
@@ -856,4 +1109,179 @@ fn track_drag(app: AppHandle, run: Arc<Run>) {
     };
     app.state::<Lab>().write(&line);
     let _ = app.emit_to(LAB, "lab-drop", serde_json::json!({ "line": line, "counted": counted, "hit": hit }));
+}
+
+// ───────────── ⑤ 指针下面是哪个窗口 ─────────────
+
+/// 色块 ⑤ 按下：开始每 8 毫秒查一次指针下面是哪个窗口，左键松开就停。不建窗口、不挪窗口
+#[tauri::command]
+pub fn lab_point_start(app: AppHandle, lab: State<'_, Lab>) {
+    if lock(&lab.point).as_ref().is_some_and(|r| !r.released.load(Ordering::SeqCst)) {
+        return;
+    }
+    let run = Arc::new(Run::new(Kind::Point, 0.0, None));
+    lock(&run.stats).no_probe = !app.webview_windows().keys().any(|l| l.starts_with(PROBE_PREFIX));
+    *lock(&lab.point) = Some(run.clone());
+    std::thread::spawn(move || track_point(app, run));
+}
+
+/// 网页收到了松手（只拿来和 Rust 读到的比一比；Rust 读不到鼠标键时靠它停）
+#[tauri::command]
+pub fn lab_point_up(lab: State<'_, Lab>) {
+    if let Some(run) = lock(&lab.point).clone() {
+        lock(&run.stats).web_up_at.get_or_insert_with(Instant::now);
+        run.web_up.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 让实验小窗的边框变蓝或变回来
+fn set_hot(app: &AppHandle, label: &str, hot: bool) {
+    let _ = app.emit_to(label, "lab-hot", serde_json::json!({ "hot": hot }));
+}
+
+fn track_point(app: AppHandle, run: Arc<Run>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(8));
+        let now = Instant::now();
+        let left = NSEvent::pressedMouseButtons() & 1 == 1;
+        let mut s = lock(&run.stats);
+        s.tick(now);
+        s.seen_pressed |= left;
+        let released = s.seen_pressed && !left;
+        let web_up = run.web_up.load(Ordering::SeqCst)
+            && (!s.seen_pressed || s.web_up_at.is_some_and(|t| now - t > Duration::from_secs(1)));
+        if released || web_up || now - run.started > Duration::from_secs(60) {
+            if released {
+                s.released_at = Some(now);
+            }
+            break;
+        }
+        // windowNumberAtPoint 要主线程：交过去查，上一次还没查完就跳过这一轮
+        if run.pending.swap(true, Ordering::SeqCst) {
+            s.skipped += 1;
+            continue;
+        }
+        drop(s);
+        let asked = Instant::now();
+        let (a, r) = (app.clone(), run.clone());
+        let _ = app.run_on_main_thread(move || {
+            let delay = ms(asked.elapsed());
+            r.pending.store(false, Ordering::SeqCst);
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let found = window_under(&a, mtm, None);
+            let hot = found.label.clone().filter(|l| l.starts_with(PROBE_PREFIX));
+            let mut s = lock(&r.stats);
+            s.main_n += 1;
+            s.main_sum += delay;
+            s.main_max = s.main_max.max(delay);
+            let changed = s.under.record(secs_since(r.started), &found);
+            let old_hot = (s.hot != hot).then(|| std::mem::replace(&mut s.hot, hot.clone()));
+            if old_hot.is_some() && hot.is_some() {
+                s.hot_sent += 1;
+            }
+            drop(s);
+            if changed {
+                emit_under(&a, Some(found.name), false);
+            }
+            if let Some(old) = old_hot {
+                if let Some(l) = old {
+                    set_hot(&a, &l, false);
+                }
+                if let Some(l) = &hot {
+                    set_hot(&a, l, true);
+                }
+            }
+        });
+    }
+    run.released.store(true, Ordering::SeqCst);
+    // 等还排在主线程上的那次查询
+    std::thread::sleep(Duration::from_millis(300));
+    let hot = lock(&run.stats).hot.take();
+    if let Some(l) = hot {
+        set_hot(&app, &l, false);
+    }
+    emit_under(&app, None, false);
+    let s = lock(&run.stats);
+    let main_avg = if s.main_n == 0 { 0.0 } else { s.main_sum / f64::from(s.main_n) };
+    let held = match s.released_at {
+        Some(t) => format!("按住 {:.1} 秒", (t - run.started).as_secs_f64()),
+        None => "没读到松手".into(),
+    };
+    let parts = [
+        format!("{held}{}", if s.no_probe { "（开始时没有实验小窗）" } else { "" }),
+        s.under.summary(),
+        format!("交给主线程到执行平均 {main_avg:.1}、最长 {:.0} 毫秒，合并掉 {} 次", s.main_max, s.skipped),
+        format!("线程读指针最长间隔 {:.0} 毫秒", s.max_tick_gap),
+        format!("给实验小窗发「变蓝」{} 次", s.hot_sent),
+        s.release_part(),
+    ];
+    drop(s);
+    result(&app, &format!("⑤ 指针下面：{}", parts.join("；")));
+}
+
+// ───────────── ⑥ 菜单快捷键和网页 keydown ─────────────
+
+/// 「实验」菜单那一项被触发（按 ⌘J 或单击菜单），在主线程上
+fn on_menu_key(app: &AppHandle) {
+    let at = epoch_ms();
+    let front = app.get_webview_window(LAB).and_then(|w| w.is_focused().ok()).unwrap_or(false);
+    key_event(app, |r| r.menu.push((at, front)));
+}
+
+/// 网页（拖动实验窗口）在捕获阶段收到 ⌘J 的 keydown。at 是网页的钟（epoch 毫秒），prevented：这次 preventDefault 了
+#[tauri::command]
+pub fn lab_key(app: AppHandle, lab: State<'_, Lab>, at: f64, prevented: bool) {
+    lock(&lab.keys).prevent = prevented;
+    key_event(&app, |r| r.web.push(at));
+}
+
+/// 结果板上的开关：keydown 里 preventDefault 开没开（网页没收到 keydown 时，结果里也要写清当时开没开）
+#[tauri::command]
+pub fn lab_key_mode(lab: State<'_, Lab>, prevent: bool) {
+    lock(&lab.keys).prevent = prevent;
+}
+
+/// 记进这一次按键；是这次的第一个事件就过 KEY_ROUND 再出结果
+fn key_event(app: &AppHandle, add: impl FnOnce(&mut KeyRound)) {
+    let lab = app.state::<Lab>();
+    let mut k = lock(&lab.keys);
+    let first = k.round.is_none();
+    let prevent = k.prevent;
+    add(k.round.get_or_insert_with(|| KeyRound { prevent, menu: Vec::new(), web: Vec::new() }));
+    drop(k);
+    if first {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(KEY_ROUND);
+            finish_key(&app);
+        });
+    }
+}
+
+fn finish_key(app: &AppHandle) {
+    let lab = app.state::<Lab>();
+    let mut k = lock(&lab.keys);
+    let Some(r) = k.round.take() else { return };
+    k.n += 1;
+    k.menu_total += r.menu.len();
+    k.web_total += r.web.len();
+    let order = match (r.menu.first(), r.web.first()) {
+        (Some(&(m, _)), Some(&w)) if m <= w => format!("菜单先到，比网页早 {:.1} 毫秒", w - m),
+        (Some(&(m, _)), Some(&w)) => format!("网页先到，比菜单早 {:.1} 毫秒", m - w),
+        (Some(_), None) => "只有菜单收到".into(),
+        (None, Some(_)) => "只有网页收到".into(),
+        (None, None) => "都没收到".into(),
+    };
+    let back = if r.menu.iter().any(|&(_, front)| !front) { "（菜单收到时拖动实验窗口不在最前面，这次不算）" } else { "" };
+    let line = format!(
+        "⑥ 第 {} 次 ⌘J（keydown 里 preventDefault：{}）：菜单收到 {} 次、网页 keydown 收到 {} 次，{order}{back}；累计菜单 {} 次、网页 {} 次",
+        k.n,
+        if r.prevent { "开" } else { "关" },
+        r.menu.len(),
+        r.web.len(),
+        k.menu_total,
+        k.web_total
+    );
+    drop(k);
+    result(app, &line);
 }

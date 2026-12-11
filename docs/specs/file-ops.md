@@ -81,7 +81,7 @@
 
 **剪贴板**（`core/file-clipboard.ts`）
 
-- 全应用一份，记下是哪个文件区（`FileBrowser`，每次连接新建一个）剪切、复制的，只在同一个连接里能粘贴；换到别的连接时「粘贴」是灰的，跨服务器复制不做。连接断开、关掉标签时清空（`FileBrowser.dispose`，`session-manager.ts` 的 `teardown` 和 `closeTab` 调）。
+- 全应用一份，记下是哪个文件区（`FileBrowser`，每次连接新建一个）剪切、复制的，剪切只在同一个连接里能粘贴；复制的可以粘贴到同一个窗口里另一台服务器的文件区，两台服务器之间直接复制、不落本机（2026-12-10 所有者要的，做法见 [tab-windows.md](tab-windows.md)；底层已做好，传输列表、同名提示的界面做好前桌面端先关着，开关是 `apps/desktop/src/tauri-backend.ts` 的 `CROSS_SERVER_COPY`）。连接断开、关掉标签时清空（`FileBrowser.dispose`，`session-manager.ts` 的 `teardown` 和 `closeTab` 调）。
 - 剪切的行变淡，直到粘贴、按 Esc（先取消剪切，再按一次才取消选择）、或者又剪切、复制了别的。剪切粘贴不弹确认，粘贴后清空剪贴板；复制的可以粘贴多次。
 
 **移动**：SFTP 的 `rename` 收完整路径，换到目标文件夹、名字不变。文件夹不能移到它自己或它里面（「无法移动：目标文件夹位于要移动的文件夹之内」）。完成后刷新源和目标，左边树上已经展开过的那一层重新列。

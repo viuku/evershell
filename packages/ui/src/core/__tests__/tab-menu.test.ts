@@ -134,3 +134,58 @@ describe('终端标签、新标签页的右键菜单照旧', () => {
     expect(labels(tabMenu(tabs[2]!, tabs, opts))).toEqual(['关闭标签', '关闭其他标签', '关闭右侧标签']);
   });
 });
+
+describe('移到新窗口（docs/specs/tab-windows.md）', () => {
+  const move = { ...opts, moveOut: true };
+
+  it('平台有独立窗口时：终端标签在「重新连接」那组后面、关闭那组前面多一组', () => {
+    const a = tab(session('a'));
+    const entries = tabMenu(a, [a], move);
+    expect(labels(entries)).toEqual(['复制会话', '重新连接', '-', '移到新窗口', '-', '关闭标签', '关闭其他标签', '关闭右侧标签']);
+    expect(item(entries, '移到新窗口').action).toBe('moveOut');
+    // 正在连接时也能点：单击后弹框说明原因
+    expect(item(tabMenu(tab(session('a', { status: 'connecting' })), [a], move), '移到新窗口').disabled).toBeFalsy();
+  });
+
+  it('AI 标签页：放在「停止 AI 使用」前面', () => {
+    const a = tab(session('a', { ai: { client: 'Claude' } }));
+    expect(labels(tabMenu(a, [a], move))).toEqual([
+      '复制会话',
+      '重新连接',
+      '-',
+      '移到新窗口',
+      '-',
+      '停止 AI 使用',
+      '-',
+      '关闭标签',
+      '关闭其他标签',
+      '关闭右侧标签',
+    ]);
+  });
+
+  it('远程桌面标签：编辑连接那组后面', () => {
+    const w = tab(rdp('w'));
+    expect(labels(tabMenu(w, [w], move))).toEqual([
+      '重新连接',
+      '发送 Ctrl+Alt+Del',
+      '以键盘方式输入剪贴板文字',
+      '全屏',
+      '编辑连接…',
+      '-',
+      '移到新窗口',
+      '-',
+      '关闭标签',
+      '关闭其他标签',
+      '关闭右侧标签',
+    ]);
+  });
+
+  it('平台没有独立窗口时没有；新标签页、信息页也没有', () => {
+    const a = session('a');
+    const tabs = [tab(null, 't'), tab(a), { id: 'i', session: a, info: 'procs' as const }];
+    expect(labels(tabMenu(tabs[1]!, tabs, opts))).not.toContain('移到新窗口');
+    expect(labels(tabMenu(tabs[1]!, tabs, { ...opts, moveOut: false }))).not.toContain('移到新窗口');
+    expect(labels(tabMenu(tabs[0]!, tabs, move))).not.toContain('移到新窗口');
+    expect(labels(tabMenu(tabs[2]!, tabs, move))).not.toContain('移到新窗口');
+  });
+});

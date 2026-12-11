@@ -14,10 +14,13 @@ interface Props {
   session: SessionInfo | null;
   monitor: MonitorStore | null;
   onToggleSidebar(): void;
-  /** 打开当前会话的系统信息 / 进程 / 网络标签页，已经开着就切过去 */
-  onOpenInfo(kind: InfoKind): void;
-  /** 单击「同步状态」：打开同步窗口 */
-  onOpenSync(): void;
+  /**
+   * 打开当前会话的系统信息 / 进程 / 网络标签页，已经开着就切过去。不给时（小窗没有标签栏，docs/specs/tab-windows.md）
+   * 不显示「系统信息」按钮，进程表、网速图只显示、不能点
+   */
+  onOpenInfo?: (kind: InfoKind) => void;
+  /** 单击「同步状态」：打开同步窗口。不给时（小窗不跑云同步）不显示「同步状态」这一行 */
+  onOpenSync?: () => void;
   /** 顶部左边让出的宽度，给叠在窗口左上角的系统按钮 */
   leadingInset?: number;
 }
@@ -25,7 +28,7 @@ interface Props {
 /**
  * 左侧状态栏。只订阅当前会话的 MonitorStore，监控刷新时只有这里重绘。
  * 三种状态：没有会话 / 会话断开 / 已连接；已连接但服务器不支持采集时显示提示。
- * 「系统信息」按钮、进程表、网速图点了各打开一个标签页
+ * 「系统信息」按钮、进程表、网速图点了各打开一个标签页（给了 onOpenInfo 时）
  */
 export function MonitorSidebar({ session, monitor, onToggleSidebar, onOpenInfo, onOpenSync, leadingInset }: Props) {
   const state = useMaybeStore(monitor);
@@ -49,15 +52,17 @@ export function MonitorSidebar({ session, monitor, onToggleSidebar, onOpenInfo, 
       </div>
       <div className="sidebar__body">
         {/* 整行都能点：左边的「同步状态」几个字也打开同步窗口。键盘和读屏走右边的按钮，这里不重复一个焦点 */}
-        <div
-          className="sidebar__row"
-          onClick={(e) => {
-            if (!(e.target as HTMLElement).closest('button')) onOpenSync();
-          }}
-        >
-          <span>同步状态</span>
-          <SyncStatusButton onOpen={onOpenSync} />
-        </div>
+        {onOpenSync && (
+          <div
+            className="sidebar__row"
+            onClick={(e) => {
+              if (!(e.target as HTMLElement).closest('button')) onOpenSync();
+            }}
+          >
+            <span>同步状态</span>
+            <SyncStatusButton onOpen={onOpenSync} />
+          </div>
+        )}
         <div className="sidebar__row">
           <span>IP</span>
           {session ? (
@@ -73,15 +78,17 @@ export function MonitorSidebar({ session, monitor, onToggleSidebar, onOpenInfo, 
             <span className="muted">-</span>
           )}
         </div>
-        <button
-          type="button"
-          className="btn sidebar__info"
-          disabled={!connected}
-          title="在新标签页中打开系统信息"
-          onClick={() => onOpenInfo('sysinfo')}
-        >
-          系统信息
-        </button>
+        {onOpenInfo && (
+          <button
+            type="button"
+            className="btn sidebar__info"
+            disabled={!connected}
+            title="在新标签页中打开系统信息"
+            onClick={() => onOpenInfo('sysinfo')}
+          >
+            系统信息
+          </button>
+        )}
 
         {snap && !snap.supported ? (
           <>
@@ -113,15 +120,25 @@ export function MonitorSidebar({ session, monitor, onToggleSidebar, onOpenInfo, 
                 live={!!snap}
               />
             </div>
-            <Procs snap={snap} session={session} onOpen={() => onOpenInfo('procs')} />
+            <Procs snap={snap} session={session} onOpen={onOpenInfo && (() => onOpenInfo('procs'))} />
             {/* 换会话时柱状图整个重建，别让两台服务器编号相同的柱子串到一起 */}
-            <Net key={`net-${session?.id}`} state={state} snap={snap} monitor={monitor} onOpen={() => onOpenInfo('net')} />
+            <Net key={`net-${session?.id}`} state={state} snap={snap} monitor={monitor} onOpen={onOpenInfo && (() => onOpenInfo('net'))} />
             <Latency key={`ping-${session?.id}`} state={state} snap={snap} />
             <Disks snap={snap} />
           </>
         )}
       </div>
     </aside>
+  );
+}
+
+/** 进程表身、网速图：给了 onOpen 时整块是一个按钮（点了打开信息页），没给时只显示 */
+function OpenArea({ className, title, onOpen, children }: { className: string; title: string; onOpen?: () => void; children: ReactNode }) {
+  if (!onOpen) return <div className={className || undefined}>{children}</div>;
+  return (
+    <button type="button" className={`${className} sidebar__open`.trim()} title={title} onClick={onOpen}>
+      {children}
+    </button>
   );
 }
 
@@ -142,7 +159,7 @@ function Meter({ label, pct, used, live }: { label: string; pct: number; used: s
   );
 }
 
-function Procs({ snap, session, onOpen }: { snap: MonitorSnapshot | null; session: SessionInfo | null; onOpen(): void }) {
+function Procs({ snap, session, onOpen }: { snap: MonitorSnapshot | null; session: SessionInfo | null; onOpen?: () => void }) {
   const sort = useStore(procSort);
   const placeholder = !session
     ? '未连接'
@@ -160,7 +177,7 @@ function Procs({ snap, session, onOpen }: { snap: MonitorSnapshot | null; sessio
       </div>
       {snap && snap.procs.length > 0 ? (
         // 表身整块是一个按钮：点了在新标签页看全部进程。表头的排序按钮不在里面
-        <button type="button" className="sidebar__open" title="在新标签页中打开进程列表" onClick={onOpen}>
+        <OpenArea className="" title="在新标签页中打开进程列表" onOpen={onOpen}>
           {sortProcs(snap.procs, sort).map((p) => (
             <span key={p.pid} className="sidebar__tr sidebar__tr--procs mono">
               <span>{formatBytes(p.memBytes)}</span>
@@ -168,7 +185,7 @@ function Procs({ snap, session, onOpen }: { snap: MonitorSnapshot | null; sessio
               <span className="ellipsis">{p.name}</span>
             </span>
           ))}
-        </button>
+        </OpenArea>
       ) : (
         <div className="sidebar__placeholder">{placeholder}</div>
       )}
@@ -206,7 +223,7 @@ function Net({
   state: MonitorState | null;
   snap: MonitorSnapshot | null;
   monitor: MonitorStore | null;
-  onOpen(): void;
+  onOpen?: () => void;
 }) {
   const samples = snap ? (state?.net ?? []) : [];
   const last = samples[samples.length - 1];
@@ -249,7 +266,7 @@ function Net({
       </div>
       {snap ? (
         // 图整块是一个按钮：点了在新标签页看网络连接。上面的网卡选择不在里面
-        <button type="button" className="sidebar__netPlot sidebar__open" title="在新标签页中打开网络连接" onClick={onOpen}>
+        <OpenArea className="sidebar__netPlot" title="在新标签页中打开网络连接" onOpen={onOpen}>
           <span className="sidebar__axis mono">
             <span>{formatBytes(max)}</span>
             <span>{formatBytes((max * 2) / 3)}</span>
@@ -263,7 +280,7 @@ function Net({
               </>
             )}
           </ScrollingBars>
-        </button>
+        </OpenArea>
       ) : (
         <div className="sidebar__emptyPlot sidebar__emptyPlot--net" />
       )}

@@ -5,11 +5,17 @@ import type { LocalRename, TransferProgress } from '../types';
 /** queued：排队中，还没开始；cancelled：用户取消了 */
 export type TransferStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 
+/**
+ * 传输的方向：up 本机到服务器，down 服务器到本机，copy 两台服务器之间直接复制（不经本机磁盘，
+ * docs/specs/tab-windows.md「在两台服务器之间复制文件」）
+ */
+export type TransferDir = 'up' | 'down' | 'copy';
+
 export interface TransferItem {
   id: string;
-  dir: 'up' | 'down';
+  dir: TransferDir;
   name: string;
-  /** 形如 “本机 → /opt/app/releases” */
+  /** 形如 “本机 → /opt/app/releases”；服务器之间复制是 “web-01:/var/log → db-02:/backup”（core/file-drag.ts 的 copyRoute） */
   route: string;
   done: number;
   total: number;
@@ -47,7 +53,7 @@ export interface TrackOptions<T> {
 /** 一次传输：把进度回调接到列表上；signal 在用户取消时中止，要交给后端 */
 export type TransferRun<T> = (onProgress: (p: TransferProgress) => void, signal: AbortSignal) => Promise<T>;
 
-/** 上传下载队列。只在内存里，重启后清空。新的一批排在最上面，一批里按传输的先后排 */
+/** 上传、下载、服务器之间复制的队列。只在内存里，重启后清空。新的一批排在最上面，一批里按传输的先后排 */
 export const transfersStore = new Store<TransferItem[]>([]);
 
 /** 还能取消的传输各自的中止开关；结束了就拿掉 */
@@ -161,7 +167,7 @@ export interface QueueEntry {
  * 一批传输先全部登记成排队中（可以在开始前取消），返回的顺序和 entries 一样。
  * cancellable 为 false 的不显示取消按钮，「全部取消」也不管它（后端不认 signal 的）
  */
-export function queueTransfers(dir: 'up' | 'down', entries: readonly QueueEntry[], cancellable = true): QueuedTransfer[] {
+export function queueTransfers(dir: TransferDir, entries: readonly QueueEntry[], cancellable = true): QueuedTransfer[] {
   const now = Date.now();
   const items: TransferItem[] = entries.map((e) => ({
     id: newId('xfr'),
@@ -192,7 +198,7 @@ export function queueTransfers(dir: 'up' | 'down', entries: readonly QueueEntry[
  * 不认 signal 的调用方（编辑器）给 cancellable: false，列表里就没有取消按钮
  */
 export async function trackTransfer<T>(
-  dir: 'up' | 'down',
+  dir: TransferDir,
   name: string,
   route: string,
   total: number,
@@ -233,7 +239,7 @@ export function cancelAllTransfers(): void {
  * 会话断开后还没开始传的那些合成一条失败记录：逐个去试的话每个都会失败一次，
  * 传几千个文件的文件夹时列表里会刷出几千条
  */
-export function recordUntransferred(dir: 'up' | 'down', count: number, route: string, total: number): void {
+export function recordUntransferred(dir: TransferDir, count: number, route: string, total: number): void {
   const now = Date.now();
   const item: TransferItem = {
     id: newId('xfr'),

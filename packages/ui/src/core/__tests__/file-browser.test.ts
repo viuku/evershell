@@ -819,3 +819,338 @@ describe('预读子文件夹（所有者 2026-12-08 定）', () => {
     expect(fake.lists).toEqual(['/srv']);
   });
 });
+
+describe('会话移到别的窗口（docs/specs/tab-windows.md）', () => {
+  /** 树上 path 那个节点展开着没有；节点不在树上为 undefined */
+  const expanded = (files: FileBrowser, path: string) => {
+    type Node = ReturnType<FileBrowser['store']['get']>['root'];
+    const walk = (n: Node): boolean | undefined => (n.path === path ? n.expanded : n.children?.map(walk).find((x) => x !== undefined));
+    return walk(files.store.get().root);
+  };
+
+  it('exportState 记下当前目录和看得见的展开的文件夹；restore 进原来的目录、逐个展开，不在了的跳过', async () => {
+    const fake = new FakeSession();
+    fake.dirs.set('/', [entry('home', 'dir'), entry('srv', 'dir')]);
+    fake.dirs.set('/srv', [entry('a.txt'), entry('www', 'dir')]);
+    fake.dirs.set('/srv/www', [entry('x', 'dir')]);
+    const { files } = await ready(fake, {
+      restore: { cwd: '/srv', expanded: ['/srv', '/missing', '/missing/deep', '/srv/www', '/srv/www/x'] },
+    });
+    await settle();
+    expect(files.store.get()).toMatchObject({ home: '/home/me', cwd: '/srv', error: null });
+    expect(names(files)).toEqual(['www', 'a.txt']);
+    expect(expanded(files, '/srv/www')).toBe(true);
+    expect(expanded(files, '/srv/www/x')).toBe(true);
+    expect(expanded(files, '/missing')).toBeUndefined();
+    expect(files.exportState()).toEqual({ cwd: '/srv', expanded: ['/srv', '/srv/www', '/srv/www/x'] });
+
+    // 收起的文件夹里面展开着的不算（看不见）
+    await files.toggleNode('/srv/www');
+    expect(files.exportState()).toEqual({ cwd: '/srv', expanded: ['/srv'] });
+  });
+
+  it('transferring：本文件区发起的上传、下载还有没结束的；别处的传输不算', async () => {
+    const { fake, files } = await ready();
+    expect(files.transferring()).toBe(false);
+    queueTransfers('up', [{ name: 'other', route: '本机 → /tmp', total: 1 }]);
+    expect(files.transferring()).toBe(false);
+
+    let release!: () => void;
+    fake.upload = async () => {
+      await new Promise<void>((r) => (release = r));
+    };
+    const up = files.upload('/srv', [{ path: 'a.bin', file: new File(['x'], 'a.bin') }]);
+    await settle();
+    expect(files.transferring()).toBe(true);
+    release();
+    await up;
+    expect(files.transferring()).toBe(false);
+
+    const down = files.downloadMany('/srv', [entry('a.txt'), entry('b.txt')]);
+    expect(files.transferring()).toBe(true);
+    await down;
+    expect(files.transferring()).toBe(false);
+  });
+});
+
+// ---- 跨服务器复制（docs/specs/tab-windows.md「在两台服务器之间复制文件」）----
+
+/** 一次跨服务器复制的调用：卡住时由测试放行或让它失败 */
+interface CopyCall {
+  source: string;
+  from: string;
+  to: string;
+  isDir: boolean;
+  signal: AbortSignal | undefined;
+  onProgress: ((p: TransferProgress) => void) | undefined;
+  release: () => void;
+  fail: (err: Error) => void;
+}
+
+/** 能从别的会话复制进来的假会话：ref 是后端编号，copyFrom 记下每次调用；复制成功的项出现在目标目录的列表里 */
+class CopySession extends FakeSession {
+  copies: CopyCall[] = [];
+  /** 为 true 时每次复制都卡住，等测试放行 */
+  stall = false;
+  /** 源会话已断开：复制报「源服务器的连接已断开」，和桌面端一样 */
+  sourceGone = false;
+  /** 断开了就是 null（FileBrowserOptions.self.ref） */
+  connected = true;
+
+  constructor(readonly ref: string) {
+    super();
+  }
+
+  copyFrom = (
+    source: string,
+    from: string,
+    to: string,
+    isDir: boolean,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (this.dead) return reject(new Error('会话不存在或已关闭'));
+      if (this.sourceGone) return reject(new Error('源服务器的连接已断开'));
+      const done = () => {
+        const dir = to.slice(0, to.lastIndexOf('/')) || '/';
+        const name = to.slice(to.lastIndexOf('/') + 1);
+        const list = (this.dirs.get(dir) ?? []).filter((e) => e.name !== name);
+        this.dirs.set(dir, [...list, entry(name, isDir ? 'dir' : 'file')]);
+        resolve();
+      };
+      this.copies.push({ source, from, to, isDir, signal, onProgress, release: done, fail: reject });
+      signal?.addEventListener('abort', () => reject(new Error('复制已取消')));
+      if (!this.stall) {
+        onProgress?.({ done: 1, total: 1 });
+        done();
+      }
+    });
+}
+
+/** 一条连着的会话的文件区：server 是连接名，hostKey 判断是不是同一台 */
+async function connected(ref: string, server: string, hostKey: string) {
+  const fake = new CopySession(ref);
+  fake.dirs.set('/srv', [entry('a.txt'), entry('b.txt', 'file', 300), entry('www', 'dir')]);
+  const { files } = await ready(fake, { self: { server, hostKey, ref: () => (fake.connected ? ref : null) } });
+  return { fake, files };
+}
+
+const copyRows = () => transfersStore.get().map((t) => `${t.name}:${t.status}`);
+const copied = (fake: CopySession) => fake.copies.map((c) => `${c.source} ${c.from} → ${c.to}${c.isDir ? ' (dir)' : ''}`);
+
+describe('跨服务器复制（docs/specs/tab-windows.md）', () => {
+  it('copy_from_other_session_creates_items_and_refreshes：一项一个传输任务，路线写两头的连接名，完成后刷新目标目录', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    const payload = web.files.dragPayload('/srv', [entry('b.txt', 'file', 300), entry('www', 'dir')]);
+    expect(payload).toEqual({
+      ref: 's1',
+      server: 'web-01',
+      hostKey: 'web-01:22:root',
+      dir: '/srv',
+      entries: [entry('b.txt', 'file', 300), entry('www', 'dir')],
+    });
+    expect(db.files.canCopyFrom(payload!, '/home/me')).toBe(true);
+    const lists = db.fake.lists.length;
+
+    const { asked, ask } = answer('cancel');
+    await db.files.copyFromSession(payload!, '/home/me', ask);
+    await settle();
+    expect(asked).toEqual([]);
+    expect(copied(db.fake)).toEqual(['s1 /srv/b.txt → /home/me/b.txt', 's1 /srv/www → /home/me/www (dir)']);
+    expect(transfersStore.get().map((t) => [t.dir, t.name, t.route, t.status])).toEqual([
+      ['copy', 'b.txt', 'web-01:/srv → db-02:/home/me', 'done'],
+      ['copy', 'www', 'web-01:/srv → db-02:/home/me', 'done'],
+    ]);
+    // 源服务器上什么也不动
+    expect(web.fake.calls).toEqual([]);
+    expect(db.fake.lists.slice(lists)).toContain('/home/me');
+    expect(names(db.files)).toEqual(['logs', 'www', 'a.txt', 'b.txt']);
+    expect(db.files.store.get().opError).toBeNull();
+  });
+
+  it('clash_overwrite_skip_cancel：同名的问一次「存在同名项目」；取消什么也不做，跳过只复制其余的，覆盖时文件直接盖、文件夹合并', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    web.fake.dirs.set('/opt', [entry('a.txt'), entry('logs', 'dir'), entry('c.txt')]);
+    const payload = web.files.dragPayload('/opt', [entry('a.txt'), entry('logs', 'dir'), entry('c.txt')])!;
+
+    const cancel = answer('cancel');
+    await db.files.copyFromSession(payload, '/home/me', cancel.ask);
+    expect(cancel.asked).toEqual([
+      '「me」中已有 2 个同名项目：a.txt、logs。覆盖后，原有的同名项目将被替换且无法恢复。选择「跳过」将只复制其余 1 项。',
+    ]);
+    expect(db.fake.copies).toEqual([]);
+    expect(transfersStore.get()).toEqual([]);
+
+    await db.files.copyFromSession(payload, '/home/me', answer('skip').ask);
+    expect(copied(db.fake)).toEqual(['s1 /opt/c.txt → /home/me/c.txt']);
+
+    db.fake.copies = [];
+    await db.files.copyFromSession(payload, '/home/me', answer('overwrite').ask);
+    expect(copied(db.fake)).toEqual([
+      's1 /opt/a.txt → /home/me/a.txt',
+      's1 /opt/logs → /home/me/logs (dir)',
+      's1 /opt/c.txt → /home/me/c.txt',
+    ]);
+    // 覆盖交给后端（先写临时文件再改名），不先挪开、不删原有的
+    expect(db.fake.calls).toEqual([]);
+    expect(db.files.store.get().opError).toBeNull();
+  });
+
+  it('folder_shows_waiting_then_progress：文件夹先显示「正在统计文件夹…」，统计完换成进度；复制中算本文件区的传输', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    db.fake.stall = true;
+    const payload = web.files.dragPayload('/srv', [entry('www', 'dir'), entry('b.txt', 'file', 300)])!;
+    const copying = db.files.copyFromSession(payload, '/home/me', answer('cancel').ask);
+    await settle();
+    expect(transfersStore.get()).toMatchObject([
+      { name: 'www', dir: 'copy', status: 'running', total: 0, waiting: '正在统计文件夹…' },
+      { name: 'b.txt', dir: 'copy', status: 'queued', total: 300, waiting: null },
+    ]);
+    expect(db.files.transferring()).toBe(true);
+    expect(web.files.transferring()).toBe(false);
+
+    const call = db.fake.copies[0]!;
+    call.onProgress?.({ done: 0, total: 0 });
+    expect(transfersStore.get()[0]).toMatchObject({ total: 0, waiting: '正在统计文件夹…' });
+    call.onProgress?.({ done: 50, total: 200 });
+    expect(transfersStore.get()[0]).toMatchObject({ done: 50, total: 200 });
+    call.release();
+    await settle();
+    db.fake.copies[1]!.release();
+    await copying;
+    expect(copyRows()).toEqual(['www:done', 'b.txt:done']);
+    expect(db.files.transferring()).toBe(false);
+  });
+
+  it('cancel_one_item_continues_with_the_rest：取消正在复制的和排队中的，其余照常，取消的不算失败', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    web.fake.dirs.set('/opt', [entry('x'), entry('y'), entry('z')]);
+    db.fake.stall = true;
+    const payload = web.files.dragPayload('/opt', [entry('x'), entry('y'), entry('z')])!;
+    const copying = db.files.copyFromSession(payload, '/srv', answer('cancel').ask);
+    await settle();
+    // 目标 /srv 里已有 a.txt、b.txt、www，和这几项不同名，不问
+    expect(copyRows()).toEqual(['x:running', 'y:queued', 'z:queued']);
+    cancelTransfer(idOf('y'));
+    cancelTransfer(idOf('x'));
+    expect(db.fake.copies[0]!.signal?.aborted).toBe(true);
+    await settle();
+    expect(db.fake.copies.map((c) => c.from)).toEqual(['/opt/x', '/opt/z']);
+    db.fake.copies[1]!.release();
+    await copying;
+    expect(copyRows()).toEqual(['x:cancelled', 'y:cancelled', 'z:done']);
+    expect(db.files.store.get().opError).toBeNull();
+  });
+
+  it('source_gone_collapses_remaining_into_one_record：源会话断开，剩下的不逐个去试，合成一条记录；目标断开也一样', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    const list = ['f1', 'f2', 'f3', 'f4', 'f5'].map((n) => entry(n));
+    web.fake.dirs.set('/opt', list);
+    db.fake.sourceGone = true;
+    await db.files.copyFromSession(web.files.dragPayload('/opt', list)!, '/srv', answer('cancel').ask);
+    expect(db.fake.copies).toEqual([]);
+    expect(transfersStore.get().map((t) => [t.dir, t.name, t.route, t.status, t.error])).toEqual([
+      ['copy', '其余 4 项', 'web-01:/opt → db-02:/srv', 'error', '会话已断开，未传输'],
+      ['copy', 'f1', 'web-01:/opt → db-02:/srv', 'error', '源服务器的连接已断开'],
+    ]);
+    expect(db.files.store.get().opError).toBe('复制「f1」失败：源服务器的连接已断开');
+
+    transfersStore.set([]);
+    db.fake.sourceGone = false;
+    db.fake.stall = true;
+    const copying = db.files.copyFromSession(web.files.dragPayload('/opt', list)!, '/srv', answer('cancel').ask);
+    await settle();
+    db.fake.dead = true;
+    db.fake.copies[0]!.fail(new Error('会话不存在或已关闭'));
+    await copying;
+    expect(db.fake.copies).toHaveLength(1);
+    expect(copyRows()).toEqual(['其余 4 项:error', 'f1:error']);
+  });
+
+  it('cannot_copy_into_own_subfolder_on_same_server：同一台服务器（另一条会话）上不能把文件夹复制进它自己里面', async () => {
+    const one = await connected('s1', 'web-01', 'web-01:22:root');
+    const two = await connected('s2', 'web-01 (2)', 'web-01:22:root');
+    const other = await connected('s3', 'db-02', 'db-02:22:root');
+    const payload = one.files.dragPayload('/srv', [entry('www', 'dir')])!;
+    expect(two.files.canCopyFrom(payload, '/srv/www')).toBe(false);
+    expect(two.files.canCopyFrom(payload, '/srv/www/x')).toBe(false);
+    expect(two.files.canCopyFrom(payload, '/home/me')).toBe(true);
+    // 不是同一台：路径一样也没关系
+    expect(other.files.canCopyFrom(payload, '/srv/www')).toBe(true);
+
+    await two.files.copyFromSession(payload, '/srv/www', answer('overwrite').ask);
+    expect(two.fake.copies).toEqual([]);
+    expect(transfersStore.get()).toEqual([]);
+    expect(two.files.store.get().opError).toBe('无法复制：目标文件夹位于要复制的文件夹之内');
+  });
+
+  it('same_session_payload_is_rejected：同一条会话走现有的复制，不走这里；没连着、平台不支持时也不行', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const payload = web.files.dragPayload('/srv', [entry('b.txt')])!;
+    expect(web.files.canCopyFrom(payload, '/home/me')).toBe(false);
+    await web.files.copyFromSession(payload, '/home/me', answer('overwrite').ask);
+    expect(web.fake.copies).toEqual([]);
+    expect(transfersStore.get()).toEqual([]);
+
+    // 目标没连着
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    db.fake.connected = false;
+    expect(db.files.canCopyFrom(payload, '/home/me')).toBe(false);
+    const gone = await connected('s3', 'db-03', 'db-03:22:root');
+    gone.files.dispose();
+    expect(gone.files.canCopyFrom(payload, '/home/me')).toBe(false);
+
+    // 平台没有 copyFrom、没有会话编号（网页端）：既不能放，也拖不出来
+    const plain = await ready(new FakeSession(), { self: { server: 'x', hostKey: 'x:22:root', ref: () => null } });
+    expect(plain.files.canCopyFrom(payload, '/home/me')).toBe(false);
+    expect(plain.files.dragPayload('/srv', [entry('a.txt')])).toBeNull();
+    expect((await ready()).files.dragPayload('/srv', [entry('a.txt')])).toBeNull();
+    expect(db.files.dragPayload('/srv', [entry('a.txt')])).toBeNull();
+    expect(web.files.dragPayload('/srv', [])).toBeNull();
+  });
+
+  it('paste_across_sessions_in_same_window：A 里「复制」，B 里「粘贴」走服务器之间复制；A 断开后剪贴板清空', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    web.files.clip('copy', '/srv', [entry('b.txt', 'file', 300)]);
+    expect(fileClipboard.get()?.source).toEqual(web.files.dragPayload('/srv', [entry('b.txt', 'file', 300)]));
+    expect(db.files.canPaste('/home/me')).toBe(true);
+    // A 自己照旧
+    expect(web.files.canPaste('/home/me')).toBe(true);
+
+    await db.files.paste('/home/me', answer('cancel').ask);
+    expect(copied(db.fake)).toEqual(['s1 /srv/b.txt → /home/me/b.txt']);
+    expect(web.fake.calls).toEqual([]);
+    expect(db.fake.calls).toEqual([]);
+    expect(copyRows()).toEqual(['b.txt:done']);
+    // 剪贴板留着，可以再粘贴
+    expect(fileClipboard.get()?.mode).toBe('copy');
+
+    web.files.dispose();
+    expect(fileClipboard.get()).toBeNull();
+    expect(db.files.canPaste('/home/me')).toBe(false);
+  });
+
+  it('cut_cannot_be_pasted_across_sessions：「剪切」的只能在同一个连接里粘贴；平台不支持时「复制」的也一样', async () => {
+    const web = await connected('s1', 'web-01', 'web-01:22:root');
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    web.files.clip('cut', '/srv', [entry('b.txt')]);
+    expect(fileClipboard.get()?.source).toBeNull();
+    expect(db.files.canPaste('/home/me')).toBe(false);
+    await db.files.paste('/home/me', answer('overwrite').ask);
+    expect(db.fake.copies).toEqual([]);
+    expect(db.fake.calls).toEqual([]);
+    expect(web.files.canPaste('/home/me')).toBe(true);
+
+    const plain = (await ready()).files;
+    plain.clip('copy', '/srv', [entry('b.txt')]);
+    expect(fileClipboard.get()?.source).toBeNull();
+    expect(db.files.canPaste('/home/me')).toBe(false);
+  });
+});
