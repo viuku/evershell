@@ -196,6 +196,6 @@ AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩
 
 终端回压做完后定的标准（依据调研附录 C 第 4 节）。前两条有自动测试，`scripts/check.sh core desktop` 和 CI 都跑：
 
-- **刷屏时按 Ctrl-C，1 秒内停下**：`yes` 跑着、界面按每秒 10 MB 的保守速度画字，按 Ctrl-C 后 1 秒内停住，积压的输出也画完。测试：`crates/ssh-core/tests/shell.rs` 的 `ctrl_c_stops_flood_quickly_with_slow_terminal`（假服务器）和 `real_openssh_yes_then_ctrl_c`（在 test-sshd 上跑真的 `yes` 10 秒），`apps/desktop/src-tauri/tests/session.rs` 的 `yes_then_ctrl_c_through_session_manager`（经会话管理层，和界面一样按批回执）。
+- **刷屏时按 Ctrl-C，1 秒内停下**：`yes` 跑着、界面按每秒 10 MB 的保守速度画字，按 Ctrl-C 后 1 秒内停住，积压的输出也画完。测试：`crates/ssh-core/tests/shell.rs` 的 `ctrl_c_stops_flood_quickly_with_slow_terminal`（假服务器）和 `real_openssh_yes_then_ctrl_c`（在 test-sshd 上跑真的 `yes` 10 秒），`apps/desktop/src-tauri/tests/session.rs` 的 `yes_then_ctrl_c_through_session_manager`（经会话管理层，和界面一样按批回执）。服务器上的 `yes` 一行写一次时（CentOS 7、Alpine 自带的）要 1–2 秒，这个门槛管不到，原因见 [compatibility.md](compatibility.md#服务器矩阵) 的问题清单。
 - **输出再多，内存不一直涨**：界面还没回执的输出到 256 KB 就停读（`unacked_output_pauses_reading`，做法见 [architecture.md](architecture.md#运行时约定) 的「终端输出回压」）。
 - **没有自动测的：界面那一层**（xterm.js 画字的速度、WebView 占的内存）。改了终端显示相关的代码后，写进回复请所有者在正式版里试：`yes` 跑 10 秒后按 Ctrl-C，约 1 秒内停；`cat` 一个几百 MB 的文件，「活动监视器」里 EverShell 的内存不一直往上涨。出了回归再加 vtebench 基准进 CI。

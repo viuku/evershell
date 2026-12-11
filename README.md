@@ -69,4 +69,4 @@ EverShell 以 [GNU 通用公共许可证第 3 版或更高版本](LICENSE)（GPL
 ## 说明
 
 - 本项目与 FinalShell 及其开发者没有任何关系。文中提到 FinalShell 只是为了说明布局参考和连接导入。
-- `vendor/russh` 是 [russh](https://github.com/Eugeny/russh) 0.64.1 的修改版，按 Apache-2.0 协议分发，协议全文在 [vendor/russh/LICENSE](vendor/russh/LICENSE)。
+- `vendor/russh` 是 [russh](https://github.com/Eugeny/russh) 0.66.1 的修改版，按 Apache-2.0 协议分发，协议全文在 [vendor/russh/LICENSE](vendor/russh/LICENSE)。

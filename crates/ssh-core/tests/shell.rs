@@ -97,7 +97,8 @@ impl server::Handler for EchoServer {
         }
     }
 
-    async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<server::Auth, Self::Error> {
+    async fn auth_publickey(&mut self, _: &str, key: server::VerifiedPublicKey<'_>) -> Result<server::Auth, Self::Error> {
+        let key = key.public_key;
         if self.allowed_keys.iter().any(|k| k.key_data() == key.key_data()) {
             Ok(server::Auth::Accept)
         } else {
@@ -545,6 +546,8 @@ struct SlowTerminal {
     bytes_per_sec: f64,
     pending_ack: usize,
     max_queued: usize,
+    /// 收到过几条输出（每条是服务器发来的一个 SSH 数据包）
+    chunks: usize,
     /// 欠下的“画字时间”。OpenSSH 每条消息只有一两 KB，逐条 sleep 会被定时器的 1ms 精度拖成龟速，
     /// 攒够几毫秒再睡一次，平均速度才准
     owed: Duration,
@@ -552,7 +555,7 @@ struct SlowTerminal {
 
 impl SlowTerminal {
     fn new(ack: OutputAck, bytes_per_sec: f64) -> Self {
-        Self { ack, bytes_per_sec, pending_ack: 0, max_queued: 0, owed: Duration::ZERO }
+        Self { ack, bytes_per_sec, pending_ack: 0, max_queued: 0, chunks: 0, owed: Duration::ZERO }
     }
 
     async fn take(&mut self, data: &[u8]) {
@@ -585,6 +588,7 @@ impl SlowTerminal {
             match tokio::time::timeout(left, rx.recv()).await {
                 Ok(Some(ShellEvent::Data(d))) => {
                     total += d.len();
+                    self.chunks += 1;
                     self.take(&d).await;
                     tail.push_str(&String::from_utf8_lossy(&d));
                     if !needle.is_empty() && tail.contains(needle) {
@@ -661,7 +665,8 @@ async fn ctrl_c_stops_flood_quickly_with_slow_terminal() {
 }
 
 /// 连本机 OpenSSH 跑真的 `yes`：界面按 10 MB/s 画、按批回执，跑 10 秒后按 Ctrl-C，1 秒内要停。
-/// 设置 SSH_E2E_* 后运行（见 real_openssh）。EVERSHELL_NO_FLOW=1 时不限速，用来对比改之前的表现
+/// 设置 SSH_E2E_* 后运行（见 real_openssh）。EVERSHELL_NO_FLOW=1 时不限速，用来对比改之前的表现；
+/// EVERSHELL_YES_CMD 换掉 `yes`（比如 `yes | cat`，兼容性矩阵拿它对比一行一写和整块写，见 docs/handbook/compatibility.md）
 #[tokio::test]
 async fn real_openssh_yes_then_ctrl_c() {
     let (Ok(addr), Ok(user), Ok(key)) = (
@@ -674,6 +679,7 @@ async fn real_openssh_yes_then_ctrl_c() {
     };
     let secs: u64 = std::env::var("EVERSHELL_YES_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
     let no_flow = std::env::var("EVERSHELL_NO_FLOW").is_ok();
+    let cmd = std::env::var("EVERSHELL_YES_CMD").unwrap_or_else(|_| "yes".into());
     let (host, port) = addr.rsplit_once(':').unwrap();
     let stream = connect_tcp(host, port.parse().unwrap()).await.unwrap();
     let pem = std::fs::read_to_string(key).unwrap();
@@ -685,8 +691,9 @@ async fn real_openssh_yes_then_ctrl_c() {
         shell.output_ack().release();
     }
     let mut term = SlowTerminal::new(shell.output_ack(), 10e6);
-    shell.write(b"stty -echoctl; yes\r").await.unwrap();
+    shell.write(format!("stty -echoctl; {cmd}\r").as_bytes()).await.unwrap();
     let during = term.until(&mut rx, "", Duration::from_secs(secs)).await;
+    let chunks_during = term.chunks;
 
     // Ctrl-C 之后马上打一行标记，看到标记就说明 yes 已经停了、积压的输出也画完了
     shell.write(b"\x03").await.unwrap();
@@ -694,9 +701,12 @@ async fn real_openssh_yes_then_ctrl_c() {
     shell.write(b"echo FLOW_$((40+2))_DONE\r").await.unwrap();
     let after = term.until(&mut rx, "FLOW_42_DONE", Duration::from_secs(120)).await;
     let latency = pressed.elapsed();
+    let chunks_after = term.chunks - chunks_during;
     eprintln!(
-        "yes {secs} 秒：期间画了 {:.1} MB，按 Ctrl-C 后又画了 {:.1} MB、用了 {latency:?}；最多排队 {} 条{}",
+        "{cmd} {secs} 秒：期间画了 {:.1} MB（平均每条 {} 字节），按 Ctrl-C 后又画了 {:.1} MB（{chunks_after} 条）、\
+         用了 {latency:?}；最多排队 {} 条{}",
         during as f64 / 1e6,
+        during / chunks_during.max(1),
         after as f64 / 1e6,
         term.max_queued,
         if no_flow { "（未限速）" } else { "" }
@@ -866,7 +876,8 @@ impl server::Handler for GateServer {
         })
     }
 
-    async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<server::Auth, Self::Error> {
+    async fn auth_publickey(&mut self, _: &str, key: server::VerifiedPublicKey<'_>) -> Result<server::Auth, Self::Error> {
+        let key = key.public_key;
         self.auth_log.push("publickey");
         if key.key_data() != keys().ed25519.public_key().key_data() {
             return Ok(server::Auth::reject());

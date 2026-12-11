@@ -138,6 +138,8 @@ async fn test_server_wrong_ca_certificate_auth() {
     }
 }
 
+// RSA key generation needs the `key-rsa` feature.
+#[cfg(feature = "key-rsa")]
 #[tokio::test]
 async fn test_server_rsa_sha2_512_certificate_auth() {
     let _ = env_logger::try_init();
@@ -226,7 +228,7 @@ impl server::Handler for TestServer {
     async fn auth_publickey(
         &mut self,
         _: &str,
-        _: &ssh_key::PublicKey,
+        _: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Accept)
     }

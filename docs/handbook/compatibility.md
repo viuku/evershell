@@ -4,11 +4,11 @@
 > **什么时候更新**：加了算法或监控的支持、实测了新环境、用户报了兼容问题。
 > **上次复核**：2026-12-09
 
-**2026-12-09 用 Docker 跑过一遍实测矩阵**：OpenSSH 7.4 到 10.6（CentOS 7、Ubuntu 20.04 / 22.04 / 24.04、Debian 13、Alpine 3.25）、两代 Dropbear、只开旧算法的 OpenSSH、走 PAM 的键盘交互，监控在 mawk、gawk、BusyBox awk 上的表现。结果填在下面各表的“现状”一列，格子里写了测到哪一层。除了只开旧算法的服务器连不上（要不要支持还没定，见下），没发现连不上或用不了的功能；几处体验上的问题记在[服务器矩阵](#服务器矩阵)下面的清单里。重跑的办法见[实测矩阵怎么跑](#实测矩阵怎么跑)。依据见调研 [附录 C 第 2 节](../research/2026-10-appendix-c-ssh-client-concerns.md)。
+**2026-12-09 用 Docker 跑过一遍实测矩阵**：OpenSSH 7.4 到 10.6（CentOS 7、Ubuntu 20.04 / 22.04 / 24.04、Debian 13、Alpine 3.25）、两代 Dropbear、只开旧算法的 OpenSSH、走 PAM 的键盘交互，监控在 mawk、gawk、BusyBox awk 上的表现。结果填在下面各表的“现状”一列，格子里写了测到哪一层。除了只开旧算法的服务器连不上（所有者 2026-12-09 定了要支持，见下），没发现连不上或用不了的功能；几处体验上的问题记在[服务器矩阵](#服务器矩阵)下面的清单里。同一天升级到 russh 0.66.1、改完清单里的几处后又重跑了一遍，全部通过。重跑的办法见[实测矩阵怎么跑](#实测矩阵怎么跑)。依据见调研 [附录 C 第 2 节](../research/2026-10-appendix-c-ssh-client-concerns.md)。
 
 ## SSH 算法
 
-**现状**：russh 0.64 的默认算法，已经包含后量子密钥交换和防 Terrapin 的 strict kex。根 `Cargo.toml` 里 russh 只开了 `ring`、`rsa`、`flate2` 特性，没开 `des`（3des-cbc）和 `dsa`。默认列表在 `vendor/russh/src/negotiation.rs` 的 `Preferred::DEFAULT`（2026-12-09 核对）：
+**现状**：russh 0.66 的默认算法，已经包含后量子密钥交换和防 Terrapin 的 strict kex。0.66 起每类算法是单独的特性开关，没开的算法根本编不进去；根 `Cargo.toml` 只开了默认列表用到的（加上带口令的私钥），带 SHA-1 的密钥交换和消息校验、CBC、3DES、DSA 都没开。默认列表在 `vendor/russh/src/negotiation.rs` 的 `Preferred::DEFAULT`（2026-12-09 升到 0.66.1 时核对，和 0.64 一样）：
 
 - 密钥交换：mlkem768x25519-sha256、curve25519-sha256、diffie-hellman-group-exchange-sha256、diffie-hellman-group14-sha256 到 group18-sha512。**带 SHA-1 的一个都没有**（group1-sha1、group14-sha1、group-exchange-sha1）
 - 加密：chacha20-poly1305、aes256-gcm、aes128 / 192 / 256-ctr。没有 CBC、3DES
@@ -19,7 +19,7 @@
 
 | 服务器只开 | 结果 | EverShell 的报错 |
 |---|---|---|
-| 密钥交换 diffie-hellman-group14-sha1 | 连不上 | 「无法与服务器协商密钥交换算法，双方没有共同支持的算法（服务器支持：diffie-hellman-group14-sha1、kex-strict-s-v00@openssh.com）」 |
+| 密钥交换 diffie-hellman-group14-sha1 | 连不上 | 「无法与服务器协商密钥交换算法，双方没有共同支持的算法（服务器支持：diffie-hellman-group14-sha1）」 |
 | 密钥交换 diffie-hellman-group1-sha1、diffie-hellman-group-exchange-sha1 | 连不上 | 同上，列出的是对应的算法 |
 | 加密 aes128 / 192 / 256-cbc，或只有 3des-cbc | 连不上 | 「无法与服务器协商加密算法，双方没有共同支持的算法（服务器支持：aes128-cbc、aes192-cbc、aes256-cbc）」；只有 3des-cbc 时括号里是 3des-cbc |
 | 消息校验 hmac-sha1（加密是 aes-ctr） | 连不上 | 「无法与服务器协商消息校验（MAC）算法，双方没有共同支持的算法（服务器支持：hmac-sha1）」 |
@@ -28,18 +28,18 @@
 | 主机密钥 ssh-dss（DSA） | 连不上 | 「无法与服务器协商主机密钥算法，双方没有共同支持的算法（服务器支持：ssh-dss）」 |
 | 老交换机的典型配置（group14-sha1 + aes-cbc + hmac-sha1 + ssh-rsa） | 连不上 | 卡在第一步密钥交换，报错同第一行 |
 
-报错写明了卡在哪一步、服务器支持什么。列表里的 `kex-strict-s-v00@openssh.com` 不是算法，是防 Terrapin 的标记，显示出来容易误导，可以滤掉（没改，记在这里）。
+报错写明了卡在哪一步、服务器支持什么。服务器列表里的 `kex-strict-*@openssh.com`、`ext-info-*` 不是算法，是协议标记，报错里滤掉了（2026-12-09，`crates/ssh-core/src/text.rs`）。
 
 **OpenSSH 一路在收紧**（逐版本表见附录 C 2.1）：8.8 默认禁用 `ssh-rsa`（SHA-1 签名）；9.0 默认后量子混合密钥交换；10.0 删除 DSA、服务端默认关掉有限域 DH。新服务器一般没问题，难连的是老服务器和网络设备，它们只有旧算法。
 
-**策略（待定，做到“旧设备连不上”的问题时定）**：默认用 russh 的默认算法；旧算法按主机单独打开，打开了在状态栏标黄提示；要不要开 russh 的 `des`、`dsa` 特性要明确决定，它们会让 WASM 包变大、攻击面变大。OpenSSH 自己的做法是按主机“追加”旧算法，对方支持更强的时仍然选强的（附录 C 2.2）。参考项目 meatshell 的做法：为老服务器和网络设备开了 russh 的 `des`（没开 `dsa`），并因为有用户连不上 1024 位 RSA 主机密钥的老服务器，升级了 russh 和 ssh-key（见它 `Cargo.toml` 里的注释和 issue #172、#564，[调研](../research/2026-11-meatshell.md)）。
+**策略（所有者 2026-12-09 定，规格待批）**：默认用 russh 的默认算法；旧算法按主机单独打开，打开了在状态栏标黄提示；开 russh 的哪些特性由所有者定，它们会让 WASM 包变大、攻击面变大（2026-12-09 量过，全开时网页版 gzip 后多约 25 KB）。OpenSSH 自己的做法是按主机“追加”旧算法，对方支持更强的时仍然选强的（附录 C 2.2）。参考项目 meatshell 的做法：为老服务器和网络设备开了 russh 的 `des`（没开 `dsa`），并因为有用户连不上 1024 位 RSA 主机密钥的老服务器，升级了 russh 和 ssh-key（见它 `Cargo.toml` 里的注释和 issue #172、#564，[调研](../research/2026-11-meatshell.md)）。
 
 ## 认证方式
 
 | 方式 | 支持 | 说明 |
 |---|---|---|
 | 密码 | 是 | 2026-12-09 在旧算法那组 OpenSSH 8.2 上用过 |
-| 私钥（Ed25519、ECDSA、RSA，可带口令） | 是 | 2026-12-09 三种私钥在矩阵里每台服务器上都登录过（口令没测）。Dropbear 2019.78 不认 Ed25519（2020.79 才支持），报「认证失败：服务器不接受该私钥，或用户名不正确」。服务器不发 `server-sig-algs` 时，私钥登录前会干等它 1 秒：`auth.rs` 不管是不是 RSA 私钥都先问 russh 的 `best_supported_rsa_hash`，它最多等 1 秒。Dropbear 2019.78 上 ECDSA、RSA 私钥的连接加认证都在 1.0 秒上下，别的服务器 20–60 毫秒，看来它就不发；这时 RSA 私钥用 ssh-rsa（SHA-1）签名，能登录 |
+| 私钥（Ed25519、ECDSA、RSA，可带口令） | 是 | 2026-12-09 三种私钥在矩阵里每台服务器上都登录过（口令没测）。服务器不认私钥类型时按它的 SSH 标识判断版本，说清是类型问题（`crates/ssh-core/src/server_id.rs`）：Dropbear 2019.78 不认 Ed25519（2020.79 才支持），报「认证失败：服务器（Dropbear 2019.78）不支持 Ed25519 私钥，请改用 RSA 或 ECDSA 私钥」；认不出版本时报「认证失败：服务器不接受该私钥，或用户名不正确。部分旧服务器不支持 Ed25519 私钥，如确认私钥已添加到服务器，请改用 RSA 或 ECDSA 私钥」。只有 RSA 私钥要问服务器用哪种签名（russh 的 `best_supported_rsa_hash`）：服务器不发 `server-sig-algs` 时它最多干等 1 秒，Dropbear 2019.78 就不发，RSA 私钥的连接加认证约 1.06 秒，之后用 ssh-rsa（SHA-1）签名，能登录；ECDSA 私钥 10 毫秒（2026-12-09 改之前也要等 1 秒） |
 | 不需要密码（SSH 的 none 认证） | 是（2026-10-18） | 没存密码时先试它；空密码只靠它，不发空密码，免得服务器的防暴力破解记一次失败（[architecture.md](architecture.md#运行时约定)） |
 | 键盘交互（keyboard-interactive，二次验证常用） | 是（2026-11-24） | 服务器不接受密码认证、只接受键盘交互时用它；问登录密码的提示用保存的密码自动回答，其余（验证码等）弹「二次验证」框问用户（[keyboard-interactive.md](../specs/keyboard-interactive.md)）。2026-12-09 在真 OpenSSH 走 PAM 的密码上测过（Ubuntu 24.04 的 9.6p1、CentOS 7 的 7.4p1，服务器只开键盘交互）：保存的密码自动回答 PAM 的密码提示，能登录；密码错报「认证失败：用户名或密码不正确」。Google Authenticator、Duo 这类验证码未测 |
 | 多重认证（`AuthenticationMethods publickey,password`、`publickey,keyboard-interactive`、`password,keyboard-interactive`） | 是（2026-11-24） | 私钥通过后服务器还要密码时，没存密码就弹密码框问一次（能记住）；还要键盘交互时接着走二次验证。别的组合（比如两把私钥）报「……EverShell 暂不支持这种多重认证」。2026-12-09 在 Ubuntu 24.04 + PAM 上测过 `publickey,keyboard-interactive`：存了密码直接登录；没存密码报「私钥已通过验证，服务器还要求输入密码」（界面据此弹密码框）。另外两种组合没在真服务器上测 |
@@ -62,21 +62,22 @@
 | 服务器 | 代表系统 | 现状 |
 |---|---|---|
 | OpenSSH 最新版 | macOS 自带（test-sshd，2026-12-09 是 10.5p1） | 通过（`scripts/check.sh` 每次都测） |
-| OpenSSH 10.x | Debian 13（10.0p2）、Alpine 3.25（10.6p2）；无 DSA、服务端默认无有限域 DH | 2026-12-09 通过（登录、SFTP 全套、终端）。Alpine 默认用 `internal-sftp`，没有单独的 sftp-server 进程，“被杀后重开”那项没法测；Alpine 上 Ctrl-C 那项有时超过 1 秒的门槛（见下面的问题清单） |
+| OpenSSH 10.x | Debian 13（10.0p2）、Alpine 3.25（10.6p2）；无 DSA、服务端默认无有限域 DH | 2026-12-09 通过（登录、SFTP 全套、终端）。Alpine 默认用 `internal-sftp`，“被杀后重开”那项杀的是 sshd 为 SFTP 起的子进程。Alpine 自带的 `yes` 一行写一次，Ctrl-C 后要 1–1.5 秒才停（见下面的问题清单） |
 | OpenSSH 9.x | Ubuntu 24.04（9.6p1） | 2026-12-09 通过（登录、SFTP 全套、终端）。走 PAM 的键盘交互、私钥加键盘交互也在这台上测（见[认证方式](#认证方式)） |
 | 所有者的服务器 | 系统和版本未记录 | 2026-10-18 连上过；SFTP 报过错（见下面“监控采集”的登录脚本一行） |
 | OpenSSH 8.x | Ubuntu 22.04（8.9p1）、Ubuntu 20.04（8.2p1）、CentOS 8 | 2026-12-09 两台 Ubuntu 通过（登录、SFTP 全套、终端）；CentOS 8 没测 |
-| OpenSSH 7.4 | CentOS 7（7.4p1） | 2026-12-09 通过（登录、SFTP 全套、终端），走 PAM 的键盘交互也通过。Ctrl-C 那项常超过 1 秒的门槛；默认 `UseDNS yes`，DNS 慢时每次连接多等几秒（都见下面的问题清单） |
-| Dropbear | 路由器、嵌入式 | 2026-12-09 测了两代，都通过（登录、SFTP 全套、终端）：2019.78（Ubuntu 20.04 的软件包）和 2026.94（Alpine）。2019.78 不认 Ed25519 私钥，私钥登录要多等 1 秒（见[认证方式](#认证方式)）；两代都限制同一来源同时未登录完的连接数 |
-| 只有旧算法的设备 | 老交换机（group14-sha1、aes-cbc、ssh-rsa） | 2026-12-09 用 OpenSSH 8.2 只开旧算法来模拟：**连不上**，卡在密钥交换；只有 ssh-rsa 或 1024 位 RSA 主机密钥的能连（逐项结果见 [SSH 算法](#ssh-算法)）。要不要支持见那一节的“策略” |
+| OpenSSH 7.4 | CentOS 7（7.4p1） | 2026-12-09 通过（登录、SFTP 全套、终端），走 PAM 的键盘交互也通过。自带的 `yes` 一行写一次，Ctrl-C 后要 1.3–1.8 秒才停；默认 `UseDNS yes`，DNS 慢时每次连接多等几秒（都见下面的问题清单） |
+| Dropbear | 路由器、嵌入式 | 2026-12-09 测了两代，都通过（登录、SFTP 全套、终端）：2019.78（Ubuntu 20.04 的软件包）和 2026.94（Alpine）。2019.78 不认 Ed25519 私钥，RSA 私钥登录要多等 1 秒（见[认证方式](#认证方式)）；两代都限制同一来源同时未登录完的连接数 |
+| 只有旧算法的设备 | 老交换机（group14-sha1、aes-cbc、ssh-rsa） | 2026-12-09 用 OpenSSH 8.2 只开旧算法来模拟：**连不上**，卡在密钥交换；只有 ssh-rsa 或 1024 位 RSA 主机密钥的能连（逐项结果见 [SSH 算法](#ssh-算法)）。所有者定了要支持，见那一节的“策略” |
 
-**2026-12-09 实测发现的问题**（都只记录，没改代码）：
+**2026-12-09 实测发现的问题**：
 
-- **Dropbear 2019.78 不认 Ed25519 私钥**（2020.79 才支持）：报「认证失败：服务器不接受该私钥，或用户名不正确」，看不出是私钥类型的问题。路由器上的 Dropbear 往往更老，用户拿 Ed25519 私钥会以为是钥匙配错了。
+- **Dropbear 2019.78 不认 Ed25519 私钥**（2020.79 才支持）：原来报「认证失败：服务器不接受该私钥，或用户名不正确」，看不出是私钥类型的问题。2026-12-09 改成按服务器标识说明是类型问题、建议换哪种私钥（见[认证方式](#认证方式)）。
+- **私钥登录前干等 1 秒**：服务器不发 `server-sig-algs` 时，原来不管什么私钥都要等。2026-12-09 改成只有 RSA 私钥才问，Ed25519、ECDSA 不再等。RSA 私钥连这种服务器仍多等约 1 秒；能按服务器标识认出不支持 rsa-sha2 的老版本（OpenSSH 7.2、Dropbear 2020.79 以前）直接用 SHA-1 签名、省掉这 1 秒，没做。
 - **Dropbear 限制同一来源同时未登录完的连接**：2019.78 和 2026.94 都实测过，同时开到第 6 个连接，服务器不发标识就直接断开。EverShell 报「服务器在发送 SSH 标识前重置了连接。此时尚未进行认证，与密码或私钥无关；可能是服务器限制了连接来源或连接数，或该端口不是 SSH 服务」，说得对。测试并行连接时碰到过，所以脚本对 Dropbear 只并行 2 个测试。
 - **CentOS 7 的 `UseDNS yes`**：sshd 登录时反查客户端地址，DNS 慢时（这次的 Docker 环境里就慢）每次连接多等约 3 秒，开一个会话多等 5–6 秒。症状是连接慢、监控的第一次采样没有磁盘、测试超时。服务器端的问题，改 `UseDNS no` 即可；脚本里给 CentOS 7 关掉了，上面的结果是关掉后的。
-- **Ctrl-C 后输出停下的时间**：Mac 经两层转发连容器（往返约 17 毫秒），从按 Ctrl-C 到 `yes` 的输出停下：Debian、Ubuntu 0.2–0.65 秒，Ubuntu 20.04 上的 Dropbear 0.54 秒；CentOS 7 1.1–2.2 秒，Alpine 的 OpenSSH 0.6–2.1 秒，Alpine 的 Dropbear 1.5 秒。同一台连跑三次差别也大。测试门槛是 1 秒，所以 CentOS 7 和 Alpine 时过时不过。原因没查清，可能是这条两层转发的链路，也可能是服务器那头缓冲了更多输出，要在真实网络的服务器上再看。
-- **测试自己的两处假设**（不是兼容问题）：`real_openssh_through_session_manager` 在 Mac 上跑时最后一步断言服务器内核是 Darwin，连 Linux 服务器必然失败（前面各步都过了）；`sftp_reopens_after_sftp_server_is_killed` 假设 sftp-server 是单独的进程，服务器用 `internal-sftp` 时失败。
+- **Ctrl-C 后输出停下的时间**：Debian、Ubuntu、Ubuntu 20.04 上的 Dropbear 0.2–0.4 秒，CentOS 7、Alpine（OpenSSH 和 Dropbear）1–1.8 秒。不是测试链路造成的：在服务器容器里直接跑（不经转发）一样慢，CentOS 7 1.7 秒、Alpine 1.0–1.2 秒。原因是这两个系统自带的 `yes`（CentOS 7 的 coreutils 8.22、BusyBox）一行写一次，sshd 跟得上，每行就是一个 SSH 数据包，平均每包 5–8 字节；按 Ctrl-C 时路上还有十几万个小包，而整条链路每秒大约只过十万个包（刷屏时和 Ctrl-C 后量到的都是这个数）。换成整块写的 `yes | cat`，同样的服务器 0.2–0.8 秒。真实程序很少这样刷屏，影响不大；要改得从收包效率或按包数控制窗口入手，没做。实测数字在 `target/compat/logs/test-ctrlc.log`（矩阵第 5 步），各台在容器里和经转发的差别不到 0.5 秒。
+- **测试自己的问题**（不是兼容问题，2026-12-09 已改）：`real_openssh_through_session_manager` 断言服务器内核是 Darwin，改成和服务器上 `uname -s` 比；它最后一步用“写入报会话不存在”判断会话已移除，可写入在操作队列关掉时就报错、比移除早一点，CentOS 7 上碰到过，改成等会话表里没了这一项。`sftp_reopens_after_sftp_server_is_killed` 只认单独的 sftp-server 进程，补上 `internal-sftp` 的情况。
 
 ## 监控采集
 
@@ -123,7 +124,7 @@
 - `clear`：屏幕清空，往上滚能看到之前的内容；清空终端内容（⌘K、右键菜单、≡ 菜单）后回滚区清空，只留提示符那一行；vim、htop 里 ⌘K 不作用，退出后之前的内容还在
 - 终端右键菜单：复制、粘贴（Mac 上看会不会先弹系统的「粘贴」小按钮）、搜索…；开了鼠标的 tmux 里右键交给 tmux，按住 Shift 再右键弹菜单
 - 改变窗口大小：内容重新排版，`stty size` 跟着变
-- 大量输出（`yes`、`cat` 大文件）：Ctrl-C 能及时停（自动测试 `real_openssh_yes_then_ctrl_c`、经会话管理层的 `yes_then_ctrl_c_through_session_manager` 管着，门槛 1 秒；2026-12-09 经两层转发连容器时有的服务器超过了，见[服务器矩阵](#服务器矩阵)的问题清单。手测看界面有没有卡）
+- 大量输出（`yes`、`cat` 大文件）：Ctrl-C 能及时停（自动测试 `real_openssh_yes_then_ctrl_c`、经会话管理层的 `yes_then_ctrl_c_through_session_manager` 管着，门槛 1 秒；服务器上的 `yes` 一行写一次时要 1–2 秒，见[服务器矩阵](#服务器矩阵)的问题清单。手测看界面有没有卡）
 - 断网（关 Wi-Fi 或拔网线）：约 1 分钟内标签显示断线和原因，能一键重连
 
 ## 客户端系统
@@ -133,12 +134,13 @@
 
 ## 实测矩阵怎么跑
 
-脚本是 `scripts/compat-matrix.sh`（2026-12-09 加，开头的注释写了用法）。它用 Docker 起各版本的服务器容器，跑[服务器矩阵](#服务器矩阵)里说的三层测试，再加上监控 awk 的对比。
+脚本是 `scripts/compat-matrix.sh`（2026-12-09 加，开头的注释写了用法）。它用 Docker 起各版本的服务器容器，跑[服务器矩阵](#服务器矩阵)里说的三层测试，再加上监控 awk 的对比、Ctrl-C 后多久停下。
 
 - **Docker 在哪**：本机不用开 Docker。2026-12-09 用的是所有者家里那台 Windows 电脑上的 Docker Desktop。本机只装 Docker 命令行，设 `DOCKER_HOST=ssh://用户@地址`，经 SSH 指挥那边的 Docker；登录用的私钥交给 ssh-agent。那台电脑的地址和账号不写进公开仓库。
-- **步骤**：`scripts/compat-matrix.sh up` 起容器，并在一个 `rust:alpine` 容器里把测试编成 Linux 静态程序；镜像都拉好时约 7 分钟，第一次还要拉镜像。然后 `test` 约 3 分钟（本机那层用的桌面端测试程序要先编好，第一次多几分钟）。最后 `down` 删容器和卷，加 `--images` 连基础镜像一起删。`all` 把三步连着跑。某台没起来时（多半是下载软件包时网络出错），`up 名字…` 只重做那几台。开跑前先 `docker ps -a` 看那台机器上有没有 `evershell-compat-` 开头的容器：有就是别的会话的矩阵还开着，`up` 会删掉同名的容器重建、`down` 会全删，端口也会冲突，要先问清楚（2026-12-10 遇到过，那次另起了别的名字的容器、不发布端口，只在容器里跑测试）。
+- **步骤**：`scripts/compat-matrix.sh up` 起容器，并在一个 `rust:alpine` 容器里把测试编成 Linux 静态程序；镜像都拉好时约 7 分钟，第一次还要拉镜像。然后 `test` 约 5 分钟（本机那层用的桌面端测试程序要先编好，第一次多几分钟）。最后 `down` 删容器和卷，加 `--images` 连基础镜像一起删。`all` 把三步连着跑。某台没起来时（多半是下载软件包时网络出错），`up 名字…` 只重做那几台。开跑前先 `docker ps -a` 看那台机器上有没有 `evershell-compat-` 开头的容器：有就是别的会话的矩阵还开着，`up` 会删掉同名的容器重建、`down` 会全删，端口也会冲突，要先问清楚（2026-12-10 遇到过，那次另起了别的名字的容器、不发布端口，只在容器里跑测试）。
 - **容器**：每台服务器一个容器，名字以 `evershell-compat-` 开头，装好 OpenSSH（有的还有 Dropbear），加一个测试用户 `tester`。sshd 用发行版的默认配置，只在前面加几行（sshd 取第一次出现的值）：调大 `MaxStartups`、打开详细日志、关掉 `PerSourcePenalties`（原因见 [pitfalls.md](pitfalls.md#新版-openssh-会拒绝连上却不登录的来源连着跑检查时测试偶发失败2026-11-27)），CentOS 7 再加 `UseDNS no`。端口 22110–22179，只绑 Docker 那台机器的 127.0.0.1。Debian 13 限 1 GB 内存、Alpine 限 512 MB（脚本里的 `mem_limit`，2026-12-10 起 Alpine 也限），汇总里每台记一行监控采到的内存总量和磁盘列表，限了内存的应显示限制的大小。
 - **测试怎么连**：“SFTP 全套”要在服务器本机看文件，所以编好的 `real_server` 放进容器里，以 `tester` 身份连 127.0.0.1；探针（`compat_probe`，脚本运行时生成，不在仓库里）也在容器里跑。“终端”那层由脚本经同一个 SSH 把端口转发到本机的同号端口（测试会核对端口号），再设 `SSH_E2E_ADDR`、`SSH_E2E_USER`、`SSH_E2E_KEY` 跑 `cargo test`。
 - **凭据**：测试用的私钥（Ed25519、ECDSA、RSA 各一把）、一把冒充“钥匙变了”的主机密钥、测试用户的密码，都是 `up` 时临时生成，放在 `target/compat/`，`down` 时删掉。
-- **结果**：汇总在 `target/compat/logs/summary.txt`，每台每层的完整输出在同一目录（`test-in-端口.log`、`test-probe.log`、`test-net-core-端口.log` 等）。已知的测试假设造成的失败（见问题清单最后一条），汇总里会注明。
+- **Ctrl-C 那两项**：第 5 步把 `real_openssh_yes_then_ctrl_c` 在容器里（不经转发）和本机（经转发）各跑一次，输出命令用 `yes` 和 `yes | cat` 各一次，只记数字、不算失败，结果在 `test-ctrlc.log`。第 4 步的桌面端 Ctrl-C 测试管的是 EverShell 自己的流量控制，在 CentOS 7、Alpine 上用 `yes | cat`（设 `EVERSHELL_YES_CMD`），原因见问题清单。
+- **结果**：汇总在 `target/compat/logs/summary.txt`，每台每层的完整输出在同一目录（`test-in-端口.log`、`test-probe.log`、`test-net-core-端口.log`、`test-ctrlc.log` 等）。
 - **网络**：容器里下载软件包要走代理时设 `COMPAT_PROXY=http://地址:端口`（2026-12-09 没设）。Debian、Ubuntu 的软件源和 Docker Hub 偶尔报 502 或连接中断，脚本里下载软件包、拉镜像失败都会重试几次。

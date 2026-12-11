@@ -9,8 +9,21 @@ version = "0.1.0"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-# 加密后端统一用 ring：aws-lc-rs 编不出 WASM
-russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
+# 加密后端统一用 ring：aws-lc-rs 编不出 WASM。
+# 0.66 起算法拆成了单独的特性，这里只开默认协商列表（negotiation.rs 的 Preferred::DEFAULT）用到的，
+# 外加带口令的私钥（key-encryption）。默认列表之外的旧算法（SHA-1、CBC、3DES、DSA）都没开，
+# 见 docs/handbook/compatibility.md「SSH 算法」。
+russh = { version = "0.66", default-features = false, features = [
+  "ring",
+  "flate2",
+  "rsa",
+  "key-ecdsa",
+  "key-encryption",
+  "kex-dh",
+  "kex-mlkem",
+  "cipher-aes-ctr",
+  "cipher-aes-gcm",
+] }
 tokio = { version = "1", default-features = false }
 thiserror = "2"
 log = "0.4"

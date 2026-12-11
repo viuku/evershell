@@ -15,6 +15,7 @@ pub mod monitor;
 mod net;
 pub mod remote_cmd;
 pub mod sftp;
+mod server_id;
 mod text;
 
 use std::borrow::Cow;
@@ -83,12 +84,19 @@ pub enum Error {
 }
 
 /// 认证没通过时，具体是哪一项不对
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthFailure {
     #[error("用户名或密码不正确")]
     Password,
     #[error("服务器不接受该私钥，或用户名不正确")]
     Key,
+    /// 服务器自报的版本不认这种私钥（老 Dropbear 不认 Ed25519 这类）。`server` 如「Dropbear 2019.78」，
+    /// `instead` 如「RSA 或 ECDSA」
+    #[error("服务器（{server}）不支持 {key} 私钥，请改用 {instead} 私钥")]
+    KeyType { key: &'static str, server: String, instead: &'static str },
+    /// 私钥被拒，服务器的软件认不出来，可能是它不认这种私钥（网络设备、嵌入式系统上常见）
+    #[error("服务器不接受该私钥，或用户名不正确。部分旧服务器不支持 {key} 私钥，如确认私钥已添加到服务器，请改用 {instead} 私钥")]
+    KeyTypeMaybe { key: &'static str, instead: &'static str },
     /// 没给密码（不带密码试过了），服务器要密码。界面只在这一种时弹框要密码
     /// （packages/ui/src/core/connect.ts 的 needsPassword），改文字要一起改
     #[error("服务器要求输入密码")]
@@ -267,6 +275,8 @@ struct Client {
     close_reason: Arc<Mutex<Option<String>>>,
     /// 服务器断开时给的原因（已清理），握手、认证期间断开时附在报错后面
     server_message: Arc<Mutex<Option<String>>>,
+    /// 服务器的 SSH 标识行（如 `SSH-2.0-OpenSSH_7.4`，已清理），第一次密钥交换完成时记下
+    server_id: Arc<Mutex<Option<String>>>,
     dead_after: Option<Duration>,
 }
 
@@ -294,6 +304,19 @@ impl client::Handler for Client {
         log::warn!("服务器指纹没通过校验：{problem}");
         *self.problem.lock().unwrap() = Some(problem);
         Ok(false)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        _names: &russh::Names,
+        session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let mut id = self.server_id.lock().unwrap();
+        if id.is_none() {
+            *id = Some(text::untrusted(&String::from_utf8_lossy(session.remote_sshid()), 200));
+        }
+        Ok(())
     }
 
     async fn disconnected(
@@ -438,12 +461,14 @@ impl Connection {
         let fingerprint = Arc::new(Mutex::new(None));
         let close_reason = Arc::new(Mutex::new(None));
         let server_message = Arc::new(Mutex::new(None));
+        let server_id = Arc::new(Mutex::new(None));
         let client = Client {
             host_key: cfg.host_key.clone(),
             problem: problem.clone(),
             fingerprint: fingerprint.clone(),
             close_reason: close_reason.clone(),
             server_message: server_message.clone(),
+            server_id: server_id.clone(),
             dead_after: cfg.dead_after(),
         };
         let server_said = || server_message.lock().unwrap().take();
@@ -473,7 +498,8 @@ impl Connection {
                 }));
             }
         };
-        if let Err(e) = auth::authenticate(&mut handle, user, &auth, cfg).await {
+        let server = server_id.lock().unwrap().as_deref().and_then(server_id::Software::parse);
+        if let Err(e) = auth::authenticate(&mut handle, user, &auth, cfg, server).await {
             return Err(match dropped(&e) {
                 Some(how) => step_error(Stage::Auth, how, server_said()),
                 None => e,
