@@ -7,9 +7,11 @@ import {
   cancelAllTransfers,
   cancelTransfer,
   clearFinishedTransfers,
+  copyRouteLines,
   isActive,
   renamedNote,
   savedTip,
+  transferSummary,
   transfersStore,
   type TransferItem,
 } from '../../core/transfers-store';
@@ -42,19 +44,6 @@ function statusText(t: TransferItem): string {
   const pct = t.total > 0 ? Math.floor((t.done / t.total) * 100) : 0;
   const eta = t.speed > 0 ? formatEta((t.total - t.done) / t.speed) : '';
   return [`${pct}%`, t.speed > 0 ? formatRate(t.speed) : '', eta].filter(Boolean).join(' · ');
-}
-
-/** 按钮上的字：还没传完的（正在传、排队中）数量和总进度；都传完了只写“传输”，有失败的带上 */
-function summary(list: readonly TransferItem[]): { label: string; pct: number | null; failed: number } {
-  const active = list.filter(isActive);
-  const failed = list.filter((t) => t.status === 'error').length;
-  if (active.length === 0) return { label: failed > 0 ? `传输 · ${failed} 个失败` : '传输', pct: null, failed };
-  const done = active.reduce((n, t) => n + t.done, 0);
-  const total = active.reduce((n, t) => n + t.total, 0);
-  const pct = total > 0 ? Math.floor((done / total) * 100) : 0;
-  const ups = active.filter((t) => t.dir === 'up').length;
-  const verb = ups === active.length ? '上传' : ups === 0 ? '下载' : '传输';
-  return { label: `${verb} ${active.length} 个 · ${pct}%`, pct, failed };
 }
 
 function errorText(err: unknown): string {
@@ -119,7 +108,7 @@ export function TransfersButton({ reveal }: Props) {
   }, []);
 
   if (list.length === 0) return null;
-  const s = summary(list);
+  const s = transferSummary(list);
   const finished = list.some((t) => !isActive(t));
   const cancellable = list.some(canCancel);
 
@@ -188,9 +177,14 @@ const TransferRow = memo(function TransferRow({ t, onReveal }: { t: TransferItem
   const status = statusText(t);
   const revealPath = t.status === 'done' && t.dir === 'down' ? t.revealPath : null;
   const fill = t.status === 'error' ? ' xfer__fill--error' : t.status === 'cancelled' ? ' xfer__fill--off' : '';
+  // 服务器之间复制：来源、目标各占一行（远程桌面设计稿第 8 块）
+  const copyLines = t.dir === 'copy' && !saved ? copyRouteLines(t.route) : null;
+  const tall = !!note || !!copyLines?.[1];
   return (
-    <div className={`grid-row xfer__cols xfer__row${note ? ' xfer__row--tall' : ''}`}>
-      <span className={t.dir === 'up' ? 'xfer__up' : 'xfer__down'}>{t.dir === 'up' ? '↑' : '↓'}</span>
+    <div className={`grid-row xfer__cols xfer__row${tall ? ' xfer__row--tall' : ''}`}>
+      <span className={`xfer__${t.dir}`} aria-label={t.dir === 'up' ? '上传' : t.dir === 'down' ? '下载' : '服务器之间复制'}>
+        {t.dir === 'up' ? '↑' : t.dir === 'down' ? '↓' : '→'}
+      </span>
       <span className="ellipsis" data-tip={t.name}>
         {t.name}
       </span>
@@ -206,6 +200,11 @@ const TransferRow = memo(function TransferRow({ t, onReveal }: { t: TransferItem
             {note && <span className="xfer__saved-comma">，</span>}
           </span>
           {note && <span className="ellipsis xfer__renamed">{note}</span>}
+        </span>
+      ) : copyLines?.[1] ? (
+        <span className="mono muted xfer__route xfer__route--two" data-tip={t.route}>
+          <span className="ellipsis">{copyLines[0]}</span>
+          <span className="ellipsis">{copyLines[1]}</span>
         </span>
       ) : (
         <span className="mono muted ellipsis xfer__route" data-tip={t.route}>

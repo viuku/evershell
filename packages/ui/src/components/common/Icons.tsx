@@ -360,3 +360,19 @@ export const LockIcon = (p: P) => (
     <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
   </Svg>
 );
+
+/** 并排显示：左右两块（docs/specs/split-view.md） */
+export const SplitIcon = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="5" width="8" height="14" rx="2" />
+    <rect x="13" y="5" width="8" height="14" rx="2" />
+  </Svg>
+);
+
+/** 历史命令：时钟 */
+export const HistoryIcon = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 7.5V12l3 2" />
+  </Svg>
+);

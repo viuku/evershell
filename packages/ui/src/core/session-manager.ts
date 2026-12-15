@@ -119,6 +119,23 @@ export interface WorkspaceSnapshot {
   activeId: string | null;
   /** 键是会话 id。会话开着信息页时才有组，最后一个信息页关掉组就散了 */
   groups: Readonly<Record<string, TabGroup>>;
+  /**
+   * 并排显示的标签（docs/specs/split-view.md），只在内存里。right 在 tabs 里总是紧跟着 left。
+   * SessionManager 每次通知前填好；没有并排、或别处拼的快照（测试、会话总表）可以不给
+   */
+  pairs?: readonly TabPair[];
+}
+
+/** 左右并排的两个 SSH 会话标签（标签 id）；ratio 是左边那块占的宽度比例 */
+export interface TabPair {
+  left: string;
+  right: string;
+  ratio: number;
+}
+
+/** 能并排的标签：SSH 会话标签（含 AI 标签页）。信息页、新标签页、远程桌面不行 */
+export function pairableTab(t: TabInfo | null | undefined): t is TabInfo & { session: SessionInfo } {
+  return !!t && !!t.session && !t.info && t.session.kind !== 'rdp';
 }
 
 /** 系统信息页要的那份不怎么变的信息，打开时取一次，重连后重取 */
@@ -312,6 +329,8 @@ export class SessionManager {
   private readonly rdps = new Map<string, { info: SessionInfo; ctl: RdpController }>();
   private readonly listeners = new Set<() => void>();
   private snapshot: WorkspaceSnapshot = { tabs: [], activeId: null, groups: {} };
+  /** 并排的标签，emit 时整理好放进快照（normalizePairs） */
+  private pairList: readonly TabPair[] = [];
   private seq = 0;
   private look: TerminalLook;
   /** 服务器指纹记录，连接前读出来交给后端校验 */
@@ -631,6 +650,11 @@ export class SessionManager {
   toggleGroup(sessionId: string): void {
     const group = this.snapshot.groups[sessionId];
     if (!group) return;
+    // 收起组就是把这个会话收起来，它在并排里的话先取消并排，标签顺序先还原成各组连在一起，再找附近的标签
+    if (!group.collapsed && this.pairOf(sessionId)) {
+      this.pairList = this.pairList.filter((p) => p.left !== sessionId && p.right !== sessionId);
+      this.normalizePairs();
+    }
     const groups = { ...this.snapshot.groups, [sessionId]: { ...group, collapsed: !group.collapsed } };
     if (group.collapsed) {
       this.snapshot = { ...this.snapshot, groups };
@@ -713,7 +737,12 @@ export class SessionManager {
     const sid = closing.session?.id;
     if (sid && !tabs.some((t) => t.info && t.session?.id === sid)) delete groups[sid];
     let activeId = this.snapshot.activeId;
-    if (!tabs.some((t) => t.id === activeId)) activeId = pickNear(tabs, groups, index)?.id ?? null;
+    if (!tabs.some((t) => t.id === activeId)) {
+      // 并排中当前那块被拿掉（关掉、移到新窗口）：另一块占满
+      const p = this.pairOf(id);
+      const partner = p ? (p.left === id ? p.right : p.left) : null;
+      activeId = partner && activeId === id && tabs.some((t) => t.id === partner) ? partner : (pickNear(tabs, groups, index)?.id ?? null);
+    }
     const target = tabs.find((t) => t.id === activeId);
     const targetSid = target?.session?.id;
     this.snapshot = { tabs, activeId, groups: targetSid ? withExpanded(groups, targetSid) : groups };
@@ -733,8 +762,9 @@ export class SessionManager {
       entry.started = true;
       void this.connect(entry);
     }
-    // 密码框之类的模态窗开着时不抢焦点，不然输入的密码会打进这个终端；模态窗关掉后由 focusActive 还回来
-    if (!hasOpenModal()) entry.term.focus();
+    // 密码框之类的模态窗开着时不抢焦点，不然输入的密码会打进这个终端；模态窗关掉后由 focusActive 还回来。
+    // 并排时两块一起挂上，只有当前那块拿焦点，不然键盘输入会进另一台服务器（docs/specs/split-view.md）
+    if (!hasOpenModal() && this.snapshot.activeId === id) entry.term.focus();
   }
 
   detach(id: string): void {
@@ -1655,7 +1685,45 @@ export class SessionManager {
   }
 
   private emit(): void {
+    this.normalizePairs();
     for (const listener of this.listeners) listener();
+  }
+
+  /**
+   * 整理并排：标签没了、变成不能并排的、一个标签出现在两对里的，那一对作废。然后按组排好标签顺序：
+   * 每个会话标签后面紧跟它的信息页；并排的一对是「左、右、左的信息页、右的信息页」连成一块。
+   * 所以右边那个总是紧跟着左边（左边会话后面插了信息页、复制会话插了新标签都会挪好），取消并排后两个组也各自连回一起。
+   * 结果放进快照的 pairs；顺序没变时 tabs 还是原来那个数组
+   */
+  private normalizePairs(): void {
+    const before = this.snapshot.tabs;
+    const byId = new Map(before.map((t) => [t.id, t]));
+    const used = new Set<string>();
+    const pairs = this.pairList.filter((p) => {
+      const ok = p.left !== p.right && pairableTab(byId.get(p.left)) && pairableTab(byId.get(p.right)) && !used.has(p.left) && !used.has(p.right);
+      if (ok) used.add(p.left).add(p.right);
+      return ok;
+    });
+    const rightOf = new Map(pairs.map((p) => [p.left, p.right]));
+    const rights = new Set(pairs.map((p) => p.right));
+    // 会话 id → 它的信息页（按现在的先后）；会话标签已经不在的信息页照原位置放
+    const heads = new Set(before.filter((t) => t.session && !t.info).map((t) => t.session!.id));
+    const infos = new Map<string, TabInfo[]>();
+    for (const t of before) {
+      if (t.info && t.session && heads.has(t.session.id)) infos.set(t.session.id, [...(infos.get(t.session.id) ?? []), t]);
+    }
+    const tabs: TabInfo[] = [];
+    for (const t of before) {
+      if ((t.info && t.session && heads.has(t.session.id)) || rights.has(t.id)) continue;
+      tabs.push(t);
+      const right = byId.get(rightOf.get(t.id) ?? '');
+      if (right) tabs.push(right);
+      if (t.session && !t.info) tabs.push(...(infos.get(t.session.id) ?? []));
+      if (right?.session) tabs.push(...(infos.get(right.session.id) ?? []));
+    }
+    const same = tabs.length === before.length && tabs.every((t, i) => t === before[i]);
+    this.pairList = pairs;
+    this.snapshot = { ...this.snapshot, tabs: same ? before : tabs, pairs };
   }
 
   /**
@@ -1681,6 +1749,68 @@ export class SessionManager {
     }
     return id;
   }
+
+  // ---------- 并排（docs/specs/split-view.md） ----------
+
+  /** 标签所在的那一对；不在并排里为 null */
+  pairOf(tabId: string): TabPair | null {
+    return this.pairList.find((p) => p.left === tabId || p.right === tabId) ?? null;
+  }
+
+  /**
+   * 把 right 放到 left 右边并排：right 挪到 left 后面，right 的信息页跟到 left 的会话（含信息页）后面，两边的组展开。
+   * 两个都得是能并排的标签（pairableTab）、不是同一个、都不在别的并排里，否则不做、返回 false。选中的标签不变
+   */
+  pair(left: string, right: string, ratio = 0.5): boolean {
+    const tabs = this.snapshot.tabs;
+    const l = tabs.find((t) => t.id === left);
+    const r = tabs.find((t) => t.id === right);
+    if (left === right || !pairableTab(l) || !pairableTab(r) || this.pairOf(left) || this.pairOf(right)) return false;
+    const lsid = l.session.id;
+    const rsid = r.session.id;
+    const rInfos = tabs.filter((t) => t.info && t.session?.id === rsid);
+    let next = tabs.filter((t) => t.id !== right && !(t.info && t.session?.id === rsid));
+    const li = next.findIndex((t) => t.id === left) + 1;
+    next = [...next.slice(0, li), r, ...next.slice(li)];
+    let last = -1;
+    next.forEach((t, i) => {
+      if (t.session?.id === lsid || t.id === right) last = i;
+    });
+    next = [...next.slice(0, last + 1), ...rInfos, ...next.slice(last + 1)];
+    this.pairList = [...this.pairList, { left, right, ratio: clampRatio(ratio) }];
+    this.snapshot = { ...this.snapshot, tabs: next, groups: withExpanded(withExpanded(this.snapshot.groups, lsid), rsid) };
+    this.emit();
+    return true;
+  }
+
+  /** 取消标签所在的并排；两个标签都还在，挨着放，选中的不变 */
+  unpair(tabId: string): void {
+    if (!this.pairOf(tabId)) return;
+    this.pairList = this.pairList.filter((p) => p.left !== tabId && p.right !== tabId);
+    this.emit();
+  }
+
+  /** 交换左右位置，两块的宽度跟着换 */
+  swapPair(tabId: string): void {
+    const p = this.pairOf(tabId);
+    if (!p) return;
+    this.pairList = this.pairList.map((x) => (x === p ? { left: p.right, right: p.left, ratio: clampRatio(1 - p.ratio) } : x));
+    this.emit();
+  }
+
+  /** 拖分隔线：左边那块占的比例（每块最少多宽由界面按窗口宽度算好再给） */
+  setPairRatio(tabId: string, ratio: number): void {
+    const p = this.pairOf(tabId);
+    const next = clampRatio(ratio);
+    if (!p || p.ratio === next) return;
+    this.pairList = this.pairList.map((x) => (x === p ? { ...p, ratio: next } : x));
+    this.emit();
+  }
+}
+
+/** 并排时左边那块的比例，限在 5%～95%（界面再按每块最少 300 像素收紧） */
+function clampRatio(ratio: number): number {
+  return Number.isFinite(ratio) ? Math.min(0.95, Math.max(0.05, ratio)) : 0.5;
 }
 
 /** 挑一个别的组没在用的颜色；都用上了就轮着来 */

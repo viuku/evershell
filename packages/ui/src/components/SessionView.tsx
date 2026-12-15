@@ -24,6 +24,8 @@ interface Props {
   onOpenFind(): void;
   onReconnect(): void;
   onEditConnection: (() => void) | null;
+  /** 命令栏的「并排显示」按钮（docs/specs/split-view.md）；小窗不给 */
+  split?: { paired: boolean; onOpen(anchor: DOMRect): void };
 }
 
 /** 一个会话标签的内容：终端 + 搜索框 + 命令栏（含外观浮层）+ 底栏 */
@@ -62,6 +64,7 @@ export function SessionView(props: Props) {
           onEditConnection={props.onEditConnection}
           bottomOpen={bottomOpen}
           onToggleBottom={() => bottomPanelOpen.set((open) => !open)}
+          split={props.split ? { id: session.id, ...props.split } : undefined}
         />
         {lookOpen && <AppearancePanel scheme={scheme} onClose={onToggleLook} listFonts={props.backend.listFonts?.bind(props.backend)} />}
       </section>

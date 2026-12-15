@@ -38,6 +38,9 @@ export const MENU_IDS = [
   'type-clipboard',
   'move-out',
   'put-back',
+  'split',
+  'split-swap',
+  'split-off',
   'prev-tab',
   'next-tab',
   'changelog',
@@ -72,6 +75,8 @@ export interface MenuContext {
   backupAvailable: boolean;
   /** 选中会话的连接还在连接管理器里（没删除），可以编辑 */
   editable: boolean;
+  /** 选中的标签正在并排（docs/specs/split-view.md）；不给当作没有 */
+  paired?: boolean;
 }
 
 export function menuIsId(id: string): id is MenuId {
@@ -127,6 +132,10 @@ export function menuState(ctx: MenuContext): Record<MenuId, MenuItemState> {
     // 不能移的情况（正在连接、有传输）单击后弹框说明原因，不置灰
     'move-out': on(main && ctx.hasWindows && !!s),
     'put-back': on(!main && !!s),
+    // 并排（docs/specs/split-view.md）：只在主窗口、只对 SSH 会话标签；没并排时能打开列表，并排时能交换、取消
+    split: on(main && !!ssh && !ctx.paired),
+    'split-swap': on(main && !!ssh && !!ctx.paired),
+    'split-off': on(main && !!ssh && !!ctx.paired),
     'prev-tab': on(main),
     'next-tab': on(main),
     changelog: on(true),

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { commandBarText, commandBoxMaxHeight } from '../../core/command-bar';
 import { clearHistory, historyItems, historyStore, historyText } from '../../core/history-store';
 import { isImeKey, shiftEnterLabel, shortcutLabel } from '../../core/platform';
 import type { SessionStatus } from '../../core/session-manager';
 import { useStore } from '../../core/store';
 import { useDialogs } from '../common/Dialogs';
-import { BoltIcon, DownIcon, GearIcon, PaletteIcon, SearchIcon, UpIcon } from '../common/Icons';
-import { Dropdown } from '../common/Menu';
+import { BoltIcon, DownIcon, GearIcon, HistoryIcon, MoreIcon, PaletteIcon, SearchIcon, SplitIcon, UpIcon } from '../common/Icons';
+import { Dropdown, type MenuItem } from '../common/Menu';
 import { HistoryMenu } from './HistoryMenu';
 
 interface Props {
@@ -26,6 +26,11 @@ interface Props {
   onEditConnection: (() => void) | null;
   bottomOpen: boolean;
   onToggleBottom(): void;
+  /**
+   * 「并排显示」按钮（docs/specs/split-view.md）：id 是这个会话标签，paired 是它正在并排，onOpen 在按钮旁打开并排列表。
+   * 不给（小窗）时没有这个按钮
+   */
+  split?: { id: string; paired: boolean; onOpen(anchor: DOMRect): void };
 }
 
 const BOLT_TITLES: Record<SessionStatus, string> = {
@@ -49,6 +54,8 @@ export function CommandBar(props: Props) {
   const history = useStore(historyStore);
   const historyList = useMemo(() => historyItems(history), [history]);
   const dialogs = useDialogs();
+  // 并排时一个窗口里有两个命令栏，输入框的 id 不能写死
+  const inputId = useId();
 
   useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
 
@@ -123,9 +130,10 @@ export function CommandBar(props: Props) {
 
   return (
     <div className="cmdbar">
-      <button type="button" className="btn" onClick={onToggleLook} aria-expanded={lookOpen} title="终端外观">
+      {/* 并排后这一块窄时只显示图标（styles/terminal.css 的容器查询），名字靠 title */}
+      <button type="button" className="btn cmdbar__iconable" onClick={onToggleLook} aria-expanded={lookOpen} title="终端外观">
         <PaletteIcon size={13} />
-        外观
+        <span className="cmdbar__label">外观</span>
       </button>
       <Dropdown
         direction="up"
@@ -147,16 +155,17 @@ export function CommandBar(props: Props) {
           />
         )}
         trigger={(p) => (
-          <button type="button" className="btn" {...p}>
-            历史 ▾
+          <button type="button" className="btn cmdbar__iconable" title="历史命令" {...p}>
+            <HistoryIcon size={13} className="cmdbar__narrow-icon" />
+            <span className="cmdbar__label">历史 ▾</span>
           </button>
         )}
       />
-      <label htmlFor="cmdbox" className="sr-only">
+      <label htmlFor={inputId} className="sr-only">
         命令
       </label>
       <textarea
-        id="cmdbox"
+        id={inputId}
         ref={inputRef}
         rows={1}
         className="field cmdbar__input mono"
@@ -184,9 +193,23 @@ export function CommandBar(props: Props) {
   );
 }
 
-/** 右边四个图标按钮，顺序照 FinalShell */
-function CommandBarTools({ status, onToggleConnection, findOpen, onToggleFind, onEditConnection, bottomOpen, onToggleBottom }: Props) {
+/**
+ * 右边的图标按钮，顺序照 FinalShell；并排时多一个「并排显示」。并排后这一块很窄时，这几个收进「⋯」菜单，一项不少
+ */
+function CommandBarTools({ status, onToggleConnection, findOpen, onToggleFind, onEditConnection, bottomOpen, onToggleBottom, split }: Props) {
   const busy = status === 'connecting';
+  const openSplit = (el: Element | null) => {
+    if (split && el) split.onOpen(el.getBoundingClientRect());
+  };
+  const more: MenuItem[] = [
+    { label: status === 'connected' ? '断开连接' : '重新连接', disabled: busy, onSelect: onToggleConnection },
+    { label: findOpen ? '关闭搜索' : '搜索…', hint: shortcutLabel('f'), onSelect: onToggleFind },
+    ...(split
+      ? [{ label: '并排显示…', onSelect: () => openSplit(document.querySelector(`[data-more-for="${split.id}"]`)) } as MenuItem]
+      : []),
+    { label: '连接设置', disabled: !onEditConnection, onSelect: () => onEditConnection?.() },
+    { label: bottomOpen ? '隐藏底栏' : '显示底栏', onSelect: onToggleBottom },
+  ];
   return (
     <div className="cmdbar__tools">
       <span className="cmdbar__sep" aria-hidden="true" />
@@ -211,6 +234,20 @@ function CommandBarTools({ status, onToggleConnection, findOpen, onToggleFind, o
       >
         <SearchIcon size={14} />
       </button>
+      {split && (
+        <button
+          type="button"
+          className={`cmdbar__tool${split.paired ? ' cmdbar__tool--on' : ''}`}
+          aria-label="并排显示"
+          aria-pressed={split.paired}
+          aria-haspopup="menu"
+          title="并排显示"
+          data-split-btn={split.id}
+          onClick={(e) => openSplit(e.currentTarget)}
+        >
+          <SplitIcon size={14} />
+        </button>
+      )}
       <button
         type="button"
         className="cmdbar__tool"
@@ -231,6 +268,17 @@ function CommandBarTools({ status, onToggleConnection, findOpen, onToggleFind, o
       >
         {bottomOpen ? <DownIcon size={14} /> : <UpIcon size={14} />}
       </button>
+      <Dropdown
+        direction="up"
+        align="right"
+        ariaLabel="更多操作"
+        items={more}
+        trigger={(p) => (
+          <button type="button" className="cmdbar__tool cmdbar__more" aria-label="更多操作" title="更多操作" data-more-for={split?.id} {...p}>
+            <MoreIcon size={14} />
+          </button>
+        )}
+      />
     </div>
   );
 }

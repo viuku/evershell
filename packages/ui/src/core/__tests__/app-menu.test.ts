@@ -191,12 +191,22 @@ describe('主窗口的菜单状态', () => {
       'duplicate',
       'edit-connection',
       'move-out',
+      'split',
       'prev-tab',
       'next-tab',
       'changelog',
       'report',
     ]);
     expect(s.close).toEqual({ enabled: true, label: '关闭标签' });
+  });
+
+  it('并排（docs/specs/split-view.md）：没并排时只有「并排显示…」，并排时只有交换、取消；远程桌面、信息页、小窗里三项都不可用', () => {
+    const pick = (s: ReturnType<typeof menuState>) => [s.split.enabled, s['split-swap'].enabled, s['split-off'].enabled];
+    expect(pick(menuState(main()))).toEqual([true, false, false]);
+    expect(pick(menuState(main({ paired: true })))).toEqual([false, true, true]);
+    expect(pick(menuState(main({ tab: tabOf(rdp()) })))).toEqual([false, false, false]);
+    expect(pick(menuState(main({ tab: { id: 'i1', session: info(), info: 'procs' } })))).toEqual([false, false, false]);
+    expect(pick(menuState(ctx({ paired: true })))).toEqual([false, false, false]);
   });
 
   it('选中远程桌面标签：没有搜索、清空、文件区、终端外观、复制会话；连上后 Ctrl+Alt+Del、输入剪贴板文字可用', () => {

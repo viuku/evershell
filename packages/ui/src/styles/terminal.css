@@ -437,3 +437,42 @@
 .look__preview {
   height: 44px;
 }
+
+/* ---------- 命令栏在窄的一块里（并排，docs/specs/split-view.md）----------
+   容器是 .split__pane（app.css）。不到约 460 像素：「外观」「历史」只显示图标；不到约 380 像素：右边几个图标按钮收进「⋯」 */
+.cmdbar__narrow-icon {
+  display: none;
+}
+
+.cmdbar__tools > .dropdown {
+  display: none;
+}
+
+@container (max-width: 460px) {
+  .cmdbar .cmdbar__iconable {
+    padding: 0 6px;
+  }
+
+  .cmdbar .cmdbar__label {
+    display: none;
+  }
+
+  .cmdbar .cmdbar__narrow-icon {
+    display: inline-block;
+  }
+}
+
+@container (max-width: 380px) {
+  .cmdbar__tools > .cmdbar__tool {
+    display: none;
+  }
+
+  .cmdbar__tools > .dropdown {
+    display: block;
+  }
+}
+
+/* 并排的一块里输入框不要求 240 像素，让出地方给右边的按钮，整条命令栏排在一行里 */
+.split__pane .field.cmdbar__input {
+  flex-basis: 60px;
+}

@@ -135,6 +135,28 @@ describe('终端标签、新标签页的右键菜单照旧', () => {
   });
 });
 
+describe('并排（docs/specs/split-view.md）', () => {
+  it('终端标签最前面一组：没并排时「并排显示…」；能直接和选中的标签并排时写明和谁；并排时交换、取消', () => {
+    const a = tab(session('a'));
+    expect(labels(tabMenu(a, [a], { ...opts, split: { paired: false, withName: null } })).slice(0, 3)).toEqual(['并排显示…', '-', '复制会话']);
+    const withWeb = tabMenu(a, [a], { ...opts, split: { paired: false, withName: 'web-1' } });
+    expect(labels(withWeb).slice(0, 2)).toEqual(['与「web-1」并排显示', '-']);
+    expect(item(withWeb, '与「web-1」并排显示').action).toBe('splitWith');
+    const paired = tabMenu(a, [a], { ...opts, split: { paired: true, withName: null } });
+    expect(labels(paired).slice(0, 4)).toEqual(['交换左右位置', '取消并排', '-', '复制会话']);
+    expect([item(paired, '交换左右位置').action, item(paired, '取消并排').action]).toEqual(['splitSwap', 'splitOff']);
+  });
+
+  it('远程桌面标签、信息页、新标签页没有并排的一组；不给 split 时终端标签也没有', () => {
+    const split = { paired: false, withName: null };
+    const has = (entries: TabMenuEntry[]) => labels(entries).some((l) => l.includes('并排'));
+    expect(has(tabMenu(tab(rdp('w')), [], { ...opts, split }))).toBe(false);
+    expect(has(tabMenu({ id: 'i', session: session('a'), info: 'procs' }, [], { ...opts, split }))).toBe(false);
+    expect(has(tabMenu(tab(null), [], { ...opts, split }))).toBe(false);
+    expect(has(tabMenu(tab(session('a')), [], opts))).toBe(false);
+  });
+});
+
 describe('移到新窗口（docs/specs/tab-windows.md）', () => {
   const move = { ...opts, moveOut: true };
 

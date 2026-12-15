@@ -1,4 +1,4 @@
-import type { TabGroup, TabInfo } from './session-manager';
+import type { TabGroup, TabInfo, TabPair } from './session-manager';
 
 // 标签栏上的顺序：快捷键切标签、右键菜单一次关掉多个标签时用。
 // 顺序就是 WorkspaceSnapshot.tabs 的顺序；收起的组只露出名字块，组里的标签看不见。
@@ -45,11 +45,13 @@ export function relativeTab(tabs: readonly TabInfo[], groups: Groups, activeId: 
 
 /**
  * 小窗拖回标签栏时能插进去的位置，从左到右，每个位置给出「插在哪个标签前面」，最后一个是 null（末尾）。
- * 只取组的边界：会话标签和它的信息页是一组，不插进组里面。和 types.ts 的 DropZone.slots 一一对应
+ * 只取组的边界：会话标签和它的信息页是一组，不插进组里面；并排的两个之间也不插（docs/specs/split-view.md）。
+ * 和 types.ts 的 DropZone.slots 一一对应
  */
-export function dropTargets(tabs: readonly TabInfo[], groups: Groups): (string | null)[] {
+export function dropTargets(tabs: readonly TabInfo[], groups: Groups, pairs: readonly TabPair[] = []): (string | null)[] {
   const inGroup = (t: TabInfo) => !!t.info && !!t.session && !!groups[t.session.id];
-  return [...tabs.filter((t) => !inGroup(t)).map((t) => t.id), null];
+  const rightOfPair = (t: TabInfo) => pairs.some((p) => p.right === t.id);
+  return [...tabs.filter((t) => !inGroup(t) && !rightOfPair(t)).map((t) => t.id), null];
 }
 
 export type CloseScope = 'others' | 'right';

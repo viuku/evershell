@@ -978,8 +978,9 @@ describe('跨服务器复制（docs/specs/tab-windows.md）', () => {
 
     const cancel = answer('cancel');
     await db.files.copyFromSession(payload, '/home/me', cancel.ask);
+    // 写明从哪台复制到哪台（远程桌面设计稿第 9 块方案 A）
     expect(cancel.asked).toEqual([
-      '「me」中已有 2 个同名项目：a.txt、logs。覆盖后，原有的同名项目将被替换且无法恢复。选择「跳过」将只复制其余 1 项。',
+      '从 web-01 复制到 db-02 的「/home/me」时，目标中已存在 2 个同名项目：a.txt、logs。覆盖时同名文件夹将合并，其中的同名文件将被替换且无法恢复。选择「跳过」将只复制其余 1 项。',
     ]);
     expect(db.fake.copies).toEqual([]);
     expect(transfersStore.get()).toEqual([]);
