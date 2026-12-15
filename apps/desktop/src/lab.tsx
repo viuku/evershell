@@ -197,6 +197,21 @@ function Bench() {
     return () => window.removeEventListener('resize', report);
   }, []);
 
+  // 网页左上角的屏幕坐标只有网页自己量得准（有标题栏时系统把网页内容往下让出标题栏），指针一动就报给 Rust（lab_origin）
+  useEffect(() => {
+    let last = '';
+    const onMove = (e: PointerEvent) => {
+      const x = e.screenX - e.clientX;
+      const y = e.screenY - e.clientY;
+      const key = `${Math.round(x)},${Math.round(y)}`;
+      if (key === last) return;
+      last = key;
+      void invoke('lab_origin', { x, y });
+    };
+    window.addEventListener('pointermove', onMove);
+    return () => window.removeEventListener('pointermove', onMove);
+  }, []);
+
   useEffect(() => {
     void invoke<{ logPath: string }>('lab_info').then((i) => setLogPath(i.logPath));
   }, []);

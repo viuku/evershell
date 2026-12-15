@@ -195,6 +195,8 @@ pub fn run() {
             #[cfg(all(debug_assertions, target_os = "macos"))]
             lab::lab_zone,
             #[cfg(all(debug_assertions, target_os = "macos"))]
+            lab::lab_origin,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
             lab::lab_log,
             #[cfg(all(debug_assertions, target_os = "macos"))]
             lab::lab_coord,

@@ -63,6 +63,9 @@ pub struct Lab {
     probe: Mutex<Option<String>>,
     /// 假标签栏在实验窗口网页里的位置（CSS 像素，相对网页左上角）
     zone: Mutex<Option<Zone>>,
+    /// 网页左上角（CSS 的 0,0）离窗口外框左上角多远（点），网页用指针事件的 screenX - clientX 量出来报上来。
+    /// 有标题栏的窗口上，网页视图本身从外框顶边开始，系统再把网页内容往下让出标题栏，这个只有网页自己量得准
+    inset: Mutex<Option<(f64, f64)>>,
     /// 最近开始的一次实验。线程各自拿着自己那次的 Arc，结束时自己收尾
     run: Mutex<Option<Arc<Run>>>,
     /// 最近一次按下色块时，网页给的指针坐标和 Rust 从 NSEvent 读到的差多少点（这时指针没动，差的就是坐标换算的误差）
@@ -462,6 +465,30 @@ fn pointer(screen_h: f64) -> ((f64, f64), bool) {
 }
 
 /// 主屏（带菜单栏那块）的高度，单位点。不在主线程上调会等主线程，实验线程里别调
+fn find_webview(view: &objc2_app_kit::NSView) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+    for sub in view.subviews().iter() {
+        if sub.class().name().to_string_lossy().contains("WebView") {
+            return Some(sub);
+        }
+        if let Some(found) = find_webview(&sub) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 窗口里网页视图（WKWebView）左上角的屏幕坐标（点，左上角为原点，和 NSEvent 换算后的指针坐标同一套）。在主线程上调
+fn webview_origin(w: &WebviewWindow, screen_h: f64) -> Option<(f64, f64)> {
+    let ptr = w.ns_window().ok()?;
+    // SAFETY: 在主线程上；ns_window 是这个窗口还活着的 NSWindow
+    let ns: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+    let content = ns.contentView()?;
+    // 网页视图不一定是 contentView 的直接子视图（wry 可能还套一层），一层层往下找类名带 WebView 的
+    let web = find_webview(&content)?;
+    let r = ns.convertRectToScreen(web.convertRect_toView(web.bounds(), None));
+    Some((r.origin.x, screen_h - (r.origin.y + r.size.height)))
+}
+
 fn screen_height(app: &AppHandle) -> f64 {
     app.primary_monitor().ok().flatten().map(|m| f64::from(m.size().height) / m.scale_factor()).unwrap_or(0.0)
 }
@@ -646,8 +673,29 @@ pub fn lab_info() -> Info {
 
 /// 实验窗口挂载、改大小时报假标签栏的位置
 #[tauri::command]
-pub fn lab_zone(lab: State<'_, Lab>, zone: Zone) {
+pub fn lab_zone(app: AppHandle, lab: State<'_, Lab>, zone: Zone) {
+    // 同步命令在主线程上跑：顺带记一下窗口外框和网页视图的位置差，确认假标签栏换算用的是网页视图
+    if let Some(w) = app.get_webview_window(LAB) {
+        let s = w.scale_factor().unwrap_or(1.0);
+        let outer = w.outer_position().map(|p| f64::from(p.y) / s).unwrap_or(f64::NAN);
+        if let Some((_, top)) = webview_origin(&w, screen_height(&app)) {
+            lab.write(&format!("假标签栏位置：窗口外框顶边 y = {outer:.1} 点，网页视图顶边 y = {top:.1} 点，假标签栏在网页里 y = {:.1} 点", zone.y));
+        }
+    }
     *lock(&lab.zone) = Some(zone);
+}
+
+/// 网页在指针移动时量出自己左上角的屏幕坐标（screenX - clientX、screenY - clientY）。换成相对外框的偏移存下：窗口挪了也还对
+#[tauri::command]
+pub fn lab_origin(app: AppHandle, lab: State<'_, Lab>, x: f64, y: f64) {
+    let Some(w) = app.get_webview_window(LAB) else { return };
+    let (Ok(s), Ok(o)) = (w.scale_factor(), w.outer_position()) else { return };
+    let inset = (x - f64::from(o.x) / s, y - f64::from(o.y) / s);
+    let mut cur = lock(&lab.inset);
+    if cur.is_none_or(|c| (c.0 - inset.0).abs() > 0.5 || (c.1 - inset.1).abs() > 0.5) {
+        lab.write(&format!("网页左上角离窗口外框：横 {:.1} 点、竖 {:.1} 点（网页自己量的）", inset.0, inset.1));
+        *cur = Some(inset);
+    }
 }
 
 /// 网页自己量的结果（③ 网页这一头）写进日志
@@ -966,10 +1014,17 @@ fn start_drag(app: &AppHandle, lab: &Lab, probe: WebviewWindow, by: &'static str
     let zone = lock(&lab.zone).clone();
     let global = zone.zip(app.get_webview_window(LAB)).and_then(|(z, w)| {
         let s = w.scale_factor().ok()?;
-        let p = w.inner_position().ok()?;
+        // 网页左上角的屏幕坐标。不用 inner_position，也不能只看网页视图的位置：所有者 2026-12-16 试出假标签栏的范围整体高了一个标题栏。
+        // 有标题栏的窗口上网页视图从外框顶边开始，系统再把网页内容往下让出标题栏，只有网页自己量得准（lab_origin）
+        let o = w.outer_position().ok()?;
+        let Some((dx, dy)) = *lock(&lab.inset) else {
+            lab.write("③ 网页还没量过自己的位置（指针没在拖动实验窗口上移动过），这次按没有标题栏算");
+            return Some(GlobalZone { x: f64::from(o.x) / s + z.x, y: f64::from(o.y) / s + z.y, width: z.width, height: z.height, edges: z.edges });
+        };
+        let (left, top) = (f64::from(o.x) / s + dx, f64::from(o.y) / s + dy);
         Some(GlobalZone {
-            x: f64::from(p.x) / s + z.x,
-            y: f64::from(p.y) / s + z.y,
+            x: left + z.x,
+            y: top + z.y,
             width: z.width,
             height: z.height,
             edges: z.edges,
