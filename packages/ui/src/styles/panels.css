@@ -341,6 +341,37 @@
   pointer-events: none;
 }
 
+/* 拖到并排的另一块文件区上（docs/specs/split-view.md，远程桌面设计稿第 7 块）：能放时前面一个绿色加号，
+   不能放时文字变灰、前面一个灰色的禁止标记 */
+.files__drag-ghost--ok,
+.files__drag-ghost--no {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.files__drag-mark {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ok);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.files__drag-ghost--no {
+  color: var(--muted);
+}
+
+.files__drag-ghost--no .files__drag-mark {
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 /* 「移动到…」对话框：路径输入框下面列出文件夹，单击选、双击进去 */
 .move__list {
   height: 156px;
@@ -512,6 +543,18 @@
 
 .xfer__route {
   font-size: 11px;
+}
+
+/* 服务器之间复制：「→」和上传、下载的箭头一个颜色系；路线分两行，来源一行、目标一行 */
+.xfer__copy {
+  color: var(--accent);
+}
+
+.xfer__route--two {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 14px;
 }
 
 /* 下载完的保存位置：「已保存至」固定，路径太长时省略前面（rtl 让省略号落在左边，bdi 让路径本身照常从左往右排） */
@@ -764,4 +807,17 @@
 
 .perm__summary {
   flex: 1 1 auto;
+}
+
+/* 并排后这一块窄时（容器是 .split__pane，docs/specs/split-view.md）：目录树让出宽度，路径框不要求太宽，
+   工具栏的按钮和路径框尽量排在一两行里 */
+@container (max-width: 460px) {
+  .files__tree {
+    flex-basis: 110px;
+  }
+
+  .files__path {
+    flex-basis: 80px;
+    min-width: 60px;
+  }
 }

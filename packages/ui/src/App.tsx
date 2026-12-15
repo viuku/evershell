@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import '@xterm/xterm/css/xterm.css';
 import './styles/base.css';
 import './styles/app.css';
@@ -15,7 +15,7 @@ import './styles/rdp.css';
 import { AiAccessDialog } from './components/ai/AiAccessDialog';
 import { DialogsProvider, useDialogs } from './components/common/Dialogs';
 import { TooltipLayer } from './components/common/Tooltip';
-import type { MenuItem } from './components/common/Menu';
+import { ContextMenu, type ContextMenuState, type MenuItem } from './components/common/Menu';
 import { RemoteEditContext, type RemoteEditApi } from './components/editor/remote-edit-context';
 import { ConnectionManager } from './components/manager/ConnectionManager';
 import { InfoTabView } from './components/monitor/InfoTabView';
@@ -24,6 +24,7 @@ import { EditConnectionDialog, type EditPage } from './components/manager/EditCo
 import { NewTabPage } from './components/newtab/NewTabPage';
 import type { BottomTab } from './components/panels/BottomPanels';
 import { SessionView } from './components/SessionView';
+import { SplitView } from './components/SplitView';
 import { MonitorSidebar } from './components/sidebar/MonitorSidebar';
 import { StatusBar } from './components/StatusBar';
 import { SyncDialog } from './components/sync/SyncDialog';
@@ -50,7 +51,8 @@ import { AiChannelAccess, AiWindowLink } from './core/ai-link';
 import { closeTopModal, hasOpenModal } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
-import { SessionManager, type SessionInfo } from './core/session-manager';
+import { SessionManager, type SessionInfo, type TabPair } from './core/session-manager';
+import { splitMenu, type SplitAction } from './core/split-view';
 import { decodePack, encodePack, mainCloseMessage, MOVE_BLOCK_TEXT } from './core/session-move';
 import { SessionRegistry } from './core/session-registry';
 import { sessionWindowTitle } from './core/session-window';
@@ -72,6 +74,13 @@ import { terminalBgImage } from './core/terminal-appearance';
 import type { SshBackend } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
+/** 没有并排时的 pairs，免得每次画都是新数组 */
+const NO_PAIRS: readonly TabPair[] = [];
+/** 「连接其他服务器…」并排：这么久之内从连接管理器连上的服务器放到右边，过了就当没这回事（桌面端的连接管理器是独立窗口，不知道它什么时候关） */
+const PAIR_PENDING_MS = 2 * 60_000;
+/** 并排列表大约多宽：从命令栏按钮打开时让它的右边和按钮对齐（ContextMenu 再把它挪回窗口里） */
+const SPLIT_MENU_WIDTH = 220;
+
 const FloatingEditor = lazy(() => import('./components/editor/FloatingEditor'));
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -194,8 +203,12 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     if (manager.getSnapshot().tabs.length === 0) manager.openNewTab();
   }, [manager]);
 
-  const { tabs, activeId, groups } = useSyncExternalStore(manager.subscribe, manager.getSnapshot);
+  const { tabs, activeId, groups, pairs = NO_PAIRS } = useSyncExternalStore(manager.subscribe, manager.getSnapshot);
   const active = tabs.find((t) => t.id === activeId) ?? null;
+  /** 选中的标签在并排里（docs/specs/split-view.md）：两块一起显示 */
+  const pair = active && !active.info ? (pairs.find((p) => p.left === active.id || p.right === active.id) ?? null) : null;
+  const pairLeft = pair ? (tabs.find((t) => t.id === pair.left)?.session ?? null) : null;
+  const pairRight = pair ? (tabs.find((t) => t.id === pair.right)?.session ?? null) : null;
   // 信息页也带着所属的会话：状态栏、底部状态条照常显示这台服务器
   const session = active?.session ?? null;
   const monitor = manager.getMonitor(session?.id ?? null);
@@ -223,10 +236,45 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
 
   const [managerOpen, setManagerOpen] = useState(false);
   const [managerImport, setManagerImport] = useState(false);
-  const [lookOpen, setLookOpen] = useState(false);
-  const [bottomTab, setBottomTab] = useState<BottomTab>('files');
+  /** 外观面板开在哪个会话上；关着为 null。切到别的标签时跟过去，并排时留在打开它的那一块 */
+  const [lookFor, setLookFor] = useState<string | null>(null);
+  /** 底栏的「文件 / 命令」：并排时两块各切各的，按会话记；没切过的会话用最近一次的选择 */
+  const [bottomTabs, setBottomTabs] = useState<{ last: BottomTab; by: Readonly<Record<string, BottomTab>> }>({ last: 'files', by: {} });
+  const bottomTabOf = (id: string) => bottomTabs.by[id] ?? bottomTabs.last;
+  const setBottomTabOf = useCallback(
+    (id: string, tab: BottomTab) =>
+      setBottomTabs((b) => {
+        // 并排的另一块还没切过：先记下它现在显示的，免得跟着一起切
+        const p = manager.pairOf(id);
+        const partner = p ? (p.left === id ? p.right : p.left) : null;
+        const keep = partner && b.by[partner] === undefined ? { [partner]: b.last } : {};
+        return { last: tab, by: { ...b.by, ...keep, [id]: tab } };
+      }),
+    [manager],
+  );
+  /** 并排列表开在哪个标签上、在哪（命令栏按钮、标签右键「并排显示…」、菜单栏共用） */
+  const [splitPicker, setSplitPicker] = useState<{ tabId: string; x: number; y: number; flipY?: number; up?: boolean } | null>(null);
+  /** 列表刚因为按下按钮而关掉：同一下单击不再打开 */
+  const splitClosedAt = useRef(0);
+  /** 「连接其他服务器…」：连上的服务器放到哪个标签右边 */
+  const pendingPair = useRef<{ left: string; at: number } | null>(null);
   /** 搜索框开在哪个标签上；seq 每按一次快捷键加一，用来重新选中输入框 */
-  const [find, setFind] = useState<{ id: string; seq: number } | null>(null);
+  /** 搜索框开在哪些标签上（并排时两块各开各的）；值每按一次快捷键加一，用来重新选中输入框 */
+  const [finds, setFinds] = useState<Readonly<Record<string, number>>>({});
+  const closeFind = useCallback((id: string) => setFinds(({ [id]: _, ...rest }) => rest), []);
+  // 外观面板跟着当前标签走（同以前）；并排时留在打开它的那一块
+  const activeSid = active && !active.info ? (active.session?.id ?? null) : null;
+  const pairIds = pair ? `${pair.left} ${pair.right}` : '';
+  useEffect(() => {
+    if (lookFor === null || activeSid === null || lookFor === activeSid) return;
+    if (pairIds.split(' ').includes(lookFor)) return;
+    setLookFor(activeSid);
+  }, [lookFor, activeSid, pairIds]);
+  // 并排时切换当前那块（单击另一半标签、切标签的快捷键、在那一块里按下）：键盘输入跟过去，免得打进另一台服务器。
+  // 在按下的那一刻同步做，之后浏览器照常把焦点给按下的输入框
+  useLayoutEffect(() => {
+    if (pairIds && activeId && !hasOpenModal()) manager.focus(activeId);
+  }, [manager, activeId, pairIds]);
   const [editing, setEditing] = useState<ServerRecord | null>(null);
   /** 连接设置先显示哪一页：状态栏旧算法说明框里的「连接设置…」直接到「高级」页 */
   const [editPage, setEditPage] = useState<EditPage | undefined>();
@@ -261,14 +309,19 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
 
   /** 连接一台服务器：凑齐认证信息，开一个会话标签（当前是新标签页则原地替换） */
   const connectServer = useCallback(
-    async (server: ServerRecord) => {
+    async (server: ServerRecord, viaManager = false) => {
+      // 并排列表里点了「连接其他服务器…」：只认之后从连接管理器发起的第一次连接，连上的放到那个标签右边（远程桌面不能并排，
+      // pair 不做）。先取走标记再问密码：取消了、或者从新标签页连的，标记都不再留着
+      const pending = viaManager ? pendingPair.current : null;
+      if (viaManager) pendingPair.current = null;
       const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
       if (!auth) return;
       const snap = manager.getSnapshot();
       const current = snap.tabs.find((t) => t.id === snap.activeId);
-      manager.openSession(sessionOptions(server, auth), current && current.session === null ? current.id : null);
+      const id = manager.openSession(sessionOptions(server, auth), current && current.session === null ? current.id : null);
       pushRecent(server.id);
       touchServerConnected(server.id);
+      if (pending && Date.now() - pending.at < PAIR_PENDING_MS) manager.pair(pending.left, id);
     },
     [backend, manager, dialogs, keyLibrary],
   );
@@ -284,7 +337,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               hostsStore.reload();
               server = getServer(hostsStore.get(), id);
             }
-            if (server && !server.deletedAt) await connectServer(server);
+            if (server && !server.deletedAt) await connectServer(server, true);
           })
         : null,
     [backend, connectServer],
@@ -368,7 +421,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     else setAiOpen(true);
   }, [aiWindow]);
 
-  const openFind = useCallback((id: string) => setFind((f) => ({ id, seq: (f?.seq ?? 0) + 1 })), []);
+  const openFind = useCallback((id: string) => setFinds((f) => ({ ...f, [id]: (f[id] ?? 0) + 1 })), []);
 
   /**
    * 关掉几个标签。其中有连着的会话、或编辑器里有这些会话没保存的文件时，先问一次（文字见 core/tab-list.ts 的 closeConfirm）：
@@ -410,19 +463,17 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
    * （没存密码照常问）；快速连接、服务器已删除的照这个标签现有的连接参数
    */
   const duplicateSession = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string): Promise<string | null> => {
       const s = manager.getSnapshot().tabs.find((t) => !t.info && t.session?.id === sessionId)?.session;
-      if (!s) return;
+      if (!s) return null;
       const server = getServer(hostsStore.get(), s.serverId);
-      if (!server || server.deletedAt) {
-        manager.duplicateSession(s.id);
-        return;
-      }
+      if (!server || server.deletedAt) return manager.duplicateSession(s.id);
       const auth = await resolveAuth(server, backend.secrets, dialogs, keyLibrary);
-      if (!auth) return;
-      manager.duplicateSession(s.id, sessionOptions(server, auth));
+      if (!auth) return null;
+      const id = manager.duplicateSession(s.id, sessionOptions(server, auth));
       pushRecent(server.id);
       touchServerConnected(server.id);
+      return id;
     },
     [backend, manager, dialogs, keyLibrary],
   );
@@ -453,6 +504,11 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       }
       // 移走的是主窗口唯一的会话时，标签栏会补一个新标签页；没移成、原位接回后把它去掉
       const alone = manager.getSnapshot().tabs.every((t) => t.session?.id === sessionId);
+      // 并排中的先取消并排（小窗里只放一个会话），留下的那个占满；没移成、原位接回后恢复（docs/specs/split-view.md）
+      const wasPair = manager.pairOf(sessionId);
+      // 没移成时会话总表在原位接回，本窗口的编号会换：记稳定编号，接回后换成新编号再并排
+      const stablePair = wasPair && { left: registry.stableId(wasPair.left), right: registry.stableId(wasPair.right), ratio: wasPair.ratio };
+      manager.unpair(sessionId);
       try {
         await registry.moveOut(sessionId, (pack) =>
           windows.open(encodePack(pack), { title: sessionWindowTitle(pack.info), background: contentColor(), at }),
@@ -460,6 +516,11 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       } catch (err) {
         const { tabs } = manager.getSnapshot();
         if (alone && tabs.some((t) => t.session?.id)) for (const t of tabs) if (!t.session) manager.closeTab(t.id);
+        if (stablePair) {
+          const left = registry.localOf(stablePair.left);
+          const right = registry.localOf(stablePair.right);
+          if (left && right) manager.pair(left, right, stablePair.ratio);
+        }
         await dialogs.alert('移到新窗口', `移到新窗口失败：${errorText(err)}`);
       }
     },
@@ -474,8 +535,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
     return windows.onReturn(async (from, json, slot) => {
       const pack = decodePack(json);
       if (!pack) return false;
-      const { tabs, groups } = manager.getSnapshot();
-      const before = slot === null ? null : (dropTargets(tabs, groups)[slot] ?? null);
+      const { tabs, groups, pairs } = manager.getSnapshot();
+      const before = slot === null ? null : (dropTargets(tabs, groups, pairs)[slot] ?? null);
       // 主窗口只剩一个新标签页时（多半是会话移走时补上的），放回来以后不再留着它
       const blank = tabs.length === 1 && tabs[0]!.session === null ? tabs[0]!.id : null;
       try {
@@ -488,6 +549,87 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       return true;
     });
   }, [backend, manager, registry, focusMain]);
+
+  // ---------- 并排（docs/specs/split-view.md） ----------
+
+  /** 在 (x, y) 打开标签 tabId 的并排列表；flipY 是按钮的上沿，下面放不下时朝上开 */
+  const openSplitPicker = useCallback((tabId: string, x: number, y: number, flipY?: number, up?: boolean) => {
+    // 列表开着时再点按钮：按下时列表已经关了，这一下单击不再打开
+    if (Date.now() - splitClosedAt.current < 250) return;
+    setSplitPicker({ tabId, x, y, flipY, up });
+  }, []);
+  /** 从命令栏的按钮打开：朝上开，右边和按钮对齐（上面放不下再朝下） */
+  const openSplitAt = useCallback(
+    (tabId: string, anchor: DOMRect) => openSplitPicker(tabId, anchor.right - SPLIT_MENU_WIDTH, anchor.bottom + 4, anchor.top - 4, true),
+    [openSplitPicker],
+  );
+  /** 菜单栏「并排显示…」：开在这一块命令栏的按钮旁；按钮收进了「⋯」就开在「⋯」旁，都看不见时开在窗口中间 */
+  const openSplitFromMenu = (tabId: string) => {
+    const shown = (el: Element | null) => (el && el.getBoundingClientRect().width > 0 ? el.getBoundingClientRect() : null);
+    const anchor = shown(document.querySelector(`[data-split-btn="${tabId}"]`)) ?? shown(document.querySelector(`[data-more-for="${tabId}"]`));
+    if (anchor) openSplitAt(tabId, anchor);
+    else openSplitPicker(tabId, window.innerWidth / 2 - 100, window.innerHeight / 3);
+  };
+  const runSplit = useCallback(
+    async (tabId: string, action: SplitAction) => {
+      switch (action.kind) {
+        case 'with':
+          if (manager.pair(tabId, action.tabId)) manager.activate(tabId);
+          return;
+        case 'duplicate': {
+          const id = await duplicateSession(tabId);
+          if (id) manager.pair(tabId, id);
+          return;
+        }
+        case 'connect':
+          pendingPair.current = { left: tabId, at: Date.now() };
+          openManager();
+          return;
+        case 'swap':
+          return manager.swapPair(tabId);
+        case 'off':
+          return manager.unpair(tabId);
+      }
+    },
+    [manager, duplicateSession, openManager],
+  );
+  const splitMenuState: ContextMenuState | null = (() => {
+    if (!splitPicker) return null;
+    const entries = splitMenu(tabs, pairs, splitPicker.tabId);
+    if (entries.length === 0) return null;
+    const items = entries.map((e): MenuItem => {
+      if (e.type === 'separator' || e.type === 'label') return e;
+      const action = e.action;
+      return { label: e.label, hint: e.hint, disabled: e.disabled, tip: e.tip, onSelect: () => action && void runSplit(splitPicker.tabId, action) };
+    });
+    return { x: splitPicker.x, y: splitPicker.y, flipY: splitPicker.flipY, preferUp: splitPicker.up, items };
+  })();
+  /** 会话的「编辑连接」：连接管理器里还有这条（没删除）时可用 */
+  const editOf = (s: SessionInfo) => {
+    const server = getServer(hosts, s.serverId);
+    return server && !server.deletedAt ? () => setEditing(server) : null;
+  };
+  /** 一块会话界面（终端、命令栏、底栏）。并排时两块各一个，外观面板只在当前那块 */
+  const sessionPane = (s: SessionInfo, on: boolean, paired: boolean) => (
+    <SessionView
+      key={s.id}
+      manager={manager}
+      session={s}
+      backend={backend}
+      scheme={scheme}
+      lookOpen={lookFor === s.id}
+      // 开在哪一块就在哪一块关；在另一块单击「外观」是把面板挪过去
+      onToggleLook={() => setLookFor((cur) => (cur === s.id ? null : s.id))}
+      bottomTab={bottomTabOf(s.id)}
+      onBottomTab={(t) => setBottomTabOf(s.id, t)}
+      findSeq={finds[s.id] ?? null}
+      onToggleFind={() => (finds[s.id] !== undefined ? closeFind(s.id) : openFind(s.id))}
+      onOpenFind={() => openFind(s.id)}
+      onReconnect={() => void reconnect(s)}
+      onEditConnection={editOf(s)}
+      split={{ paired, onOpen: (r) => openSplitAt(s.id, r) }}
+    />
+  );
 
   /** 关掉选中的标签（关闭快捷键、菜单栏的「关闭标签」）。问「确定要关闭吗」还没答时，连按的那几下不再问一遍（确认框弹出来之前就按了第二下） */
   const closingByKey = useRef(false);
@@ -603,6 +745,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           aiAvailable: !!ai,
           backupAvailable: !!backend.backup,
           editable: !!editableServer,
+          paired: !!pair,
         }),
       )
     : null;
@@ -656,7 +799,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         if (ssh) bottomPanelOpen.set((open) => !open);
         return;
       case 'look':
-        if (ssh) setLookOpen((open) => !open);
+        if (ssh) setLookFor((cur) => (cur === ssh.id ? null : ssh.id));
         return;
       case 'fullscreen':
         return toggleFullscreen?.();
@@ -684,6 +827,13 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         return void typeClipboard(s.id);
       case 'move-out':
         return void moveOut(s.id);
+      case 'split':
+        if (ssh) openSplitFromMenu(ssh.id);
+        return;
+      case 'split-swap':
+        return manager.swapPair(s.id);
+      case 'split-off':
+        return manager.unpair(s.id);
       default:
         // 放回主窗口只在小窗里有；退出、更新日志、报告问题不会发过来
         return;
@@ -764,6 +914,11 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               onToggleFullscreen={toggleFullscreenOf}
               fullscreen={fullscreen}
               onMoveOut={backend.windows ? (id) => void moveOut(id) : undefined}
+              pairs={pairs}
+              onSplitPick={(id, x, y) => openSplitPicker(id, x, y)}
+              onSplitWith={(left, right) => manager.pair(left, right)}
+              onSplitSwap={(id) => manager.swapPair(id)}
+              onSplitOff={(id) => manager.unpair(id)}
               onToggleGroup={(id) => manager.toggleGroup(id)}
               onNewTab={() => manager.openNewTab()}
               onOpenManager={() => openManager()}
@@ -791,22 +946,18 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               onReconnect={() => void reconnect(session)}
               onEditConnection={editableServer ? () => setEditing(editableServer) : null}
             />
-          ) : session ? (
-            <SessionView
-              manager={manager}
-              session={session}
-              backend={backend}
-              scheme={scheme}
-              lookOpen={lookOpen}
-              onToggleLook={() => setLookOpen((o) => !o)}
-              bottomTab={bottomTab}
-              onBottomTab={setBottomTab}
-              findSeq={find?.id === session.id ? find.seq : null}
-              onToggleFind={() => (find?.id === session.id ? setFind(null) : openFind(session.id))}
-              onOpenFind={() => openFind(session.id)}
-              onReconnect={() => void reconnect(session)}
-              onEditConnection={editableServer ? () => setEditing(editableServer) : null}
+          ) : pair && pairLeft && pairRight && activeId ? (
+            <SplitView
+              pair={pair}
+              activeId={activeId}
+              left={pairLeft}
+              right={pairRight}
+              onRatio={(r) => manager.setPairRatio(pair.left, r)}
+              onActivate={(id) => manager.activate(id)}
+              renderPane={(s, on) => sessionPane(s, on, true)}
             />
+          ) : session ? (
+            sessionPane(session, true, false)
           ) : (
             <NewTabPage onConnect={(s) => void connectServer(s)} onOpenManager={() => openManager()} />
           )}
@@ -826,6 +977,15 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
             />
           )}
         </div>
+        {splitMenuState && (
+          <ContextMenu
+            state={splitMenuState}
+            onClose={() => {
+              splitClosedAt.current = Date.now();
+              setSplitPicker(null);
+            }}
+          />
+        )}
         {managerOpen && (
           <ConnectionManager
             backend={backend}
@@ -833,8 +993,10 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
             onClose={() => {
               setManagerOpen(false);
               setManagerImport(false);
+              // 没连就关了：「连接其他服务器…」作废
+              pendingPair.current = null;
             }}
-            onConnect={connectServer}
+            onConnect={(server) => connectServer(server, true)}
           />
         )}
         {editing && (

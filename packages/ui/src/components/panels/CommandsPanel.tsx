@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   commandEditorText,
   commandEditorWidth,
@@ -62,6 +62,8 @@ const EDITOR_MIN = 256;
 /** 底栏「命令」页，照 FinalShell：左边分类和快捷命令，单击就发送；右边命令编辑器，能写多行 */
 export function CommandsPanel({ manager, session, backend }: Props) {
   const dialogs = useDialogs();
+  // 并排时一个窗口里可能有两个命令页，表单元素的 id 不能写死
+  const uid = useId();
   const saved = useStore(groupsStore);
   const list = useStore(snippetsStore);
   const selected = useStore(selectedGroup);
@@ -272,8 +274,8 @@ export function CommandsPanel({ manager, session, backend }: Props) {
           <span role="status" className={`cmds__flash${flash ? (flash.ok ? ' cmds__flash--ok' : ' cmds__flash--fail') : ''}`}>
             {flash?.text}
           </span>
-          <label htmlFor="cmds-target">发送到</label>
-          <TargetSelect id="cmds-target" value={target} onChange={(v) => snippetSendTarget.set(v)} />
+          <label htmlFor={`${uid}-target`}>发送到</label>
+          <TargetSelect id={`${uid}-target`} value={target} onChange={(v) => snippetSendTarget.set(v)} />
           <button
             type="button"
             className="btn btn-primary cmds__send"
@@ -287,11 +289,11 @@ export function CommandsPanel({ manager, session, backend }: Props) {
       </div>
       <EditorSplitter />
       <div className="cmds__editor" style={{ flexBasis: width }}>
-        <label htmlFor="cmds-editor" className="cmds__title">
+        <label htmlFor={`${uid}-editor`} className="cmds__title">
           命令编辑器
         </label>
         <textarea
-          id="cmds-editor"
+          id={`${uid}-editor`}
           ref={editorRef}
           className="field mono cmds__text"
           value={text}
@@ -316,10 +318,10 @@ export function CommandsPanel({ manager, session, backend }: Props) {
               </button>
             )}
           />
-          <label htmlFor="cmds-editor-target" className="cmds__to">
+          <label htmlFor={`${uid}-editor-target`} className="cmds__to">
             发送到
           </label>
-          <TargetSelect id="cmds-editor-target" value={editorTarget} onChange={(v) => editorSendTarget.set(v)} />
+          <TargetSelect id={`${uid}-editor-target`} value={editorTarget} onChange={(v) => editorSendTarget.set(v)} />
           <button type="button" className="btn btn-primary cmds__send" disabled={!text.trim()} onClick={sendEditor}>
             发送
           </button>

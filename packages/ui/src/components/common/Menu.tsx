@@ -18,6 +18,8 @@ export type MenuItem =
       hint?: string;
       /** 文字放不下被省略时，将指针悬停在该项上显示的全文；不给就显示 label */
       tip?: string;
+      /** 将指针悬停在该项上时总是显示的说明（不管文字有没有省略），如「粘贴」的「从 web-01 复制」 */
+      note?: string;
       /** 文字的样式，如字体下拉里每个字体名用它自己的字体显示 */
       labelStyle?: React.CSSProperties;
     };
@@ -64,7 +66,10 @@ function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListP
 
   useLayoutEffect(() => {
     items.forEach((item, i) => {
-      if (item.type === undefined || item.type === 'item') markTruncated(refs.current[i] ?? null, item.tip ?? item.label);
+      if ((item.type === undefined || item.type === 'item') && item.note) {
+        const el = refs.current[i];
+        if (el) el.dataset.tip = item.note;
+      } else if (item.type === undefined || item.type === 'item') markTruncated(refs.current[i] ?? null, item.tip ?? item.label);
       else if (item.type === 'submenu') markTruncated(refs.current[i] ?? null, item.label);
     });
     // 二级菜单开着时不量：它伸到菜单外面，也会算进超出的高度
@@ -385,6 +390,8 @@ export interface ContextMenuState {
    * 不给时和右键一样，放不下就往上挪
    */
   flipY?: number;
+  /** 给了 flipY 时优先朝上开（按钮在窗口下半部的命令栏里）；上面放不下再朝下 */
+  preferUp?: boolean;
 }
 
 /** 右键菜单：固定定位在鼠标位置，超出窗口时往回挪 */
@@ -398,7 +405,8 @@ export function ContextMenu({ state, onClose }: { state: ContextMenuState; onClo
     if (!el) return;
     const r = el.getBoundingClientRect();
     const fitsBelow = state.y + r.height + 4 <= window.innerHeight;
-    const y = !fitsBelow && state.flipY !== undefined ? state.flipY - r.height : state.y;
+    const fitsAbove = state.flipY !== undefined && state.flipY - r.height >= 4;
+    const y = state.flipY !== undefined && ((state.preferUp && fitsAbove) || !fitsBelow) ? state.flipY - r.height : state.y;
     setPos({
       x: Math.max(4, Math.min(state.x, window.innerWidth - r.width - 4)),
       y: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),

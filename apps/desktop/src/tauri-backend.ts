@@ -233,9 +233,6 @@ class ShellPipe {
   }
 }
 
-/** 服务器之间复制的界面做好前为 false（见 TauriSession.copyFrom） */
-const CROSS_SERVER_COPY = false;
-
 class TauriSession implements SshSession {
   // 每次 invoke 是一个独立的 fetch，到达顺序没有保证；串成一条链，上一条确认后再发下一条
   private chain: Promise<unknown> = Promise.resolve();
@@ -272,10 +269,11 @@ class TauriSession implements SshSession {
   }
 
   /**
-   * 服务器之间复制（SshSession.copyFrom）。传输列表里的方向、同名提示这些界面的设计稿还没定（docs/specs/tab-windows.md
-   * 「在两台服务器之间复制文件」），先不给这个能力：文件区不会出现跨服务器粘贴，和以前一样。界面做好后把 CROSS_SERVER_COPY 改成 true
+   * 服务器之间复制（SshSession.copyFrom，docs/specs/tab-windows.md「在两台服务器之间复制文件」）。2026-12-16 起打开：
+   * 同一个窗口里的界面（并排两块之间拖、复制后到另一个连接粘贴、传输列表、同名提示）随终端分屏做好了（docs/specs/split-view.md）；
+   * 跨窗口拖文件的接收还没做
    */
-  readonly copyFrom = CROSS_SERVER_COPY ? this.copyBetween.bind(this) : undefined;
+  readonly copyFrom = this.copyBetween.bind(this);
 
   /** 从另一条会话（source 是它的 ref）复制一项到本会话，两台服务器之间直接传（commands.rs 的 sftp_copy_between） */
   private copyBetween(

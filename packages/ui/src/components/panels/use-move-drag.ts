@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
+import { copyDrop, copyZone, type CopyDrop } from '../../core/file-drag';
+import type { FileDragPayload } from '../../types';
 
 /** 按下后移动超过这么多像素才算拖动，手抖一下仍是单击 */
 const THRESHOLD = 4;
@@ -16,6 +18,8 @@ export interface MoveDragState {
   y: number;
   /** 指针下面能放的文件夹；不能放的（原来的文件夹、被拖的文件夹自己和它里面）为 null */
   target: MoveTarget | null;
+  /** 指针在另一块文件区上（并排时，docs/specs/split-view.md）：ok 能复制过去，no 不能；不在别的文件区上为 null */
+  copy: 'ok' | 'no' | null;
 }
 
 export interface MoveDragStart {
@@ -25,17 +29,44 @@ export interface MoveDragStart {
   onDrop(path: string): void;
   /** 按下后没拖动就松开：照单击处理（比如只选中这一行） */
   onClick(): void;
+  /**
+   * 本文件区是哪个会话的（from），和拖到别的文件区时复制的来源（payload，平台不支持服务器之间复制时为 null）。
+   * 给了才认得出别的文件区（[data-files-for]）：指针在别的文件区上时不再找本区的文件夹，改成复制到那一块
+   */
+  copy?: { from: string; payload(): FileDragPayload | null };
 }
 
 type Start = (e: { clientX: number; clientY: number }, opts: MoveDragStart) => void;
 
-/** 指针下面带 data-move-target（文件夹路径）的元素；data-move-where 写它是文件表的行还是目录树上的 */
-function targetAt(x: number, y: number): MoveTarget | null {
+/**
+ * 指针下面带 data-move-target（文件夹路径）的元素；data-move-where 写它是文件表的行还是目录树上的。
+ * zone 给了时只认这块文件区（[data-files-for]）里的
+ */
+function targetAt(x: number, y: number, zone?: string): MoveTarget | null {
   const el = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-move-target]');
   const path = el?.dataset.moveTarget;
   if (!el || path === undefined) return null;
+  if (zone !== undefined && el.closest<HTMLElement>('[data-files-for]')?.dataset.filesFor !== zone) return null;
   return { path, where: el.dataset.moveWhere === 'tree' ? 'tree' : 'row' };
 }
+
+/** 指针在另一块文件区上：放到哪、能不能放。不在别的文件区上为 null */
+function copyAt(x: number, y: number, from: string, payload: () => FileDragPayload | null): CopyDrop | null {
+  const el = document.elementFromPoint(x, y);
+  const zoneEl = el?.closest<HTMLElement>('[data-files-for]');
+  const to = zoneEl?.dataset.filesFor;
+  if (!el || !zoneEl || to === undefined || to === from) return null;
+  const zone = copyZone(to);
+  const hit = el.closest<HTMLElement>('[data-move-target]');
+  const folder = hit && zoneEl.contains(hit) ? hit : null;
+  const path = folder?.dataset.moveTarget ?? zone?.files.store.get().cwd ?? '/';
+  const where = folder ? (folder.dataset.moveWhere === 'tree' ? 'tree' : 'row') : 'table';
+  const data = zone ? payload() : null;
+  return { to, path, where, ok: !!zone && !!data && zone.files.canCopyFrom(data, path) };
+}
+
+const sameDrop = (a: CopyDrop | null, b: CopyDrop | null) =>
+  a === b || (!!a && !!b && a.to === b.to && a.path === b.path && a.where === b.where && a.ok === b.ok);
 
 /**
  * 在已选中的行上按住拖动：把选中的项目拖到文件夹上移动（设计稿方案 A）。在没选中的行上按住拖动仍是连选
@@ -54,13 +85,22 @@ export function useMoveDrag(): { drag: MoveDragState | null; start: Start; ghost
     const y0 = e.clientY;
     let active = false;
     let target: MoveTarget | null = null;
+    /** 指针在另一块文件区上时放到哪（并排时复制过去） */
+    let cross: CopyDrop | null = null;
+    // 复制的来源只取一次（拖动开始时选中的项目）
+    let payload: FileDragPayload | null | undefined;
+    const getPayload = () => (payload === undefined ? (payload = opts.copy?.payload() ?? null) : payload);
 
     const update = (x: number, y: number, first: boolean) => {
-      const hit = targetAt(x, y);
+      const nextCross = opts.copy ? copyAt(x, y, opts.copy.from, getPayload) : null;
+      const hit = nextCross ? null : targetAt(x, y, opts.copy?.from);
       const next = hit && opts.canDrop(hit.path) ? hit : null;
-      const changed = next?.path !== target?.path || next?.where !== target?.where;
+      const changed = next?.path !== target?.path || next?.where !== target?.where || !sameDrop(nextCross, cross);
       target = next;
-      if (first || changed || !ghostRef.current) setDrag({ label: opts.label, x, y, target });
+      if (!sameDrop(nextCross, cross)) copyDrop.set(nextCross);
+      cross = nextCross;
+      const copy = cross ? (cross.ok ? 'ok' : 'no') : null;
+      if (first || changed || !ghostRef.current) setDrag({ label: opts.label, x, y, target, copy });
       else placeGhost(ghostRef.current, x, y);
     };
     const onMove = (ev: MouseEvent) => {
@@ -74,9 +114,15 @@ export function useMoveDrag(): { drag: MoveDragState | null; start: Start; ghost
     const onUp = () => {
       const wasActive = active;
       const at = target;
+      const to = cross;
       stop();
       if (!wasActive) opts.onClick();
-      else if (at) opts.onDrop(at.path);
+      else if (to?.ok) {
+        // 放进另一块文件区：由那一块从这台服务器复制过去（同名先问，排进传输列表）
+        const zone = copyZone(to.to);
+        const data = getPayload();
+        if (zone && data) void zone.files.copyFromSession(data, to.path, zone.ask);
+      } else if (at) opts.onDrop(at.path);
     };
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape' || !active) return;
@@ -91,6 +137,8 @@ export function useMoveDrag(): { drag: MoveDragState | null; start: Start; ghost
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', stop);
       stopRef.current = () => {};
+      if (cross) copyDrop.set(null);
+      cross = null;
       setDrag(null);
     };
     stopRef.current = stop;

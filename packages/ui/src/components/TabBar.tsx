@@ -1,6 +1,6 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { dragRegion, shortcutLabel } from '../core/platform';
-import type { InfoKind, SessionInfo, TabGroup, TabInfo } from '../core/session-manager';
+import { pairableTab, type InfoKind, type SessionInfo, type TabGroup, type TabInfo, type TabPair } from '../core/session-manager';
 import type { CloseScope } from '../core/tab-list';
 import { tabMenu, type TabMenuAction } from '../core/tab-menu';
 import { AiBadge } from './ai/AiBadge';
@@ -43,6 +43,13 @@ interface Props {
   menuItems: MenuItem[];
   /** 左边让出的宽度，给叠在窗口左上角的系统按钮 */
   leadingInset?: number;
+  /** 并排的标签（docs/specs/split-view.md）：每一对画成连在一起的一块 */
+  pairs?: readonly TabPair[];
+  /** 右键菜单的并排一组；onSplitPick 在 (x, y) 打开这个标签的并排列表。不传 onSplitPick 时没有这一组 */
+  onSplitPick?: (tabId: string, x: number, y: number) => void;
+  onSplitWith?: (left: string, right: string) => void;
+  onSplitSwap?: (tabId: string) => void;
+  onSplitOff?: (tabId: string) => void;
 }
 
 /** 换行后的排布：哪些标签是每行的第一个（不画左边的分隔线），选中的标签是否不在最后一行 */
@@ -52,6 +59,7 @@ interface Rows {
 }
 
 const NO_ROWS: Rows = { rowStarts: new Set(), activeUpper: false };
+const NO_PAIRS: readonly TabPair[] = [];
 
 /** 组里的标签不再写服务器名（名字块上有），只写是哪一页 */
 const INFO_LABEL: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '进程', net: '网络' };
@@ -67,9 +75,11 @@ const INFO_LABEL: Record<InfoKind, string> = { sysinfo: '系统信息', procs: '
 export function TabBar(props: Props) {
   const { tabs, activeId, groups, onSelect, onClose, onToggleGroup, onNewTab, onOpenManager, onShowSidebar, menuItems, leadingInset } = props;
   const { onCloseTabs, onDuplicate, onReconnect, onStopAi, onSendCtrlAltDel, onTypeClipboard, onEditConnection, canEditConnection } = props;
-  const { onToggleFullscreen, fullscreen, onMoveOut } = props;
+  const { onToggleFullscreen, fullscreen, onMoveOut, onSplitPick, onSplitWith, onSplitSwap, onSplitOff } = props;
+  const pairOf = (id: string | null) => (id ? pairs.find((p) => p.left === id || p.right === id) : undefined);
   const navRef = useRef<HTMLElement>(null);
-  const rows = useRows(navRef, tabs, activeId, groups);
+  const pairs = props.pairs ?? NO_PAIRS;
+  const rows = useRows(navRef, tabs, activeId, groups, pairs);
   /** 右键菜单开在哪个标签上 */
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   // 菜单开着时会话可能连上、断开，或者标签被别处关掉：跟着标签现在的样子重算
@@ -90,12 +100,22 @@ export function TabBar(props: Props) {
       fullscreen: () => sid && onToggleFullscreen?.(sid),
       editConnection: () => sid && onEditConnection(sid),
       moveOut: () => sid && onMoveOut?.(sid),
+      split: () => onSplitPick?.(t.id, menu.x, menu.y),
+      splitWith: () => activeId && onSplitWith?.(activeId, t.id),
+      splitSwap: () => onSplitSwap?.(t.id),
+      splitOff: () => onSplitOff?.(t.id),
     };
+    // 右键的不是选中的标签、两个都能并排且都没在并排里：第一项直接「与「选中的」并排显示」
+    const current = tabs.find((x) => x.id === activeId);
+    const inPair = (id: string | null) => !!id && pairs.some((p) => p.left === id || p.right === id);
+    const withName =
+      t.id !== activeId && pairableTab(current) && pairableTab(t) && !inPair(activeId) && !inPair(t.id) ? current.session.name : null;
     const entries = tabMenu(t, tabs, {
       stopAi: !!onStopAi,
       fullscreen: onToggleFullscreen ? fullscreen : null,
       editable: !!s && canEditConnection(s),
       moveOut: !!onMoveOut,
+      split: onSplitPick ? { paired: inPair(t.id), withName } : undefined,
     });
     const items = entries.map((e): MenuItem =>
       e.type === 'separator' ? e : { label: e.label, hint: e.hint, disabled: e.disabled, onSelect: run[e.action] },
@@ -116,7 +136,80 @@ export function TabBar(props: Props) {
     onToggleFullscreen,
     fullscreen,
     onMoveOut,
+    activeId,
+    pairs,
+    onSplitPick,
+    onSplitWith,
+    onSplitSwap,
+    onSplitOff,
   ]);
+
+  /** 组的名字块放在会话标签前面；会话标签总是组里的第一个 */
+  const chipOf = (t: TabInfo) => {
+    const s = t.session;
+    const group = s ? groups[s.id] : undefined;
+    return group && s && !t.info ? <GroupChip key={`g-${s.id}`} name={s.name} group={group} ai={!!s.ai} onToggle={() => onToggleGroup(s.id)} /> : null;
+  };
+
+  /** 一个标签。inPair：在并排的一块里，选中的样子由外面那一块画，这里只标出是哪一半（tab--focus） */
+  const tabEl = (t: TabInfo, inPair = false) => {
+    const on = t.id === activeId;
+    const s = t.session;
+    const group = s ? groups[s.id] : undefined;
+    const name = t.info ? INFO_LABEL[t.info] : group ? '终端' : s ? s.name : '新标签页';
+    const cls = [
+      'tab',
+      on && !inPair && 'tab--on',
+      on && !inPair && rows.activeUpper && 'tab--upper',
+      inPair && 'tab--paired',
+      inPair && on && 'tab--focus',
+      !s && 'tab--newtab',
+      t.info && 'tab--info',
+      group && 'tab--grouped',
+      rows.rowStarts.has(t.id) && 'tab--row-start',
+      menuState && menu?.id === t.id && 'tab--menu',
+    ];
+    const where = s ? `${s.user}@${s.host}:${s.port}` : undefined;
+    return (
+      <div
+        key={t.id}
+        data-tab={t.id}
+        className={cls.filter(Boolean).join(' ')}
+        style={group ? ({ '--group': `var(--group-${group.color})` } as CSSProperties) : undefined}
+        title={t.info && s ? `${INFO_LABEL[t.info]} · ${s.name}` : where}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          // 用键盘打开（Shift+F10、菜单键）时没有鼠标位置，贴在标签下面
+          const r = e.currentTarget.getBoundingClientRect();
+          const byKey = e.clientX === 0 && e.clientY === 0;
+          setMenu({ id: t.id, x: byKey ? r.left : e.clientX, y: byKey ? r.bottom : e.clientY });
+        }}
+      >
+        <button
+          type="button"
+          className="tab__pick"
+          aria-current={on ? 'page' : undefined}
+          onClick={() => onSelect(t.id)}
+          onAuxClick={(e) => {
+            if (e.button === 1) onClose(t.id);
+          }}
+        >
+          {s && !t.info && s.kind === 'rdp' && <MonitorIcon size={13} className={`tab__rdp tab__rdp--${s.status}`} />}
+          {s && !t.info && s.kind !== 'rdp' && <span className={`tab__dot tab__dot--${s.status}`} />}
+          {s?.ai && !t.info && <AiBadge />}
+          <span className="tab__name">{name}</span>
+        </button>
+        <button
+          type="button"
+          className="tb tab__close"
+          aria-label={t.info ? `关闭${name}` : s ? `关闭会话 ${s.name}` : '关闭标签页'}
+          onClick={() => onClose(t.id)}
+        >
+          <CloseIcon size={9} />
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="tabbar" style={leadingInset ? { paddingLeft: leadingInset } : undefined} {...dragRegion}>
@@ -126,65 +219,31 @@ export function TabBar(props: Props) {
       </button>
       <nav ref={navRef} aria-label="会话" className="tabbar__tabs" {...dragRegion}>
         {tabs.map((t) => {
-          const on = t.id === activeId;
+          const p = pairOf(t.id);
+          const r = p ? tabs.find((x) => x.id === p.right) : undefined;
+          // 并排的一对：右边那个和左边画在一起（SessionManager 保证它紧跟着左边）
+          if (p && p.right === t.id) return null;
+          if (p && r) {
+            const on = activeId === p.left || activeId === p.right;
+            const cls = ['tab-pair', on && 'tab-pair--on', on && rows.activeUpper && 'tab-pair--upper'];
+            return (
+              <Fragment key={`p-${t.id}`}>
+                {chipOf(t)}
+                {chipOf(r)}
+                <div role="group" aria-label={`并排显示：${t.session?.name ?? ''}、${r.session?.name ?? ''}`} className={cls.filter(Boolean).join(' ')}>
+                  {tabEl(t, true)}
+                  {tabEl(r, true)}
+                </div>
+              </Fragment>
+            );
+          }
           const s = t.session;
           const group = s ? groups[s.id] : undefined;
-          // 组的名字块放在会话标签前面；会话标签总是组里的第一个
-          const chip = group && s && !t.info && (
-            <GroupChip key={`g-${s.id}`} name={s.name} group={group} ai={!!s.ai} onToggle={() => onToggleGroup(s.id)} />
-          );
-          if (group?.collapsed) return chip || null;
-          const name = t.info ? INFO_LABEL[t.info] : group ? '终端' : s ? s.name : '新标签页';
-          const cls = [
-            'tab',
-            on && 'tab--on',
-            on && rows.activeUpper && 'tab--upper',
-            !s && 'tab--newtab',
-            t.info && 'tab--info',
-            group && 'tab--grouped',
-            rows.rowStarts.has(t.id) && 'tab--row-start',
-            menuState && menu?.id === t.id && 'tab--menu',
-          ];
-          const where = s ? `${s.user}@${s.host}:${s.port}` : undefined;
+          if (group?.collapsed) return chipOf(t);
           return (
             <Fragment key={t.id}>
-              {chip}
-              <div
-                data-tab={t.id}
-                className={cls.filter(Boolean).join(' ')}
-                style={group ? ({ '--group': `var(--group-${group.color})` } as CSSProperties) : undefined}
-                title={t.info && s ? `${INFO_LABEL[t.info]} · ${s.name}` : where}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  // 用键盘打开（Shift+F10、菜单键）时没有鼠标位置，贴在标签下面
-                  const r = e.currentTarget.getBoundingClientRect();
-                  const byKey = e.clientX === 0 && e.clientY === 0;
-                  setMenu({ id: t.id, x: byKey ? r.left : e.clientX, y: byKey ? r.bottom : e.clientY });
-                }}
-              >
-                <button
-                  type="button"
-                  className="tab__pick"
-                  aria-current={on ? 'page' : undefined}
-                  onClick={() => onSelect(t.id)}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) onClose(t.id);
-                  }}
-                >
-                  {s && !t.info && s.kind === 'rdp' && <MonitorIcon size={13} className={`tab__rdp tab__rdp--${s.status}`} />}
-                  {s && !t.info && s.kind !== 'rdp' && <span className={`tab__dot tab__dot--${s.status}`} />}
-                  {s?.ai && !t.info && <AiBadge />}
-                  <span className="tab__name">{name}</span>
-                </button>
-                <button
-                  type="button"
-                  className="tb tab__close"
-                  aria-label={t.info ? `关闭${name}` : s ? `关闭会话 ${s.name}` : '关闭标签页'}
-                  onClick={() => onClose(t.id)}
-                >
-                  <CloseIcon size={9} />
-                </button>
-              </div>
+              {chipOf(t)}
+              {tabEl(t)}
             </Fragment>
           );
         })}
@@ -234,6 +293,7 @@ function useRows(
   tabs: TabInfo[],
   activeId: string | null,
   groups: Readonly<Record<string, TabGroup>>,
+  pairs: readonly TabPair[],
 ): Rows {
   const [rows, setRows] = useState<Rows>(NO_ROWS);
 
@@ -245,12 +305,14 @@ function useRows(
       const rowStarts = new Set<string>();
       let top = Number.NaN;
       let active: HTMLElement | null = null;
+      // 用屏幕坐标量：并排那一块里的标签，offsetTop 是相对那一块的
+      const topOf = (el: HTMLElement) => Math.round(el.getBoundingClientRect().top);
       for (const el of els) {
-        if (el.offsetTop !== top) rowStarts.add(el.dataset.tab!);
-        top = el.offsetTop;
+        if (topOf(el) !== top) rowStarts.add(el.dataset.tab!);
+        top = topOf(el);
         if (el.dataset.tab === activeId) active = el;
       }
-      const activeUpper = !!active && active.offsetTop < top;
+      const activeUpper = !!active && topOf(active) < top;
       setRows((prev) =>
         prev.activeUpper === activeUpper && sameSet(prev.rowStarts, rowStarts) ? prev : { rowStarts, activeUpper },
       );
@@ -259,7 +321,8 @@ function useRows(
     const observer = new ResizeObserver(measure);
     observer.observe(nav);
     return () => observer.disconnect();
-  }, [navRef, tabs, activeId, groups]);
+    // 并排、取消并排时标签的外框变了，换行位置可能跟着变
+  }, [navRef, tabs, activeId, groups, pairs]);
 
   return rows;
 }

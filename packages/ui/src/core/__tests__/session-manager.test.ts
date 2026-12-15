@@ -385,6 +385,147 @@ describe('SessionManager 复制会话', () => {
   });
 });
 
+describe('SessionManager 并排（docs/specs/split-view.md）', () => {
+  const ids = (m: SessionManager) => m.getSnapshot().tabs.map((x) => x.id);
+
+  it('右边那个挪到左边后面，它的信息页跟在左边会话后面；选中的不变，组展开', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open({ name: 'db' });
+    const c = t.open({ name: 'api' });
+    const ai = t.manager.openInfo(a, 'procs')!;
+    const ci = t.manager.openInfo(c, 'net')!;
+    t.manager.toggleGroup(c);
+    t.manager.activate(b);
+    expect(t.manager.pair(a, c)).toBe(true);
+    expect(ids(t.manager)).toEqual([a, c, ai, ci, b]);
+    expect(t.manager.getSnapshot().pairs).toEqual([{ left: a, right: c, ratio: 0.5 }]);
+    expect(t.manager.getSnapshot().activeId).toBe(b);
+    expect(t.manager.getSnapshot().groups[c]?.collapsed).toBe(false);
+    expect(t.manager.pairOf(c)).toEqual({ left: a, right: c, ratio: 0.5 });
+  });
+
+  it('不能并排：同一个、信息页、新标签页、已经在别的并排里', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    const c = t.open();
+    const info = t.manager.openInfo(a, 'procs')!;
+    const blank = t.manager.openNewTab();
+    expect(t.manager.pair(a, a)).toBe(false);
+    expect(t.manager.pair(a, info)).toBe(false);
+    expect(t.manager.pair(blank, a)).toBe(false);
+    expect(t.manager.pair(a, b)).toBe(true);
+    expect(t.manager.pair(c, b)).toBe(false);
+    expect(t.manager.pair(a, c)).toBe(false);
+    expect(t.manager.getSnapshot().pairs).toHaveLength(1);
+  });
+
+  it('关掉其中一个：并排作废，选中另一个', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    const c = t.open();
+    t.manager.pair(a, b);
+    t.manager.activate(a);
+    t.manager.closeTab(a);
+    expect(t.manager.getSnapshot().pairs).toEqual([]);
+    expect(t.manager.getSnapshot().activeId).toBe(b);
+    expect(ids(t.manager)).toEqual([b, c]);
+  });
+
+  it('左边会话新开信息页、复制会话：右边那个仍紧跟着左边', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    t.manager.pair(a, b);
+    const info = t.manager.openInfo(a, 'sysinfo')!;
+    expect(ids(t.manager)).toEqual([a, b, info]);
+    t.manager.activate(a);
+    const dup = t.manager.duplicateSession(a)!;
+    expect(ids(t.manager)).toEqual([a, b, info, dup]);
+    expect(t.manager.getSnapshot().pairs).toEqual([{ left: a, right: b, ratio: 0.5 }]);
+  });
+
+  it('交换左右、调宽度（限在 5%～95%）、取消并排', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    t.manager.pair(a, b, 0.3);
+    t.manager.swapPair(a);
+    expect(ids(t.manager)).toEqual([b, a]);
+    expect(t.manager.getSnapshot().pairs).toEqual([{ left: b, right: a, ratio: 0.7 }]);
+    t.manager.setPairRatio(a, 2);
+    expect(t.manager.pairOf(a)?.ratio).toBe(0.95);
+    t.manager.unpair(b);
+    expect(t.manager.getSnapshot().pairs).toEqual([]);
+    expect(ids(t.manager)).toEqual([b, a]);
+  });
+
+  it('关掉或移走当前那块（右边也一样）：另一块占满', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    const c = t.open();
+    t.manager.openInfo(a, 'procs');
+    t.manager.pair(a, b);
+    t.manager.activate(b);
+    t.manager.closeTab(b);
+    expect(t.manager.getSnapshot().activeId).toBe(a);
+    expect(ids(t.manager)).toContain(c);
+  });
+
+  it('取消并排：两个组各自连回一起；之后小窗放回也插不进组里', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    const ai = t.manager.openInfo(a, 'procs')!;
+    const bi = t.manager.openInfo(b, 'net')!;
+    t.manager.pair(a, b);
+    expect(ids(t.manager)).toEqual([a, b, ai, bi]);
+    t.manager.unpair(a);
+    expect(ids(t.manager)).toEqual([a, ai, b, bi]);
+  });
+
+  it('复制并排中的会话：新标签放在这一对（连同两边的信息页）后面', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    const ai = t.manager.openInfo(a, 'procs')!;
+    const bi = t.manager.openInfo(b, 'net')!;
+    t.manager.pair(a, b);
+    const dupA = t.manager.duplicateSession(a)!;
+    expect(ids(t.manager)).toEqual([a, b, ai, bi, dupA]);
+    t.manager.closeTab(dupA);
+    t.manager.closeTab(bi);
+    const dupB = t.manager.duplicateSession(b)!;
+    expect(ids(t.manager)).toEqual([a, b, ai, dupB]);
+  });
+
+  it('收起当前左边会话的组：选中右边的终端，不是它的信息页', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    t.manager.openInfo(a, 'procs');
+    t.manager.openInfo(b, 'net');
+    t.manager.pair(a, b);
+    t.manager.activate(a);
+    t.manager.toggleGroup(a);
+    expect(t.manager.getSnapshot().activeId).toBe(b);
+  });
+
+  it('收起并排中会话的标签组：先取消并排', () => {
+    const t = setup(() => 'hang');
+    const a = t.open();
+    const b = t.open();
+    t.manager.openInfo(b, 'procs');
+    t.manager.pair(a, b);
+    t.manager.toggleGroup(b);
+    expect(t.manager.getSnapshot().pairs).toEqual([]);
+    expect(t.manager.getSnapshot().groups[b]?.collapsed).toBe(true);
+  });
+});
+
 describe('SessionManager 二次验证、私钥 + 密码、高级设置', () => {
   /** connect 交给 script：可以先经 opts.onKeyboardInteractive 问用户，再决定连上（'ok'）还是报错（返回错误文字） */
   function setupAsync(script: (opts: ConnectOptions, n: number) => Promise<string>) {

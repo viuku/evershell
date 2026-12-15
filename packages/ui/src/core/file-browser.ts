@@ -2,6 +2,7 @@ import type { DownloadDirResult, FileDragPayload, FileEntry, PermScope, SshSessi
 import {
   blockedReason,
   clashMessage,
+  copyClashMessage,
   copyNames,
   fileClipboard,
   nameClashes,
@@ -664,10 +665,11 @@ export class FileBrowser {
     dest: string,
     ask: AskClash,
     sameFs = true,
+    message?: (clashes: readonly FileEntry[]) => string,
   ): Promise<{ items: FileEntry[]; replace: Map<string, FileEntry> } | null> {
     const clashes = nameClashes(list, await this.existing(dest));
     if (clashes.length === 0) return { items: [...list], replace: new Map() };
-    const choice = await ask(clashMessage(mode, dest, clashes, list.length));
+    const choice = await ask(message ? message(clashes) : clashMessage(mode, dest, clashes, list.length));
     if (choice === 'cancel') return null;
     const names = new Set(clashes.map((c) => c.name));
     if (choice === 'skip') return { items: list.filter((e) => !names.has(e.name)), replace: new Map() };
@@ -936,7 +938,10 @@ export class FileBrowser {
       return;
     }
     const sameFs = payload.hostKey === self.hostKey;
-    const plan = await this.settleClashes('copy', payload.dir, payload.entries, target, ask, sameFs);
+    // 同名提示写明从哪台复制到哪台（copyClashMessage）
+    const plan = await this.settleClashes('copy', payload.dir, payload.entries, target, ask, sameFs, (clashes) =>
+      copyClashMessage(payload.server, self.server, target, clashes, payload.entries.length),
+    );
     // 等回答的时候断开了：不再开始
     if (!plan || plan.items.length === 0 || this.disposed) return;
     const { items } = plan;

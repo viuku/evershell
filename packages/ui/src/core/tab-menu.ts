@@ -6,6 +6,8 @@ import { tabsToClose } from './tab-list';
 // 终端标签：复制会话、重新连接（AI 标签页再加「停止 AI 使用」）；远程桌面标签：重新连接、Ctrl+Alt+Del、
 // 以键盘方式输入剪贴板文字、全屏、编辑连接，没有「复制会话」（同一个 Windows 账号再开一个连接会把前一个挤下线）。
 // 平台有独立窗口时，这两种标签再加一组「移到新窗口」（docs/specs/tab-windows.md）。
+// 终端标签最前面是并排的一组（docs/specs/split-view.md）：没并排时「并排显示…」或「与「当前标签」并排显示」，
+// 并排时「交换左右位置」「取消并排」；远程桌面标签没有这一组。
 // 后面都是关闭的三项；信息页、新标签页只有这三项
 
 export type TabMenuAction =
@@ -17,6 +19,10 @@ export type TabMenuAction =
   | 'fullscreen'
   | 'editConnection'
   | 'moveOut'
+  | 'split'
+  | 'splitWith'
+  | 'splitSwap'
+  | 'splitOff'
   | 'close'
   | 'closeOthers'
   | 'closeRight';
@@ -32,6 +38,11 @@ export interface TabMenuOptions {
   editable: boolean;
   /** 平台有独立窗口（SshBackend.windows）：终端和远程桌面标签显示「移到新窗口」。不给当作没有 */
   moveOut?: boolean;
+  /**
+   * 并排：不给就不显示这一组。paired：这个标签正在并排；withName：能直接和选中的标签并排时是选中标签的名字
+   * （右键的不是选中的那个、两个都没在并排里），这时第一项是「与「名字」并排显示」，否则是「并排显示…」
+   */
+  split?: { paired: boolean; withName: string | null };
   /** 给测试用 */
   mac?: boolean;
 }
@@ -65,7 +76,15 @@ export function tabMenu(tab: TabInfo, tabs: readonly TabInfo[], opts: TabMenuOpt
       ...close,
     ];
   }
+  const split: TabMenuEntry[] = !opts.split
+    ? []
+    : opts.split.paired
+      ? [{ action: 'splitSwap', label: '交换左右位置' }, { action: 'splitOff', label: '取消并排' }, SEP]
+      : opts.split.withName !== null
+        ? [{ action: 'splitWith', label: `与「${opts.split.withName}」并排显示` }, SEP]
+        : [{ action: 'split', label: '并排显示…' }, SEP];
   return [
+    ...split,
     { action: 'duplicate', label: '复制会话', hint: duplicateSessionLabel(mac) },
     { action: 'reconnect', label: '重新连接', disabled: s.status === 'connecting' },
     SEP,

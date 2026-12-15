@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { chmodTargets, removeFastCommand, renameTarget, type FileBrowser, type TreeNode } from '../../core/file-browser';
-import { blockedReason, dragLabel, fileClipboard, itemsText, type ClashChoice } from '../../core/file-clipboard';
+import { blockedReason, dragLabel, fileClipboard, itemsText, type AskClash, type ClashChoice } from '../../core/file-clipboard';
+import { COPY_DROP_TIP, copyDrop, registerCopyZone } from '../../core/file-drag';
 import { formatBytesLong, formatMtime } from '../../core/format';
 import { basename, isValidName, joinPath } from '../../core/paths';
 import { fileKeyAction, fileKeyLabels, isImeKey, isMac, isSelectAllKey, isToggleSelect, type FileKeyAction } from '../../core/platform';
@@ -37,7 +38,7 @@ import { PermissionsDialog } from './PermissionsDialog';
 import { TransfersButton } from './TransfersButton';
 import { useDragSelect } from './use-drag-select';
 import { ghostPosition, useMoveDrag } from './use-move-drag';
-import { CloseIcon, DisclosureIcon, FileIcon, FolderFillIcon, MoreIcon, NewFolderIcon, RefreshIcon, UpIcon, UploadIcon } from '../common/Icons';
+import { CloseIcon, DisclosureIcon, FileIcon, FolderFillIcon, MoreIcon, NewFolderIcon, PlusIcon, RefreshIcon, UpIcon, UploadIcon } from '../common/Icons';
 import { ContextMenu, type ContextMenuState, type MenuItem } from '../common/Menu';
 
 interface Props {
@@ -146,6 +147,13 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   const typed = useRef({ text: '', at: 0 });
   /** 键盘移动了选中：画完后把那一行滚进视野 */
   const reveal = useRef(false);
+  /** 并排时别的文件区拖到这里（docs/specs/split-view.md）：这块文件区登记自己，拖到这里时画高亮；松手后由这里复制过来 */
+  const copyTo = useStore(copyDrop);
+  const askRef = useRef<AskClash | null>(null);
+  useEffect(() => {
+    if (!files) return;
+    return registerCopyZone(session.id, { files, ask: (message) => askRef.current?.(message) ?? Promise.resolve('cancel') });
+  }, [files, session.id]);
 
   const order = () => (files ? files.store.get().entries.map((e) => e.name) : []);
   const setSel = (sel: Selection) => files?.setSelection(sel);
@@ -172,7 +180,8 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
 
   if (session.status !== 'connected' || !files || !state) {
     return (
-      <div className="empty bottom__offline">
+      // 未连接的这块也标上会话：别的文件区拖过来时显示「不能放」
+      <div className="empty bottom__offline" data-files-for={session.id}>
         {session.status === 'connecting' ? '正在连接…' : '会话已断开，重新连接后将显示远程文件'}
       </div>
     );
@@ -188,6 +197,8 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   /** 剪切了、还没粘贴的项目在这个目录里：这些行变淡 */
   const cutNames = clip?.mode === 'cut' && clip.owner === files && clip.dir === cwd ? new Set(clip.entries.map((e) => e.name)) : null;
   const moveTarget = moveDrag.drag?.target ?? null;
+  /** 别的文件区拖到这里、能放下时放到哪 */
+  const copyHere = copyTo && copyTo.to === session.id && copyTo.ok ? copyTo : null;
   // 处理事件时用最新的目录和选中，不用画这一帧时的。换目录时旧行马上清空（core/file-browser.ts 的 open），
   // 所以这两样总是对得上；操作从发起时起就用这一份，确认框和执行的是同一个目录
   const current = () => files.selectedEntries();
@@ -329,6 +340,7 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
       cancel: 'cancel',
       aside: 'cancel',
     }) as Promise<ClashChoice>;
+  askRef.current = askClash;
 
   const paste = (dest: string) => {
     if (files.canPaste(dest)) void files.paste(dest, askClash);
@@ -418,7 +430,14 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
       { type: 'separator' },
       { label: '剪切', hint: L.cut, disabled: list.length === 0, onSelect: () => files.clip('cut', dir, list) },
       { label: '复制', hint: L.copy, disabled: list.length === 0, onSelect: () => files.clip('copy', dir, list) },
-      { label: '粘贴', hint: L.paste, disabled: !files.canPaste(pasteDir), onSelect: () => paste(pasteDir) },
+      {
+        label: '粘贴',
+        hint: L.paste,
+        disabled: !files.canPaste(pasteDir),
+        // 别的服务器上「复制」的：菜单文字不变，将指针悬停在其上时提示来源（远程桌面设计稿第 9 块）
+        note: clip?.mode === 'copy' && clip.source && clip.owner !== files ? `从 ${clip.source.server} 复制` : undefined,
+        onSelect: () => paste(pasteDir),
+      },
       { label: '移动到…', disabled: list.length === 0, onSelect: () => setMoveFor({ dir, list }) },
       { type: 'separator' },
       { label: '重命名…', hint: L.rename, disabled: !one, onSelect: () => one && void rename(dir, one) },
@@ -559,6 +578,7 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
   return (
     <div
       className="files"
+      data-files-for={session.id}
       onDragEnter={(e) => {
         if (hasFiles(e.dataTransfer)) dropDepth.current++;
       }}
@@ -575,7 +595,15 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
           depth={0}
           cwd={cwd}
           files={files}
-          dropPath={drop?.where === 'tree' ? drop.path : moveTarget?.where === 'tree' ? moveTarget.path : null}
+          dropPath={
+            drop?.where === 'tree'
+              ? drop.path
+              : moveTarget?.where === 'tree'
+                ? moveTarget.path
+                : copyHere?.where === 'tree'
+                  ? copyHere.path
+                  : null
+          }
           onDragOverPath={(path) => dragOver({ path, where: 'tree' })}
           onDropPath={dropOn}
         />
@@ -585,12 +613,12 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
           <button type="button" className="tb tb--sm" aria-label="上级目录" disabled={cwd === '/'} onClick={() => files.up()}>
             <UpIcon size={14} />
           </button>
-          <label htmlFor="pathbox" className="sr-only">
+          <label htmlFor={`${rowId}-path`} className="sr-only">
             当前路径
           </label>
           <input
             ref={pathRef}
-            id="pathbox"
+            id={`${rowId}-path`}
             className="field files__path mono"
             value={pathDraft ?? cwd}
             spellCheck={false}
@@ -712,7 +740,9 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
                   const loading = opening.has(path);
                   const progress = opening.get(path) ?? null;
                   const isDropTarget =
-                    (drop?.where === 'row' && drop.path === path) || (moveTarget?.where === 'row' && moveTarget.path === path);
+                    (drop?.where === 'row' && drop.path === path) ||
+                    (moveTarget?.where === 'row' && moveTarget.path === path) ||
+                    (copyHere?.where === 'row' && copyHere.path === path);
                   return (
                     // 行不接收焦点，键盘操作由外层列表接管
                     <div
@@ -738,6 +768,8 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
                             canDrop: (dest) => blockedReason('cut', dir, list, dest) === null,
                             onDrop: (dest) => void dropMove(dir, list, dest),
                             onClick: () => setSel(clickSelect(files.store.get().selection, order(), f.name, mods)),
+                            // 拖到并排的另一块文件区：从这台服务器直接复制过去
+                            copy: { from: session.id, payload: () => files.dragPayload(dir, list) },
                           });
                           return;
                         }
@@ -780,13 +812,21 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
               </span>
             </div>
           )}
-          {drop?.where === 'table' && <div className="files__drop-frame" aria-hidden="true" />}
-          {drop && (
+          {(drop?.where === 'table' || copyHere?.where === 'table') && <div className="files__drop-frame" aria-hidden="true" />}
+          {drop ? (
             <div className="files__drop-tip" role="status">
               <UploadIcon size={13} />
               <span>松开即可上传到</span>
               <span className="mono ellipsis">{drop.path}</span>
             </div>
+          ) : (
+            copyHere && (
+              <div className="files__drop-tip" role="status">
+                <PlusIcon size={13} />
+                <span>{COPY_DROP_TIP}</span>
+                <span className="mono ellipsis">{copyHere.path}</span>
+              </div>
+            )
           )}
         </div>
       </div>
@@ -817,7 +857,14 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
       )}
       {moveDrag.drag && (
         // 拖动时跟着指针的「名称 等 N 项」
-        <div ref={moveDrag.ghostRef} className="files__drag-ghost" style={ghostPosition(moveDrag.drag.x, moveDrag.drag.y)} aria-hidden="true">
+        // 拖到并排的另一块文件区上：能放时带加号，不能放时变灰、带禁止标记
+        <div
+          ref={moveDrag.ghostRef}
+          className={`files__drag-ghost${moveDrag.drag.copy ? ` files__drag-ghost--${moveDrag.drag.copy}` : ''}`}
+          style={ghostPosition(moveDrag.drag.x, moveDrag.drag.y)}
+          aria-hidden="true"
+        >
+          {moveDrag.drag.copy && <span className="files__drag-mark">{moveDrag.drag.copy === 'ok' ? '+' : '⊘'}</span>}
           {moveDrag.drag.label}
         </div>
       )}

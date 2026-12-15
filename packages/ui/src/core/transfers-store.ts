@@ -297,3 +297,30 @@ export function savedTip(savedTo: string, renamed: readonly LocalRename[]): stri
   const more = renamed.length > RENAMED_TIP_MAX ? [`另有 ${renamed.length - RENAMED_TIP_MAX} 项未列出`] : [];
   return [head, `${renamedNote(renamed)}：`, ...lines, ...more].join('\n');
 }
+
+/**
+ * 传输按钮上的字：还没传完的（正在传、排队中）数量和总进度；都传完了只写「传输」，有失败的带上。
+ * 动词看还没传完的都是哪一种：全是上传写「上传」，全是下载写「下载」，全是服务器之间复制写「复制」，混着写「传输」
+ * （远程桌面设计稿第 8 块，复制也算进数量）
+ */
+export function transferSummary(list: readonly TransferItem[]): { label: string; pct: number | null; failed: number } {
+  const active = list.filter(isActive);
+  const failed = list.filter((t) => t.status === 'error').length;
+  if (active.length === 0) return { label: failed > 0 ? `传输 · ${failed} 个失败` : '传输', pct: null, failed };
+  const done = active.reduce((n, t) => n + t.done, 0);
+  const total = active.reduce((n, t) => n + t.total, 0);
+  const pct = total > 0 ? Math.floor((done / total) * 100) : 0;
+  const dirs = new Set(active.map((t) => t.dir));
+  const only = dirs.size === 1 ? [...dirs][0] : null;
+  const verb = only === 'up' ? '上传' : only === 'down' ? '下载' : only === 'copy' ? '复制' : '传输';
+  return { label: `${verb} ${active.length} 个 · ${pct}%`, pct, failed };
+}
+
+/**
+ * 服务器之间复制的路线拆成两行：「web-01:/var/log」和「→ db-02:/backup」（远程桌面设计稿第 8 块路线 A）。
+ * 拆不开（老记录、别的写法）时整行放在第一行
+ */
+export function copyRouteLines(route: string): [string, string | null] {
+  const at = route.indexOf(' → ');
+  return at < 0 ? [route, null] : [route.slice(0, at), `→ ${route.slice(at + 3)}`];
+}

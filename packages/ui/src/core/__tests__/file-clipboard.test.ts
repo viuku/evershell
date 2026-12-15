@@ -3,6 +3,7 @@ import type { FileEntry } from '../../types';
 import {
   blockedReason,
   clashMessage,
+  copyClashMessage,
   copyName,
   copyNames,
   dragLabel,
@@ -89,6 +90,15 @@ describe('同名冲突', () => {
     );
     expect(clashMessage('copy', '/srv', [entry('a'), entry('b'), entry('c'), entry('d')], 6)).toBe(
       '「srv」中已有 4 个同名项目：a、b、c 等。覆盖后，原有的同名项目将被替换且无法恢复。选择「跳过」将只复制其余 2 项。',
+    );
+  });
+
+  it('从另一台服务器复制：写明从哪台到哪台和目标的完整路径；有同名文件夹时写明是合并', () => {
+    expect(copyClashMessage('web-01', 'db-02', '/backup/', [entry('nginx', 'dir'), entry('access.log')], 3)).toBe(
+      '从 web-01 复制到 db-02 的「/backup」时，目标中已存在 2 个同名项目：nginx、access.log。覆盖时同名文件夹将合并，其中的同名文件将被替换且无法恢复。选择「跳过」将只复制其余 1 项。',
+    );
+    expect(copyClashMessage('web-01', 'db-02', '/backup', [entry('my.cnf')], 1)).toBe(
+      '从 web-01 复制到 db-02 的「/backup」时，目标中已有 my.cnf。覆盖后，目标中原有的同名项目将被替换且无法恢复。',
     );
   });
 });

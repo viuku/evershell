@@ -160,8 +160,8 @@ export class SessionRegistry implements AiSessionHost {
     return this.aliases.get(localId) ?? localId;
   }
 
-  /** 稳定编号 → 本窗口的标签编号；会话不在主窗口为 null */
-  private localOf(id: string): string | null {
+  /** 稳定编号 → 本窗口的标签编号；会话不在主窗口为 null。并排的会话移出失败、原位接回后换成新编号再并排时也用（App.tsx） */
+  localOf(id: string): string | null {
     for (const [local, stable] of this.aliases) if (stable === id) return this.inMain(local) ? local : null;
     if (this.aliases.has(id)) return null;
     return this.inMain(id) ? id : null;
@@ -199,7 +199,8 @@ export class SessionRegistry implements AiSessionHost {
     });
     for (const [stable, rec] of this.away) if (!inMain.has(stable)) tabs.push({ id: stable, session: rec.info, info: null });
     const activeId = base.activeId === null ? null : (this.aliases.get(base.activeId) ?? base.activeId);
-    const snap: WorkspaceSnapshot = { ...base, tabs, activeId };
+    // 并排（pairs）用的是本窗口的编号，AI 控制器和编辑器用不着，不带
+    const snap: WorkspaceSnapshot = { ...base, tabs, activeId, pairs: [] };
     this.cache = { base, version: this.version, snap };
     return snap;
   };

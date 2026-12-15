@@ -103,6 +103,22 @@ export function clashMessage(mode: ClipMode, dest: string, clashes: readonly Fil
 }
 
 /**
+ * 从另一台服务器复制过来时「存在同名项目」的正文（远程桌面设计稿第 9 块方案 A，所有者 2026-12-16「按推荐」）：
+ * 写明从哪台复制到哪台、目标目录的完整路径，覆盖会替换哪台上的文件才看得清。同名的里有文件夹时写明文件夹是合并
+ */
+export function copyClashMessage(from: string, to: string, dest: string, clashes: readonly FileEntry[], total: number): string {
+  const names = clashes.map((c) => c.name);
+  const where = `从 ${from} 复制到 ${to} 的「${normalizePath(dest)}」时，目标中`;
+  const head = names.length === 1 ? `${where}已有 ${names[0]}。` : `${where}已存在 ${names.length} 个同名项目：${listNames(names)}。`;
+  const effect = clashes.some((c) => c.kind === 'dir')
+    ? '覆盖时同名文件夹将合并，其中的同名文件将被替换且无法恢复。'
+    : '覆盖后，目标中原有的同名项目将被替换且无法恢复。';
+  const rest = total - clashes.length;
+  const skip = rest > 0 ? `选择「跳过」将只复制其余 ${rest} 项。` : '';
+  return `${head}${effect}${skip}`;
+}
+
+/**
  * 「移动到…」输入框里的路径 → 绝对路径：以 / 开头的照写；~ 是家目录；其余从项目所在的文件夹算起。
  * 空的返回 null
  */

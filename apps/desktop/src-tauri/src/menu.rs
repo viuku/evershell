@@ -182,6 +182,11 @@ const LAYOUT: &[Top] = &[
             Ours("move-out", "移到新窗口", None),
             Ours("put-back", "放回主窗口", None),
             Sep,
+            // 终端分屏（docs/specs/split-view.md）
+            Ours("split", "并排显示…", None),
+            Ours("split-swap", "交换左右位置", None),
+            Ours("split-off", "取消并排", None),
+            Sep,
             Ours("prev-tab", "上一个标签", Some("Shift+Cmd+[")),
             Ours("next-tab", "下一个标签", Some("Shift+Cmd+]")),
             Sep,

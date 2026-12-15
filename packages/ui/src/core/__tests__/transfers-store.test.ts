@@ -13,6 +13,9 @@ import {
   savedTip,
   trackTransfer,
   transfersStore,
+  copyRouteLines,
+  transferSummary,
+  type TransferItem,
 } from '../transfers-store';
 
 const entries = (...names: string[]) => names.map((name) => ({ name, route: '本机 → /srv', total: 10 }));
@@ -194,5 +197,28 @@ describe('服务器之间复制（docs/specs/tab-windows.md）', () => {
 
     recordUntransferred('copy', 4, route, 40);
     expect(transfersStore.get()[0]).toMatchObject({ dir: 'copy', name: '其余 4 项', route, status: 'error', error: '会话已断开，未传输' });
+  });
+});
+
+describe('传输按钮上的字（远程桌面设计稿第 8 块）', () => {
+  const item = (dir: TransferItem['dir'], status: TransferItem['status'], done = 0, total = 100): TransferItem =>
+    ({ id: `${dir}${status}${done}`, name: 'x', route: 'r', dir, status, done, total, speed: 0, cancelling: false }) as TransferItem;
+
+  it('只有复制时写「复制 N 个」，混着写「传输」；复制也算进数量', () => {
+    expect(transferSummary([item('copy', 'running', 41), item('copy', 'queued')]).label).toBe('复制 2 个 · 20%');
+    expect(transferSummary([item('copy', 'running', 50), item('up', 'running', 54)]).label).toBe('传输 2 个 · 52%');
+    expect(transferSummary([item('up', 'running', 10)]).label).toBe('上传 1 个 · 10%');
+    expect(transferSummary([item('down', 'queued')]).label).toBe('下载 1 个 · 0%');
+  });
+
+  it('都传完了只写「传输」，有失败的带上个数', () => {
+    expect(transferSummary([item('copy', 'done', 100)])).toEqual({ label: '传输', pct: null, failed: 0 });
+    expect(transferSummary([item('copy', 'error')]).label).toBe('传输 · 1 个失败');
+  });
+
+  it('复制的路线拆成来源一行、目标一行；拆不开时整行放第一行', () => {
+    expect(copyRouteLines('web-01:/var/log → db-02:/backup')).toEqual(['web-01:/var/log', '→ db-02:/backup']);
+    expect(copyRouteLines('本机 → /srv')).toEqual(['本机', '→ /srv']);
+    expect(copyRouteLines('奇怪的路线')).toEqual(['奇怪的路线', null]);
   });
 });
