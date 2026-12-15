@@ -1,6 +1,6 @@
 //! 桌面端 Rust 侧：把 ssh-core 包成 Tauri 命令。
 //! 会话管理（`session`）和保险箱（`secrets`）不依赖 Tauri，可以单独测试。
-//! 云同步的加解密命令在 `sync`。AI 接入的本机通道在 `ai_channel`，转接模式（`EverShell mcp`）在 `mcp`。
+//! 云同步的加解密命令在 `sync`，完整备份的命令在 `backup`。AI 接入的本机通道在 `ai_channel`，转接模式（`EverShell mcp`）在 `mcp`。
 //! 远程桌面（会话管理和命令）在 `rdp`，协议在 crates/rdp-core；它和 Windows 共享剪贴板时读写本机剪贴板在 `clipboard`。
 //! SSH 和远程桌面的推送都经 `outlet`（出口），标签换窗口时只换 Channel，连接不动（docs/specs/tab-windows.md）。
 //! 标签移出来的会话小窗（建窗口、转交包、备用小窗）在 `session_windows`，其他独立窗口在 `windows`。
@@ -10,8 +10,10 @@
 
 pub mod ai_channel;
 pub mod ai_files;
+mod backup;
 mod clipboard;
 pub mod commands;
+mod fonts;
 // 拖动实验只在 Mac 的调试版里有，下面用到它的地方都带同样的 cfg（src/lab.rs，施工计划任务 17 删）
 #[cfg(all(debug_assertions, target_os = "macos"))]
 mod lab;
@@ -47,6 +49,7 @@ pub fn run() {
         // 各窗口的收件箱：窗口间消息由 Rust 转发，网页冒充不了别的窗口
         .manage(window_msg::Mailboxes::default())
         .manage(sync::SyncState::default())
+        .manage(backup::BackupState::default())
         .manage(ai_channel::AiChannel::default())
         // 各窗口报上来的菜单状态（其他系统上没有系统菜单栏，命令照样收，只是没处套用）
         .manage(menu::MenuStates::default());
@@ -68,6 +71,8 @@ pub fn run() {
             (label, WindowEvent::Destroyed) => {
                 // 窗口没了，归它的会话一起关掉（正在移动的不归任何窗口，由暂停计时收尾）
                 commands::close_owned(window.app_handle(), label);
+                // 它没写完的备份暂存（解开的机密）也清掉
+                window.state::<backup::BackupState>().discard(label);
                 menu::on_destroyed(window.app_handle(), label);
                 window_msg::on_destroyed(window.app_handle(), label);
                 windows::on_window_destroyed(window.app_handle(), label)
@@ -127,6 +132,7 @@ pub fn run() {
             commands::import_find_local,
             commands::import_find_local_commands,
             commands::local_pick_key_file,
+            fonts::local_monospace_fonts,
             commands::key_inspect,
             commands::secret_get,
             commands::secret_set,
@@ -154,6 +160,12 @@ pub fn run() {
             sync::sync_move_secret,
             sync::sync_key_check,
             sync::sync_known_host_ids,
+            backup::backup_seal,
+            backup::backup_open,
+            backup::backup_existing_secrets,
+            backup::backup_apply_secrets,
+            backup::backup_discard,
+            backup::backup_pick_file,
             windows::editor_window_open,
             windows::editor_set_dirty,
             windows::editor_quit,

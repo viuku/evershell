@@ -379,7 +379,7 @@ function world(opts: { clock?: ReturnType<typeof manualClock> } = {}) {
     };
   };
 
-  const look = { theme: {}, fontSize: 12, isLight: false };
+  const look = { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false };
   /** 一个窗口：新开的会话马上连（真界面里是终端第一次显示时连） */
   const newManager = () => {
     const m = new SessionManager(backend, look, { connectStatus });

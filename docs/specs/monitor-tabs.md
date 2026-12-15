@@ -32,7 +32,7 @@
 
 ### 在服务器上执行什么
 
-沿用现在的做法：每次采样一条 `env LC_ALL=C sh -c "…"`，内容里不能有 `$`、反引号、反斜杠、双引号、`!`（见 `monitor.rs` 开头的注释和测试）。打开开关时在同一条命令末尾追加几段：
+沿用现在的做法：每次采样一条 `env LC_ALL=C sh -c "…"`，内容里不能有 `$`、反引号、反斜杠、双引号、`!`（见 `monitor.rs` 开头的注释和测试）。基础的几段每次都取（`/proc` 下的 uptime、loadavg、stat、meminfo、net/dev、每个进程的 stat 等；2026-12-10 起加上 cgroup 的内存文件，见[解析规则](#解析规则)的“容器里的内存”）。打开开关时在同一条命令末尾追加几段：
 
 | 段 | 命令 | 解析 |
 |---|---|---|
@@ -49,7 +49,15 @@
 
 - **CPU 细分**：`/proc/stat` 第一行前 8 项（user nice system idle iowait irq softirq steal）的差值除以总差值。
 - **网卡**：`/proc/net/dev` 全部网卡含 lo，给累计字节和速率；原来的 `net` 字段照旧不含 lo（状态栏的“全部”是不含 lo 的合计）。
-- **磁盘**：`df -kPT` 的设备、类型、已用三列也带上；没有类型列时类型为空字符串。
+- **磁盘**：`df -kPT` 的设备、类型、已用三列也带上；没有类型列时类型为空字符串。tmpfs、overlay 这类不是真实磁盘的不列，同一设备只留第一个（2026-12-10 起容器里的两处例外见下一条）。
+- **容器里的磁盘**（2026-12-10）：挂在 `/` 上的 overlay（Podman 无 root 运行时是 fuse-overlayfs）是容器自己的根目录，照列；不在 `/` 上的照旧不列（宿主机上的 `/var/lib/docker/overlay2/*/merged`）。容器运行时从宿主机绑定挂载进来的单个文件不列：`/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/etc/localtime`、`/etc/timezone`、Kubernetes 的 `/dev/termination-log`、Podman 的 `/run/.containerenv`（`monitor.rs` 的 `BIND_MOUNTED_FILES`）。`df` 看不出挂载点是文件还是目录，只能按路径认；普通服务器上这些路径不会是挂载点。跳过它们在“同一设备只留第一个”之前，所以同一块盘上的卷（`docker run -v`）排在它们后面也照列。GNU df 自己也去重：同一设备只列挂载点路径最短的一个，所以 Debian 容器挂了 `/data` 卷时列的是 `/data`、不是 `/etc/hosts`，BusyBox 的 df 则三个文件都列。
+- **容器里的内存**（2026-12-10）：`/proc/meminfo` 在容器里是宿主机的（Docker Desktop 上是整个虚拟机的），所以基础采样（[在服务器上执行什么](#在服务器上执行什么)的那条命令）多一段 `CGROUP`，用 `grep` 读几个 cgroup 文件，每行前面带文件名：
+  - cgroup v2：`/sys/fs/cgroup/memory.max`（限制，`max` 是不限）、`memory.current`（用量）、`memory.stat` 里的 `inactive_file`。
+  - cgroup v1：`/sys/fs/cgroup/memory/memory.limit_in_bytes`（不限时是个极大值）、`memory.usage_in_bytes`、`memory.stat` 里的 `total_inactive_file`（没有这行就用 `inactive_file`）。
+  - v2 的限制和用量都有、限制不是 `max` 就用 v2，否则看 v1，都不全就不用。用量照 `docker stats` 的算法减去 inactive_file（随时能回收的文件缓存），inactive_file 不比用量小时不减。
+  - 只有限制大于 0、且小于 `/proc/meminfo` 的 MemTotal 时才换成 cgroup 的数：总量取限制，已用取上面算的用量（超过限制按限制算）。否则照旧，总量是 MemTotal、已用是 MemTotal 减 MemAvailable。普通服务器上读到的是根 cgroup：v2 的根没有 `memory.max`，v1 的根是极大值，都不会换；装了 LXCFS 的容器 MemTotal 已经是限制，也不换。
+  - 交换分区始终用 `/proc/meminfo` 的，容器里也是宿主机的：容器能用多少交换分区要把 `memory.swap.max` 和宿主机的交换分区一起看，拿不准，先不改。CPU 占用（`/proc/stat`）在容器里也是宿主机的，没处理。
+  - 认不出的情况照旧显示宿主机的内存：限制只设在上层 cgroup、容器自己这层是 `max` 的；cgroup v2 上用 `--cgroupns=host` 起的容器（看到的是宿主机的根 cgroup，2026-12-10 实测）。
 - **全部进程**：CPU 占用沿用现在每个进程的差值算法（已经对全部进程算了）；用户、命令行按 pid 从 `PSARGS` 补，位置从 `EXE` 补，对不上的留空字符串。命令行是服务器给的文本：控制字符换成空格，单条最长 1000 个字符。ps 把没有命令行的内核线程显示成 `[进程名]`，读不到程序位置、命令行又是这个样子的，命令行留空；读得到位置的照原样显示（有的木马把自己伪装成 `[kworker]`）。
 - **ss 的行**：按空白切开，开头的 Netid（tcp/udp）和 State（LISTEN/UNCONN/ESTAB…）跳过，接着两个数字（Recv-Q、Send-Q），再是本地地址、对方地址，剩下的拼起来是 `users:(("名字",pid=N,fd=M),…)`，取第一个进程；没有这一段（不是 root 看别人的进程）时 pid 为 null、名字为空。带 `state established` 时 ss 不输出 State 列，所以 State 要按“是不是已知的状态词”判断，不能按位置。不满足这个格式的行（老版本 ss 的表头）跳过。
 - **地址**：最后一个冒号后面是端口；去掉方括号和 `%网卡` 后缀；`::ffff:1.2.3.4` 当作 `1.2.3.4`。`*`、`0.0.0.0`、`::` 是“所有地址”。`listenIp` 照 ss 给的原样，`*` 不改写：新版 ss 的 `*` 是同时收 IPv4、IPv6 的套接字，老版 ss（CentOS 7）的 `*` 是 IPv4 的所有地址，改成哪个都可能错。

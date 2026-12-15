@@ -154,6 +154,7 @@ AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩
 - **看结果**：仓库的 Actions 页（https://github.com/viuku/evershell/actions），提交和 PR 旁边的绿勾、红叉。命令行：`gh run list --workflow check.yml`，`gh run view <运行编号> --log-failed` 只看失败那步的输出。运行失败时 GitHub 默认发邮件给触发它的人：推送触发的是推送的人，每周定时的是最后改过定时设置的人。
 - **`check.sh all` 那步失败**：日志里 `✗` 那一行下面就是出错的片段，和本机一样。完整日志在这次运行页面底部 Artifacts 的 `check-logs` 里（`target/check-logs/` 和 sshd 的日志，留 14 天）：`gh run download <运行编号> -n check-logs`。
 - **先在本机复现**：跑同样的 `scripts/check.sh <范围>`。本机过、CI 不过，多半是环境不同（Rust 版本、macOS 版本、CI 机器慢导致超时），先搜 [pitfalls.md](pitfalls.md)，查清后写进去。
+- **报 `The job was not acquired by Runner of type hosted even after multiple attempts`**：GitHub 的 Mac 机器不够用，排了约 15 分钟没排到就取消了，和代码无关，日志里一步都没跑。照下一条重跑即可，`cargo-deny` 那项不受影响。2026-12-09 头一回跑 CI 时，5 次里有 3 次是这样。
 - **偶发失败**（重跑就过）：Actions 页面点 Re-run failed jobs，或 `gh run rerun <运行编号> --failed`。同一条反复偶发就当 bug 修，不要一直重跑。
 
 ### cargo-deny 报了问题
@@ -200,6 +201,6 @@ AI 最常犯的错是知道规矩、写的时候忘了，所以**新定的规矩
 
 终端回压做完后定的标准（依据调研附录 C 第 4 节）。前两条有自动测试，`scripts/check.sh core desktop` 和 CI 都跑：
 
-- **刷屏时按 Ctrl-C，1 秒内停下**：`yes` 跑着、界面按每秒 10 MB 的保守速度画字，按 Ctrl-C 后 1 秒内停住，积压的输出也画完。测试：`crates/ssh-core/tests/shell.rs` 的 `ctrl_c_stops_flood_quickly_with_slow_terminal`（假服务器）和 `real_openssh_yes_then_ctrl_c`（在 test-sshd 上跑真的 `yes` 10 秒），`apps/desktop/src-tauri/tests/session.rs` 的 `yes_then_ctrl_c_through_session_manager`（经会话管理层，和界面一样按批回执）。
+- **刷屏时按 Ctrl-C，1 秒内停下**：`yes` 跑着、界面按每秒 10 MB 的保守速度画字，按 Ctrl-C 后 1 秒内停住，积压的输出也画完。测试：`crates/ssh-core/tests/shell.rs` 的 `ctrl_c_stops_flood_quickly_with_slow_terminal`（假服务器）和 `real_openssh_yes_then_ctrl_c`（在 test-sshd 上跑真的 `yes` 10 秒），`apps/desktop/src-tauri/tests/session.rs` 的 `yes_then_ctrl_c_through_session_manager`（经会话管理层，和界面一样按批回执）。服务器上的 `yes` 一行写一次时（CentOS 7、Alpine 自带的）要 1–2 秒，这个门槛管不到，原因见 [compatibility.md](compatibility.md#服务器矩阵) 的问题清单。
 - **输出再多，内存不一直涨**：界面还没回执的输出到 256 KB 就停读（`unacked_output_pauses_reading`，做法见 [architecture.md](architecture.md#运行时约定) 的「终端输出回压」）。
 - **没有自动测的：界面那一层**（xterm.js 画字的速度、WebView 占的内存）。改了终端显示相关的代码后，写进回复请所有者在正式版里试：`yes` 跑 10 秒后按 Ctrl-C，约 1 秒内停；`cat` 一个几百 MB 的文件，「活动监视器」里 EverShell 的内存不一直往上涨。出了回归再加 vtebench 基准进 CI。

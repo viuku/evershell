@@ -21,7 +21,7 @@ vault = { path = "../../../crates/vault" }
 # 远程桌面（src/rdp.rs，docs/specs/remote-desktop.md）：协议在 rdp-core，这里只开 TCP、做 TLS
 rdp-core = { path = "../../../crates/rdp-core" }
 # IronRDP 的字节流接到 tokio 上。版本和 rdp-core 里的 IronRDP 一起钉死；不开 reqwest（Kerberos 才用得到）
-ironrdp-tokio = "=0.12.0"
+ironrdp-tokio = "=0.13.0"
 # 远程桌面的 TLS。默认特性会开 aws_lc_rs，必须关掉，只开 ring 和 TLS 1.2（docs/handbook/pitfalls.md）
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 把命令队列接成 rdp-core 要的 Stream；远程指针图像转 base64 推给界面。两个包本来就在依赖树里
@@ -53,16 +53,17 @@ getrandom = "0.3"
 # 这两项 tao、wry 本来就开着，这里写明是因为自己的代码用到了
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSWindow", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+# NSFont、NSFontManager、objc2-core-foundation：终端字体选择列本机等宽字体（src/fonts.rs）
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSFont", "NSFontManager", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSEnumerator", "NSString", "NSURL"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 # 远程桌面测试（tests/rdp.rs）在本机起一个 RDP 服务器：连接流程（协商、CredSSP、能力交换）用 IronRDP 的服务端状态机，
-# 和 rdp-core 的 IronRDP 是同一批、版本一起钉死。不用现成的 ironrdp-server：它最新的 0.13.0 还依赖旧一批的
-# IronRDP，两批钉死的 picky 预发布版本互相冲突，Cargo 解不出来（docs/handbook/pitfalls.md）
-ironrdp-acceptor = "=0.12.0"
-ironrdp-connector = "=0.12.0"
-ironrdp-pdu = "=0.11.0"
+# 和 rdp-core 的 IronRDP 是同一批、版本一起钉死。当初不用现成的 ironrdp-server，是因为它那时的 0.13.0 依赖旧一批的
+# IronRDP，两批钉死的 picky 预发布版本互相冲突，Cargo 解不出来（docs/handbook/pitfalls.md）；0.14.0 已同批，暂未换回
+ironrdp-acceptor = "=0.13.0"
+ironrdp-connector = "=0.13.0"
+ironrdp-pdu = "=0.11.1"
 # 测试里现生成服务器证书，加密后端用 ring
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

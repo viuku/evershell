@@ -214,7 +214,7 @@ function setup(script: (opts: ConnectOptions, n: number) => Step) {
       } as unknown as SshSession;
     },
   } as unknown as SshBackend;
-  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false }, { connectStatus: status, now: () => clock });
+  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, { connectStatus: status, now: () => clock });
   const internals = manager as unknown as { connect(entry: unknown): Promise<void>; entries: Map<string, unknown> };
   const open = (opts: Partial<OpenSessionOptions> = {}) => {
     const id = manager.openSession({

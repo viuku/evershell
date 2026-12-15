@@ -149,7 +149,7 @@ function setup(inner: RdpPlatform | null = createMockRdp(), screen = { dpr: 1 })
     rdp: wrapped?.platform,
     connect: () => Promise.reject(new Error('测试里不连 SSH')),
   } as unknown as SshBackend;
-  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false }, {
+  const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, {
     connectStatus: new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS),
     mac: true,
     devicePixelRatio: () => screen.dpr,
@@ -656,7 +656,7 @@ describe('断开和自动重连', () => {
       } satisfies RdpPlatform,
       connect: () => Promise.reject(new Error('测试里不连 SSH')),
     } as unknown as SshBackend;
-    const manager = new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false }, { connectStatus: status, mac: true });
+    const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, { connectStatus: status, mac: true });
     const id = manager.openSession({ serverId: 'srv9', name: 'w', host: 'w', port: 3389, user: 'a', auth: { type: 'password', password: 'p' }, proto: 'rdp' });
     manager.rdp(id)!.start({ width: 800, height: 600 });
     await flush(10);

@@ -15,6 +15,7 @@ import {
   tabNeedsEdge,
   terminalAppearance,
   terminalBgImage,
+  terminalFontStack,
   toXtermTheme,
   type ResolvedScheme,
 } from '../core/terminal-appearance';
@@ -48,8 +49,13 @@ export function useTerminalLook(): { look: TerminalLook; resolved: ResolvedSchem
 
   const resolved = useMemo(() => resolveScheme(appearance, scheme), [appearance, scheme]);
   const look = useMemo<TerminalLook>(
-    () => ({ theme: toXtermTheme(resolved, !!bgImage), fontSize: appearance.fontSize, isLight: resolved.isLight }),
-    [resolved, bgImage, appearance.fontSize],
+    () => ({
+      theme: toXtermTheme(resolved, !!bgImage),
+      fontSize: appearance.fontSize,
+      fontFamily: terminalFontStack(appearance.fontFamily),
+      isLight: resolved.isLight,
+    }),
+    [resolved, bgImage, appearance.fontSize, appearance.fontFamily],
   );
 
   // 终端配色暴露成变量：终端区底色（也是选中会话标签的底色）、前景色

@@ -5,26 +5,26 @@ version.workspace = true
 license.workspace = true
 
 # IronRDP 全是 0.x，一年好几批破坏性改动：版本钉死，升级当成一次单独的改动来做（docs/specs/remote-desktop.md「新依赖」）。
-# 下面这批是 2026-10-27/28 一起发的，互相依赖的版本对得上；sspi 跟着 connector 走
+# 下面这批是 2026-12-11/14 一起发的（connector 0.13 这一代），互相依赖的版本对得上；sspi 跟着 connector 走
 [dependencies]
-ironrdp-pdu = "=0.11.0"
+ironrdp-pdu = "=0.11.1"
 # 按着哪些键、哪些鼠标键的记录；松开全部、同步锁定键都靠它
 ironrdp-input = "=0.9.0"
 # 连接流程（协商、CredSSP、许可、能力交换）的状态机
-ironrdp-connector = "=0.12.0"
+ironrdp-connector = "=0.13.0"
 # 连上之后的收发：解画面、指针、通道
-ironrdp-session = "=0.13.0"
+ironrdp-session = "=0.14.1"
 # 解码后的整幅画面和像素格式
-ironrdp-graphics = "=0.11.0"
+ironrdp-graphics = "=0.11.2"
 # 把上面的状态机接到任意字节流上（不绑 tokio，WASM 也能用）
-ironrdp-async = "=0.12.0"
+ironrdp-async = "=0.13.0"
 # 动态通道和其上的“调分辨率”通道
-ironrdp-dvc = "=0.10.0"
-ironrdp-displaycontrol = "=0.10.0"
+ironrdp-dvc = "=0.10.1"
+ironrdp-displaycontrol = "=0.11.0"
 # 剪贴板通道（只用文字）
-ironrdp-cliprdr = "=0.9.0"
+ironrdp-cliprdr = "=0.9.1"
 # 声音通道；只用协议和 PCM / ADPCM 解码，不开播放（cpal）和 opus
-ironrdp-rdpsnd = "=0.11.0"
+ironrdp-rdpsnd = "=0.11.1"
 # TLS 由宿主跑，这里只出配置。只开 ring：aws-lc-rs 编不出 WASM，也不想正式包里多一套 C 加密库。
 # 不用 ironrdp-tls：它“接受任何证书”的模式连握手签名都不校验，还会按 SSLKEYLOGFILE 写出会话密钥
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }

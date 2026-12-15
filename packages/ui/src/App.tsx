@@ -27,6 +27,7 @@ import { SessionView } from './components/SessionView';
 import { MonitorSidebar } from './components/sidebar/MonitorSidebar';
 import { StatusBar } from './components/StatusBar';
 import { SyncDialog } from './components/sync/SyncDialog';
+import { BackupDialog } from './components/backup/BackupDialog';
 import { TabBar } from './components/TabBar';
 import { contentColor, sessionOptions, useFullscreen, useRdpActions, useReconnect, useSessionPrompts, useTerminalLook } from './components/use-session-host';
 import { createAiChannel } from './core/ai-channel';
@@ -141,6 +142,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   // 云同步只在主窗口跑（docs/specs/sync.md），其他窗口改的数据经 store-sync 传过来
   useEffect(() => startSync(backend), [backend]);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
   const openSync = () => {
     const reason = syncUnavailableReason();
     if (reason) void dialogs.alert('云同步', reason);
@@ -709,6 +711,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       onSelect: () => openManager(true),
     },
     { label: '导出连接…', onSelect: exportAll },
+    ...(backend.backup ? [{ label: '备份与恢复…', onSelect: () => setBackupOpen(true) } as MenuItem] : []),
     { label: '云同步…', onSelect: openSync },
     ...(ai ? [{ label: 'AI 接入…', onSelect: openAiAccess } as MenuItem] : []),
     { type: 'separator' },
@@ -818,6 +821,9 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           <EditConnectionDialog backend={backend} target={{ mode: 'edit', server: editing }} onClose={() => setEditing(null)} onSaved={() => {}} />
         )}
         {syncOpen && <SyncDialog onClose={() => setSyncOpen(false)} />}
+        {backupOpen && backend.backup && (
+          <BackupDialog backend={backend} platform={backend.backup} onClose={() => setBackupOpen(false)} />
+        )}
         {aiOpen && aiAccess && <AiAccessDialog access={aiAccess} onClose={() => setAiOpen(false)} />}
         {floatingEditor && editorPorts && (
           <Suspense fallback={null}>

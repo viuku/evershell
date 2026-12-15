@@ -27,7 +27,7 @@
 - **症状**：编 wasm32 时 aws-lc-rs 编不过；或者 russh 报 `requires enabling either the ring or aws-lc-rs feature`。
 - **处理**：根目录 `Cargo.toml` 的 `[workspace.dependencies]` 里 russh 关掉默认特性、只开 `ring`，桌面端也用 ring，两边一致。远程桌面的 rustls（`crates/rdp-core`）和 tokio-rustls（桌面端）同样关掉默认特性、只开 `ring`：tokio-rustls 的默认特性会开 `aws_lc_rs`。
 - **加新依赖时**（rustls、reqwest、各种加密库）先确认它不会把 aws-lc-rs 拉进来：`cargo tree -e normal,build --target all -i aws-lc-rs`，报“找不到这个包”或 `nothing to print` 才是对的。`scripts/check-guards.sh` 每次都查这张图。
-- **Cargo.lock 里有 aws-lc-rs，实际并不编译（2026-12-09）**：IronRDP 依赖的 sspi 0.23 默认特性是 `aws-lc-rs = ["rustls?/aws-lc-rs", …]`，这是“弱依赖特性”（`?`）：只在 rustls 本来就被启用时才打开它的 aws-lc-rs。我们没开 sspi 用到 rustls 的特性，所以 aws-lc-rs 不会编译；但 Cargo 生成 Cargo.lock 时不区分这种情况，照样把 aws-lc-rs、aws-lc-sys 写进去。所以别再 grep Cargo.lock 判断，要看 `cargo tree` 的实际编译图。测试专用的依赖（`-e dev`）不算在内：它们不进正式包，也不编 WASM。
+- **Cargo.lock 里有 aws-lc-rs，实际并不编译（2026-12-09）**：IronRDP 依赖的 sspi（0.23、0.24 都是）默认特性是 `aws-lc-rs = ["rustls?/aws-lc-rs", …]`，这是“弱依赖特性”（`?`）：只在 rustls 本来就被启用时才打开它的 aws-lc-rs。我们没开 sspi 用到 rustls 的特性，所以 aws-lc-rs 不会编译；但 Cargo 生成 Cargo.lock 时不区分这种情况，照样把 aws-lc-rs、aws-lc-sys 写进去。所以别再 grep Cargo.lock 判断，要看 `cargo tree` 的实际编译图。测试专用的依赖（`-e dev`）不算在内：它们不进正式包，也不编 WASM。sspi 0.24 的这个默认特性还顺带开了 `rustls-native-certs`（读系统根证书），它会编译进来，但只在 sspi 自己联网（Kerberos）时用，我们不走那条路（2026-12-16）。
 
 ### ring 编 WASM 要用 llvm-ar（M0）
 
@@ -43,14 +43,14 @@
 
 ### 随机数：getrandom 每个大版本都要打开浏览器后端（M0）
 
-wasm32 下 getrandom 不开浏览器后端就编不过。2026-12-09 的情况：ring 用 0.2，要开 `js` 特性（`crates/ssh-core/Cargo.toml` 里用 `getrandom_02` 这个别名引入）；vault 和 ssh-core 自己写了 0.3，开 `wasm_js` 特性；russh 0.64 用 0.4，它自己的 `Cargo.toml` 已经开了 `wasm_js`，不用我们管。新 crate 在 wasm32 下要用随机数，先查它拉进来的是哪个大版本（`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i getrandom@0.4`，大版本号换着查；`Cargo.lock` 里能看到有哪几个版本），再照抄对应的那行。
+wasm32 下 getrandom 不开浏览器后端就编不过。2026-12-09 的情况：ring 用 0.2，要开 `js` 特性（`crates/ssh-core/Cargo.toml` 里用 `getrandom_02` 这个别名引入）；vault 和 ssh-core 自己写了 0.3，开 `wasm_js` 特性；russh 0.66 用 0.4，它自己的 `Cargo.toml` 已经开了 `wasm_js`，不用我们管。新 crate 在 wasm32 下要用随机数，先查它拉进来的是哪个大版本（`cargo tree -p ssh-wasm --target wasm32-unknown-unknown -i getrandom@0.4`，大版本号换着查；`Cargo.lock` 里能看到有哪几个版本），再照抄对应的那行。
 
 **rustls 编 WASM 还要再开两个开关（2026-12-09）**：`crates/rdp-core` 用 rustls（ring 后端），IronRDP 和 rustls 间接用到 getrandom 0.2、0.3、0.4 三代，三代都要开上面那种浏览器开关；另外 ring 要开 `wasm32_unknown_unknown_js`（否则 rustls 签名、生成密钥时取不到系统随机数），rustls-pki-types 要开 `web`（rustls 有几处直接取当前时间，不开在浏览器里编不过）。这两个包本来就在依赖树里，只是在 `[target.'cfg(target_arch = "wasm32")'.dependencies]` 里给它们加特性，写法见 `crates/rdp-core/Cargo.toml`。
 
 ### russh 的定时器在浏览器里 panic（M0，vendor 补丁）
 
 - **原因**：russh 直接调 `tokio::time`，它依赖 `std::time::Instant`，wasm32 上没有实现。
-- **处理**：`vendor/russh` 是打了补丁的 russh 0.64.1，根 `Cargo.toml` 的 `[patch.crates-io]` 指过去。同一个补丁还修了 CHANNEL_CLOSE（客户端先关的通道收不到退出事件）。改动和升级步骤见 [vendor/README.md](../../vendor/README.md)。
+- **处理**：`vendor/russh` 是打了补丁的 russh（2026-12-09 是 0.66.1），根 `Cargo.toml` 的 `[patch.crates-io]` 指过去。同一个补丁还修了 CHANNEL_CLOSE（客户端先关的通道收不到退出事件）。改动和升级步骤见 [vendor/README.md](../../vendor/README.md)。
 - **注意**：升级 russh 必须重新打补丁；上游修好后删掉 vendor 和 `[patch.crates-io]`。
 
 ### 内核里起后台任务、计时，都要走内核自己的函数
@@ -130,8 +130,8 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 
 - **症状**：所有者在编辑连接里点私钥的「选择…」，选了 OneDrive 里的私钥，界面上什么都没变。私钥文件没有隐藏。
 - **原因（按 WebKit 的已知问题推断，没在所有者的文件上确认）**：`<input type="file">` 选中的文件由 WKWebView 的网页进程去读。OneDrive、iCloud 里“仅在线”的文件本机只有占位，网页进程读不出内容（WebKit bug 191069、226090 是同一类问题），`file.text()` 失败。原来的代码没接住这个失败，所以看起来没反应。
-- **现在的处理**：桌面端选私钥改走 Rust：`apps/desktop/src-tauri/src/local_file.rs` 自己弹系统的选文件框（NSOpenPanel），再由应用进程读文件，系统会先把文件下载下来；前端接口是 `SshBackend.pickPrivateKeyFile`。网页端照旧用网页的选文件框，读失败时提示先把文件下载到本机。
-- **还没处理的**：上传文件（选文件框和拖进文件区都是）、导入别的软件的配置、终端背景图还走网页读文件，云盘里“仅在线”的文件一样会读不出来，要改时照这个办法。拖进文件区上传的读不出来时，文件区会提示「无法读取…，已跳过」，不会没反应。
+- **现在的处理**：桌面端选私钥改走 Rust：`apps/desktop/src-tauri/src/local_file.rs` 自己弹系统的选文件框（NSOpenPanel），再由应用进程读文件，系统会先把文件下载下来；前端接口是 `SshBackend.pickPrivateKeyFile`。导入完整备份同样走 Rust（2026-12-10，`BackupPlatform.pickFile`，`apps/desktop/src-tauri/src/backup.rs` 的 `backup_pick_file`），读文件共用 `local_file.rs` 的 `read_text_file`。网页端照旧用网页的选文件框，读失败时提示先把文件下载到本机。
+- **还没处理的**：上传文件（选文件框和拖进文件区都是）、导入别的软件的配置、终端背景图还走网页读文件，云盘里“仅在线”的文件一样会读不出来，要改时照这个办法。另外 `local_file::pick_one` 在 Mac 以外的系统上直接报「当前系统暂不支持选择私钥文件…」，导入备份也会用到这句，做 Windows 版时要按用途分开写。拖进文件区上传的读不出来时，文件区会提示「无法读取…，已跳过」，不会没反应。
 
 ### 网页里读剪贴板，系统先弹「粘贴」小按钮（2026-12-09）
 
@@ -303,7 +303,14 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **症状**：在 dev-dependencies 里加 `ironrdp-server`，`cargo` 报 `failed to select a version for picky`。
 - **原因**：ironrdp-server 最新的 0.13.0 还依赖旧一批的 IronRDP（ironrdp-acceptor 0.10 → ironrdp-connector 0.10），它钉死 `picky = "=7.0.0-rc.25"`；我们用的 ironrdp-connector 0.12 钉死 `=7.0.0-rc.26`。预发布版本钉死后 Cargo 不会挑一个两边都满足的，解不出来。
 - **处理**：`apps/desktop/src-tauri/tests/rdp.rs` 用同一批的 ironrdp-acceptor 0.12（服务端的协商、CredSSP、能力交换状态机）自己搭测试服务器，连上之后发位图、收键盘、发断开原因这几样自己写。顺带的好处：TLS 也是测试自己做的，能数出证书没通过时服务器在 TLS 之后收到的字节数（必须是 0，即没有发出任何 CredSSP 数据）。
-- **以后**：ironrdp-server 出了依赖 connector 0.12 以后版本的新版，可以考虑换回去，测试服务器能少写一些。
+- **以后**：2026-12-14 发的 ironrdp-server 0.14.0 已经和 connector 0.13 同一批，可以考虑换回去，测试服务器能少写一些；2026-12-16 升级时没换，自己搭的测试服务器照旧能用。
+
+### IronRDP 0.12 和 russh 0.66 解不出来（2026-12-12）
+
+- **症状**：主线把 russh 升到 0.66.1 后，合进带远程桌面的分支，`cargo` 报 `failed to select a version for pkcs1`。
+- **原因**：russh 0.66 和它用的 ssh-key 0.7.0-rc.13 要 `pkcs1`、`rsa` 的正式版（0.8.0、0.10.0）；IronRDP 0.12 那一批（connector 0.12 → picky 7.0.0-rc.26、sspi 0.23）把它们钉在预发布版（`=0.8.0-rc.4`、`=0.10.0-rc.18`）。Cargo 把 0.8.0-rc.4 和 0.8.0 算作同一档，同一档只能留一个版本；改 vendor 里的 russh 也绕不过 ssh-key。
+- **处理**：等 IronRDP 0.13 这一代（2026-12-14 发布，picky 7.0.0-rc.31、sspi 0.24 都用正式版）整批升级后再合。
+- **以后**：升 russh 或 IronRDP 之前，先用 `cargo info <包>@<版本>` 看两边对 `rsa`、`pkcs1`、`picky` 的要求能不能同时满足。
 
 ### 本机测试服务器是 macOS
 

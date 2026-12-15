@@ -1,8 +1,9 @@
 //! 网页端 SSH：ssh-core 跑在浏览器里，中转服务只负责 WebSocket ↔ TCP 字节转发，
-//! 所以密码和私钥不会经过中转。
+//! 所以密码和私钥不会经过中转。完整备份的加解密（`backupSeal` / `backupOpen`）也在这里导出。
 #![cfg(target_arch = "wasm32")]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -21,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
+use zeroize::Zeroizing;
 
 enum Cmd {
     Data(Vec<u8>),
@@ -381,6 +383,42 @@ impl WebSession {
     async fn sftp(&self) -> Result<Sftp, JsError> {
         self.conn.sftp().await.map_err(js_err)
     }
+}
+
+/// 加密完整备份（docs/specs/backup.md），返回文件内容。网页端没有保险箱，备份里不带机密。
+/// 口令由前端先做 NFC 规范化；派生要占住主线程 1～3 秒
+#[wasm_bindgen(js_name = backupSeal)]
+pub fn backup_seal(passphrase: String, created_at: String, app: String, data: String) -> Result<String, JsError> {
+    let passphrase = Zeroizing::new(passphrase);
+    let contents = vault::backup::Contents {
+        app,
+        data,
+        secrets: BTreeMap::new(),
+    };
+    vault::backup::seal(&passphrase, &created_at, &contents).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// 解密完整备份，返回 `{ createdAt, app, data, secretIds }`（types.ts 的 BackupOpenResult）。
+/// 网页端现在不保存密码和私钥，导回时跳过：用 `open_ids` 只取编号，机密的值不解码、不复制，
+/// WASM 内存里除了解密出来、用完清零的那份明文，不留别的副本（见 vault::backup 开头的已知残留）
+#[wasm_bindgen(js_name = backupOpen)]
+pub fn backup_open(passphrase: String, file: String) -> Result<JsValue, JsError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Opened {
+        created_at: String,
+        app: String,
+        data: String,
+        secret_ids: Vec<String>,
+    }
+    let passphrase = Zeroizing::new(passphrase);
+    let opened = vault::backup::open_ids(&passphrase, &file).map_err(|e| JsError::new(&e.to_string()))?;
+    to_js(&Opened {
+        created_at: opened.created_at,
+        app: opened.app,
+        data: opened.data,
+        secret_ids: opened.secret_ids,
+    })
 }
 
 /// 调界面给的函数问用户，等它返回的 Promise。不是字符串数组（null、取消）、出错都算取消

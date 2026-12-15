@@ -270,6 +270,8 @@ export type ReconnectRequest = (session: SessionInfo) => void | Promise<void>;
 export interface TerminalLook {
   theme: ITheme;
   fontSize: number;
+  /** 终端的字体设置，拼好的整串（core/terminal-appearance.ts 的 terminalFontStack，docs/specs/terminal-font.md） */
+  fontFamily: string;
   /** 终端是不是浅色底，搜索高亮按它挑颜色 */
   isLight: boolean;
 }
@@ -298,7 +300,6 @@ export const RECONNECT_HINT = '\x1b[90m[按回车键重新连接]\x1b[0m\r\n';
 const AI_ENDED_LINE = '\r\n\x1b[90m[AI 已结束使用]\x1b[0m\r\n';
 /** 搬出失败接回时 AI 的状态机没能原样带回：等着的调用拿这句 */
 const AI_REINIT = 'AI 标签页已重新初始化，请重试';
-const FONT_FAMILY = '"SF Mono", Menlo, Monaco, Consolas, "Cascadia Mono", "Liberation Mono", monospace';
 
 /**
  * 持有所有标签页、终端实例和连接状态，不依赖具体后端。
@@ -437,7 +438,7 @@ export class SessionManager {
   ): Entry {
     const term = new Terminal({
       cursorBlink: true,
-      fontFamily: FONT_FAMILY,
+      fontFamily: this.look.fontFamily,
       fontSize: this.look.fontSize,
       lineHeight: 1.1,
       scrollback: 5000,
@@ -817,6 +818,8 @@ export class SessionManager {
     for (const entry of this.entries.values()) {
       entry.term.options.theme = this.themeFor(entry);
       entry.term.options.fontSize = look.fontSize;
+      // 换字体后 xterm 重新量字宽，下面的 fit 按新字宽重算行列数
+      entry.term.options.fontFamily = look.fontFamily;
     }
     if (this.snapshot.activeId) this.fit(this.snapshot.activeId);
   }

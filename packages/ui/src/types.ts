@@ -216,6 +216,7 @@ export interface MonitorSnapshot {
   /** CPU 时间按用途分；第一次采样为 null */
   cpuDetail: CpuDetail | null;
   cpuCores: number;
+  /** 容器里 cgroup 限得比宿主机内存小时，是容器的限制和用量；交换分区总是宿主机的 */
   memTotal: number;
   memUsed: number;
   swapTotal: number;
@@ -229,7 +230,7 @@ export interface MonitorSnapshot {
    * cpuPercent 是两次采样之间的占用，和 top 一样 100 表示占满一个核，可以超过 100；第一次采样为 0。
    */
   procs: { pid: number; name: string; memBytes: number; cpuPercent: number }[];
-  /** 真实文件系统的挂载点（不含 tmpfs、overlay 等）。device 如 /dev/vda1，fsType 如 ext4，拿不到时为空字符串 */
+  /** 真实文件系统的挂载点（不含 tmpfs、overlay 等；容器的根目录 overlay 例外）。device 如 /dev/vda1，fsType 如 ext4，拿不到时为空字符串 */
   disks: { mount: string; size: number; used: number; avail: number; device: string; fsType: string }[];
   /** 磁盘那条命令卡住了（比如挂死的网络盘），disks 是上次的结果；旧后端不给时当 false */
   disksStale?: boolean;
@@ -446,6 +447,46 @@ export interface SyncPlatform {
   readonly disabledReason?: string;
   /** 预览用的假同步服务器；正式平台不给，用全局 fetch */
   fetch?: typeof fetch;
+}
+
+/** 解开一份完整备份的结果：机密只给编号，原文留在平台那一头等 applySecrets（docs/specs/backup.md） */
+export interface BackupOpenResult {
+  /** 外层明文里的导出时间（ISO 8601） */
+  createdAt: string;
+  /** 导出它的软件和版本，如「EverShell 0.1.0」，只用于显示 */
+  app: string;
+  /** 备份里 data 那一项的 JSON 原文，由 core/backup 解析、清理 */
+  data: string;
+  /** 备份里机密的条目编号（`<id>.password` 这类） */
+  secretIds: string[];
+}
+
+/**
+ * 完整备份（docs/specs/backup.md）。文件格式、口令派生、加解密都在 Rust（crates/vault/src/backup.rs），
+ * 机密原文只在平台那一头：导出时平台自己去保险箱取，导回时留在平台内存里，前端只碰编号和密文。
+ * 口令交进来之前由前端做 NFC 规范化
+ */
+export interface BackupPlatform {
+  /** 加密备份，返回文件内容（UTF-8 的 JSON 文本）。secretIds 是要带上的保险箱条目，不存在的跳过；没有保险箱的平台忽略 */
+  seal(passphrase: string, createdAt: string, app: string, data: string, secretIds: string[]): Promise<string>;
+  /** 解密备份文件。口令不对、文件被改过、格式不认识都抛错，文案直接给用户看。会替换掉上一次 open 留下的机密 */
+  open(passphrase: string, file: string): Promise<BackupOpenResult>;
+  /** ids 里本机保险箱已经有的那些（只查有没有，不读内容）；没有保险箱的平台返回空 */
+  existingSecrets(ids: string[]): Promise<string[]>;
+  /**
+   * 把上一次 open 留下的机密写进保险箱，一次写完（要么全写、要么都不写），写完清掉暂存。
+   * from 是备份里的编号，to 是本机编号；to 只能以 .password / .privateKey / .passphrase 结尾。
+   * 没有保险箱的平台（网页端）不提供
+   */
+  applySecrets?(writes: { from: string; to: string }[]): Promise<void>;
+  /** 清掉上一次 open 留下的机密（取消、出错、导回完成后都调） */
+  discard(): Promise<void>;
+  /**
+   * 桌面端：弹系统的选文件框选一个备份文件，由应用进程读出来。云盘里“仅在线”的文件网页内核读不出来
+   * （docs/handbook/pitfalls.md），备份又常放在云盘里。取消返回 null；读不了、超过 64 MB、不是文本时抛错（文案直接给用户看）。
+   * 网页端没有这项，用网页的选文件框
+   */
+  pickFile?(): Promise<LocalTextFile | null>;
 }
 
 /** 别的 SSH 软件默认存配置的位置，以及在那里读到的文件。一键导入用，见 core/importers/local.ts */
@@ -707,6 +748,8 @@ export interface SshBackend {
   readonly secrets: SecretStore;
   /** 云同步要的平台能力（docs/specs/sync.md）。网页端没有：M2 不支持同步 */
   readonly sync?: SyncPlatform;
+  /** 完整备份的加解密（docs/specs/backup.md）。没有这项的平台不显示「备份与恢复」 */
+  readonly backup?: BackupPlatform;
   /** 把本地生成的文件（如导出的连接）存给用户：桌面端存进“下载”目录并返回完整路径；网页端交给浏览器下载并返回文件名 */
   saveFile(name: string, data: Uint8Array): Promise<string>;
   /**
@@ -735,6 +778,11 @@ export interface SshBackend {
    * 私钥库要用（docs/specs/key-library.md）；网页端不保存私钥，没有这项
    */
   inspectPrivateKey?: (privateKey: string, passphrase?: string) => Promise<PrivateKeyInfo>;
+  /**
+   * 本机装的等宽字体的名字（CSS 里能直接用的字体族名），终端字体选择用（docs/specs/terminal-font.md）。
+   * 平台列不出时返回 null；没有这项或返回 null 时，界面改用 core/fonts.ts 检测常见字体（网页端就是这样）
+   */
+  listFonts?(): Promise<string[] | null>;
   /**
    * 点了主窗口的关闭按钮（桌面端）：handler 返回 true 才真的关，用来先问一句“确定关闭窗口吗”。
    * 返回取消函数。网页端关页签由浏览器管，没有这项

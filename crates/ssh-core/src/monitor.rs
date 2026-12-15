@@ -24,12 +24,21 @@ const COMMAND_HEAD: &str = "env LC_ALL=C sh -c \"";
 /// （第 1、14、15、24、2 项），整行五十多项原样传回来每次要多几十 KB。comm 在括号里，
 /// 可能含空格和右括号，所以用最后一个右括号定位。awk 不能写 `$0` 和字符串常量，
 /// 所以用 getline 读进变量、用正则找括号；只截取不做加法，老版 mawk 会把超过 2^31 的数打成科学计数法。
+///
+/// `/proc/meminfo` 在容器里是宿主机的，所以再读 cgroup 的内存限制和用量（[`parse_cgroup_memory`]）：
+/// v2 在 `/sys/fs/cgroup/memory.*`，v1 在 `/sys/fs/cgroup/memory/memory.*`。容器里这里就是容器自己的 cgroup；
+/// 普通服务器上是根 cgroup，v2 的根没有 `memory.max`，v1 的根是不限（极大值），都不会用上。
+/// 一次读几个文件，grep 会在每行前面加上文件名，不用 `$` 也分得清；`memory.stat` 只取 `inactive_file` 那一两行。
 const BASE: &str = "\
 echo ==UPTIME==; cat /proc/uptime; \
 echo ==LOADAVG==; cat /proc/loadavg; \
 echo ==STAT==; head -n1 /proc/stat; \
 echo ==CORES==; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo; \
 echo ==MEMINFO==; cat /proc/meminfo; \
+echo ==CGROUP==; \
+grep -s ^ /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current \
+/sys/fs/cgroup/memory/memory.limit_in_bytes /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null; \
+grep -s inactive_file /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory/memory.stat 2>/dev/null; \
 echo ==NETDEV==; cat /proc/net/dev; \
 echo ==PAGESIZE==; getconf PAGESIZE 2>/dev/null; \
 echo ==PROCS==; cat /proc/[0-9]*/stat 2>/dev/null | awk 'BEGIN{while((getline l)>0){\
@@ -136,8 +145,10 @@ pub struct MonitorSnapshot {
     /// CPU 时间按用途分；第一次采样为 None
     pub cpu_detail: Option<CpuDetail>,
     pub cpu_cores: u32,
+    /// 容器里 cgroup 限制了内存、且限得比 /proc/meminfo 的总量小时，是 cgroup 的限制和用量（算法见 `parse_cgroup_memory`）
     pub mem_total: u64,
     pub mem_used: u64,
+    /// 交换分区总是 /proc/meminfo 的，容器里也是宿主机的
     pub swap_total: u64,
     pub swap_used: u64,
     /// 各网卡（不含 lo）的速率；第一次采样还算不出速率，为空
@@ -146,7 +157,7 @@ pub struct MonitorSnapshot {
     pub ifaces: Vec<IfaceStat>,
     /// 内存前 [`TOP_PROCS`] 和 CPU 前 [`TOP_PROCS`] 的并集，按内存从高到低
     pub procs: Vec<ProcInfo>,
-    /// 真实文件系统的挂载点（不含 tmpfs、overlay 等）
+    /// 真实文件系统的挂载点（不含 tmpfs、overlay 等；容器的根目录 overlay 例外）
     pub disks: Vec<DiskInfo>,
     /// `disks` 不是最新的：最近一次 `df` 超时（服务器上可能有挂死的网络文件系统），
     /// 给的是之前取到的（一次都没取到时为空）
@@ -402,7 +413,15 @@ pub fn parse(output: &str) -> Option<Sample> {
     let uptime = parse_uptime(section("UPTIME"))?;
     let load = parse_loadavg(section("LOADAVG"))?;
     let (cpu, cpu_times) = parse_stat(section("STAT"))?;
-    let (mem_total, mem_used, swap_total, swap_used) = parse_meminfo(section("MEMINFO"))?;
+    let (mut mem_total, mut mem_used, swap_total, swap_used) = parse_meminfo(section("MEMINFO"))?;
+    // 容器里 /proc/meminfo 是宿主机的；cgroup 限得比它小才换成 cgroup 的数。交换分区仍用 /proc/meminfo
+    if let Some((limit, used)) = parse_cgroup_memory(section("CGROUP"))
+        && limit > 0
+        && limit < mem_total
+    {
+        mem_total = limit;
+        mem_used = used.min(limit);
+    }
     let cores = parse_cores(section("CORES")).unwrap_or(0);
     // 取不到页大小时按最常见的 4K 算
     let page_size = section("PAGESIZE")
@@ -608,6 +627,60 @@ fn parse_meminfo(lines: &[&str]) -> Option<(u64, u64, u64, u64)> {
         swap_total,
         swap_total.saturating_sub(swap_free),
     ))
+}
+
+/// cgroup 的内存限制和用量（字节），解析采样命令里 grep 出来的 `文件名:内容` 行。
+/// 先看 v2（`memory.max`、`memory.current`），再看 v1（`memory.limit_in_bytes`、`memory.usage_in_bytes`）；
+/// 限制是 `max`（v2 的不限）、文件不在、或限制和用量缺一项时，那一版不算。
+/// 用量照 `docker stats` 扣掉 `memory.stat` 里的 `inactive_file`（v1 用含子组的 `total_inactive_file`），
+/// 那是随时能回收的文件缓存；它不比用量小时不扣。v1 的“不限”是个极大值，由调用方和 MemTotal 比较时排除
+fn parse_cgroup_memory(lines: &[&str]) -> Option<(u64, u64)> {
+    #[derive(Default)]
+    struct Mem {
+        limit: Option<u64>,
+        usage: Option<u64>,
+        inactive_file: Option<u64>,
+    }
+    let (mut v2, mut v1) = (Mem::default(), Mem::default());
+    let mut v1_inactive_own = None;
+    for line in lines {
+        // 内容里没有冒号，文件名在最后一个冒号前面
+        let Some((path, value)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let num = || value.parse::<u64>().ok();
+        let stat = |key: &str| {
+            value
+                .strip_prefix(key)
+                .and_then(|v| v.strip_prefix(' '))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        if path.ends_with("/cgroup/memory.max") {
+            v2.limit = num();
+        } else if path.ends_with("/cgroup/memory.current") {
+            v2.usage = num();
+        } else if path.ends_with("/cgroup/memory.stat") {
+            v2.inactive_file = v2.inactive_file.or(stat("inactive_file"));
+        } else if path.ends_with("/memory/memory.limit_in_bytes") {
+            v1.limit = num();
+        } else if path.ends_with("/memory/memory.usage_in_bytes") {
+            v1.usage = num();
+        } else if path.ends_with("/memory/memory.stat") {
+            v1.inactive_file = v1.inactive_file.or(stat("total_inactive_file"));
+            v1_inactive_own = v1_inactive_own.or(stat("inactive_file"));
+        }
+    }
+    v1.inactive_file = v1.inactive_file.or(v1_inactive_own);
+    let pick = |m: &Mem| {
+        let (limit, usage) = (m.limit?, m.usage?);
+        let used = match m.inactive_file {
+            Some(cache) if cache < usage => usage - cache,
+            _ => usage,
+        };
+        Some((limit, used))
+    };
+    pick(&v2).or_else(|| pick(&v1))
 }
 
 /// /proc/net/dev：`iface: rx_bytes ... (共 8 项) tx_bytes ...`，含 lo
@@ -1109,8 +1182,25 @@ const PSEUDO_FS_NAMES: &[&str] = &[
     "pstore", "mqueue", "hugetlbfs", "binfmt_misc", "systemd-1", "lxcfs", "portal", "gvfsd-fuse",
 ];
 
+/// 容器的根目录用的文件系统：在挂载点 `/` 上时是容器自己的磁盘，要显示；在别处（宿主机上
+/// `/var/lib/docker/overlay2/*/merged` 这类）照旧当作不是真实磁盘。`df -T` 的类型，或没有类型列时的 Filesystem 列
+const CONTAINER_ROOT_FS: &[&str] = &["overlay", "fuse.fuse-overlayfs", "fuse-overlayfs"];
+
+/// 容器运行时从宿主机绑定挂载进来的单个文件（Docker、Kubernetes、Podman 放的，以及常见的手动挂时区文件）。
+/// `df` 把它们当成挂载点列出来，大小是宿主机那块盘的；普通服务器上这些路径不会是挂载点
+const BIND_MOUNTED_FILES: &[&str] = &[
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/resolv.conf",
+    "/etc/localtime",
+    "/etc/timezone",
+    "/dev/termination-log",
+    "/run/.containerenv",
+];
+
 /// `df -kP[T]`：有 Type 列是 7 列，否则 6 列；挂载点可能含空格，取剩余全部。
-/// 只保留真实文件系统，同一个设备（bind mount）只留第一个。
+/// 只保留真实文件系统，同一个设备（bind mount）只留第一个。容器里根目录的 overlay 留着，
+/// 绑定挂载进来的单个文件（[`BIND_MOUNTED_FILES`]）不要。
 fn parse_df(lines: &[&str]) -> Vec<DiskInfo> {
     let Some(header) = lines.first() else {
         return Vec::new();
@@ -1131,12 +1221,17 @@ fn parse_df(lines: &[&str]) -> Vec<DiskInfo> {
             }
             (cols[0], None, &cols[1..])
         };
+        let mount = rest[4..].join(" ");
+        if mount.is_empty() || BIND_MOUNTED_FILES.contains(&mount.as_str()) {
+            continue;
+        }
+        let container_root = mount == "/" && CONTAINER_ROOT_FS.contains(&fs_type.unwrap_or(fs));
         let pseudo = match fs_type {
             Some(t) => PSEUDO_FS_TYPES.contains(&t) || (t.starts_with("fuse.") && t != "fuse.sshfs"),
             None => PSEUDO_FS_NAMES.contains(&fs),
         };
         // snap 包都是 /dev/loop 上的 squashfs
-        if pseudo || fs.starts_with("/dev/loop") || seen.contains(&fs) {
+        if (pseudo && !container_root) || fs.starts_with("/dev/loop") || seen.contains(&fs) {
             continue;
         }
         let (Ok(size), Ok(used), Ok(avail)) = (
@@ -1146,10 +1241,6 @@ fn parse_df(lines: &[&str]) -> Vec<DiskInfo> {
         ) else {
             continue;
         };
-        let mount = rest[4..].join(" ");
-        if mount.is_empty() {
-            continue;
-        }
         seen.push(fs);
         disks.push(DiskInfo {
             mount,
@@ -1665,6 +1756,97 @@ tmpfs              4000000        0   4000000       0% /run
         let mounts: Vec<&str> = s.disks.iter().map(|d| d.mount.as_str()).collect();
         assert_eq!(mounts, vec!["/"]);
         assert_eq!((s.disks[0].device.as_str(), s.disks[0].fs_type.as_str()), ("/dev/vda1", ""));
+    }
+
+    fn df_mounts(text: &str) -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        parse_df(&lines).into_iter().map(|d| d.mount).collect()
+    }
+
+    #[test]
+    fn df_in_container_shows_overlay_root_not_bind_mounted_files() {
+        // 2026-12-10 Docker Desktop 上 Alpine 3.25 容器里 BusyBox df 的原样输出（docker run --init）
+        let busybox = "\
+Filesystem           Type       1024-blocks    Used Available Capacity Mounted on
+overlay              overlay    263112772   5480616 244194000   2% /
+tmpfs                tmpfs          65536         0     65536   0% /dev
+shm                  tmpfs          65536         0     65536   0% /dev/shm
+overlay              overlay      1647548       476   1647072   0% /sbin/docker-init
+/dev/vda1            ext4       263112772   5480616 244194000   2% /etc/hostname
+/dev/vda1            ext4       263112772   5480616 244194000   2% /etc/hosts
+/dev/vda1            ext4       263112772   5480616 244194000   2% /etc/resolv.conf
+tmpfs                tmpfs              4         0         4   0% /proc/acpi
+tmpfs                tmpfs          65536         0     65536   0% /proc/kcore
+tmpfs                tmpfs              4         0         4   0% /sys/firmware
+";
+        let disks = parse_df(&busybox.lines().collect::<Vec<_>>());
+        assert_eq!(
+            disks,
+            vec![DiskInfo {
+                mount: "/".into(),
+                size: 263_112_772 * 1024,
+                used: 5_480_616 * 1024,
+                avail: 244_194_000 * 1024,
+                device: "overlay".into(),
+                fs_type: "overlay".into(),
+            }]
+        );
+
+        // 挂了一个卷：同一块盘上的单个文件不要，卷要留着，哪怕文件排在前面（BusyBox 的 df 不去重会这样排；
+        // GNU df 自己去重，同一设备只列挂载点最短的，实测 Debian 13 只列出 /data）
+        let with_volume = "\
+Filesystem     Type    1024-blocks    Used Available Capacity Mounted on
+overlay        overlay   263112772 5480616 244194000       3% /
+tmpfs          tmpfs         65536       0     65536       0% /dev
+overlay        overlay     1647548     476   1647072       1% /usr/sbin/docker-init
+/dev/vda1      ext4      263112772 5480616 244194000       3% /etc/hosts
+/dev/vda1      ext4      263112772 5480616 244194000       3% /etc/resolv.conf
+/dev/vda1      ext4      263112772 5480616 244194000       3% /data
+/dev/vda1      ext4      263112772 5480616 244194000       3% /etc/localtime
+";
+        assert_eq!(df_mounts(with_volume), vec!["/", "/data"]);
+
+        // 没有 Type 列（df 不认 -T）时按 Filesystem 列认 overlay
+        let no_type = "\
+Filesystem     1024-blocks    Used Available Capacity Mounted on
+overlay          263112772 5480616 244194000       3% /
+/dev/vda1        263112772 5480616 244194000       3% /etc/hosts
+";
+        assert_eq!(df_mounts(no_type), vec!["/"]);
+
+        // Podman 无 root 运行时根目录是 fuse-overlayfs
+        let podman = "\
+Filesystem     Type                1024-blocks    Used Available Capacity Mounted on
+fuse-overlayfs fuse.fuse-overlayfs    10255636 3000000   6714964      31% /
+";
+        assert_eq!(df_mounts(podman), vec!["/"]);
+    }
+
+    #[test]
+    fn df_on_host_still_hides_overlay() {
+        // 宿主机上 Docker 容器的 overlay（不在 / 上）照旧不算，和改之前一样
+        let host = "\
+Filesystem     Type     1024-blocks     Used Available Capacity Mounted on
+/dev/sda1      ext4        50000000 20000000  27000000      43% /
+overlay        overlay     50000000 20000000  27000000      43% /var/lib/docker/overlay2/abc/merged
+overlay        overlay     50000000 20000000  27000000      43% /var/lib/docker/overlay2/def/merged
+fuse-overlayfs fuse.fuse-overlayfs 50000000 20000000 27000000 43% /home/u/.local/share/containers/storage/overlay/x/merged
+";
+        assert_eq!(df_mounts(host), vec!["/"]);
+        let host_no_type = "\
+Filesystem     1024-blocks     Used Available Capacity Mounted on
+/dev/sda1         50000000 20000000  27000000      43% /
+overlay           50000000 20000000  27000000      43% /var/lib/docker/overlay2/abc/merged
+";
+        assert_eq!(df_mounts(host_no_type), vec!["/"]);
+        // 老系统 df 里和真根目录重复的 rootfs 仍然不要
+        let rootfs = "\
+Filesystem     Type     1024-blocks     Used Available Capacity Mounted on
+rootfs         rootfs      50000000 20000000  27000000      43% /
+/dev/sda1      ext4        50000000 20000000  27000000      43% /
+";
+        let disks = parse_df(&rootfs.lines().collect::<Vec<_>>());
+        assert_eq!((disks.len(), disks[0].device.as_str()), (1, "/dev/sda1"));
     }
 
     #[test]
@@ -2210,15 +2392,23 @@ tcp   0      0      10.0.0.5:22                 203.0.113.9:51234               
         write("net/dev", "  eth0: 1000 100 0 0 0 0 0 0 500 50 0 0 0 0 0 0\n");
         write("4242/stat", "4242 (fake) S 1 1 1 0 -1 0 0 0 0 0 7 8 0 0 20 0 1 0 500 10000000 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
         std::os::unix::fs::symlink("/usr/lib/fake/bin", proc_dir.join("4242/exe")).unwrap();
+        // 一个限了 1 GiB 内存的 cgroup v2 容器
+        let cgroup_dir = root.join("sys/fs/cgroup");
+        std::fs::create_dir_all(&cgroup_dir).unwrap();
+        std::fs::write(cgroup_dir.join("memory.max"), "1073741824\n").unwrap();
+        std::fs::write(cgroup_dir.join("memory.current"), "314572800\n").unwrap();
+        std::fs::write(cgroup_dir.join("memory.stat"), "anon 1000\nfile 2000\ninactive_file 104857600\nactive_file 5\n").unwrap();
 
         let cmd = command(MonitorDetail { procs: true, sockets: true })
-            .replace("/proc/", &format!("{}/", proc_dir.display()));
+            .replace("/proc/", &format!("{}/", proc_dir.display()))
+            .replace("/sys/fs/cgroup/", &format!("{}/", cgroup_dir.display()));
         let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
         std::fs::remove_dir_all(&root).ok();
         let stdout = String::from_utf8_lossy(&out.stdout);
 
         let s = parse(&stdout).unwrap_or_else(|| panic!("应能解析：{stdout}"));
         assert_eq!(s.uptime, 100.0);
+        assert_eq!((s.mem_total, s.mem_used), (1024 * 1024 * 1024, 200 * 1024 * 1024), "{stdout}");
         assert_eq!(s.net, vec![("eth0".to_string(), 1000, 500)]);
         assert_eq!(s.procs.len(), 1);
         let extra = s.proc_extra.as_ref().expect("打开了进程开关");
@@ -2231,6 +2421,55 @@ tcp   0      0      10.0.0.5:22                 203.0.113.9:51234               
         }
     }
 
+    /// 读 cgroup 的那两条 grep 在本机 sh 上真跑：v1 的文件在子目录里、文件缺几个、一个都没有
+    #[cfg(unix)]
+    #[test]
+    fn cgroup_grep_runs_on_local_sh() {
+        let run = |name: &str, files: &[(&str, &str)]| {
+            let root = std::env::temp_dir().join(format!("evershell-cg-{name}-{}", std::process::id()));
+            let proc_dir = root.join("proc");
+            let cgroup_dir = root.join("sys/fs/cgroup");
+            std::fs::create_dir_all(&proc_dir).unwrap();
+            std::fs::create_dir_all(&cgroup_dir).unwrap();
+            std::fs::write(proc_dir.join("uptime"), "1 1\n").unwrap();
+            std::fs::write(proc_dir.join("loadavg"), "0 0 0 1/1 1\n").unwrap();
+            std::fs::write(proc_dir.join("stat"), "cpu 1 1 1 1\n").unwrap();
+            std::fs::write(proc_dir.join("meminfo"), "MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n").unwrap();
+            for (rel, text) in files {
+                let path = cgroup_dir.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let cmd = command(MonitorDetail::default())
+                .replace("/proc/", &format!("{}/", proc_dir.display()))
+                .replace("/sys/fs/cgroup/", &format!("{}/", cgroup_dir.display()));
+            let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+            std::fs::remove_dir_all(&root).ok();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let s = parse(&stdout).unwrap_or_else(|| panic!("应能解析：{stdout}"));
+            // 假目录里没放 /proc/net/dev 这些，别的命令会报错；只看 cgroup 的文件缺了不报错
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("cgroup"), "缺文件不应报错：{stderr}");
+            (s.mem_total, s.mem_used)
+        };
+        let host = (16 * GIB, 4 * GIB);
+        let v1 = [
+            ("memory/memory.limit_in_bytes", "536870912\n"),
+            ("memory/memory.usage_in_bytes", "209715200\n"),
+            ("memory/memory.stat", "cache 1\nrss 2\ninactive_file 10485760\ntotal_rss 3\ntotal_inactive_file 52428800\n"),
+        ];
+        assert_eq!(run("v1", &v1), (512 * MIB, 150 * MIB));
+        let v1_unlimited = [
+            ("memory/memory.limit_in_bytes", "9223372036854771712\n"),
+            ("memory/memory.usage_in_bytes", "5368709120\n"),
+        ];
+        assert_eq!(run("v1max", &v1_unlimited), host);
+        let v2_unlimited = [("memory.max", "max\n"), ("memory.current", "11907072\n")];
+        assert_eq!(run("v2max", &v2_unlimited), host);
+        assert_eq!(run("v2root", &[("memory.stat", "anon 1\ninactive_file 2\n")]), host);
+        assert_eq!(run("none", &[]), host);
+    }
+
     #[test]
     fn meminfo_without_memavailable_falls_back() {
         let text = "==UPTIME==\n1 1\n==LOADAVG==\n0 0 0 1/1 1\n==STAT==\ncpu 1 1 1 1\n==MEMINFO==\n\
@@ -2239,6 +2478,105 @@ MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 200 kB\nCached: 300 kB\n";
         assert_eq!(s.mem_used, 400 * 1024);
         assert_eq!(s.swap_total, 0);
         assert_eq!(s.cores, 0);
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    /// 宿主机 16 GiB 内存（已用 4 GiB）、2 GiB 交换分区（已用 1 GiB），CGROUP 段是给的内容；
+    /// 返回 (内存总量, 已用内存, 交换分区总量, 已用交换分区)
+    fn mem_with_cgroup(cgroup: &str) -> (u64, u64, u64, u64) {
+        let text = format!(
+            "==UPTIME==\n1 1\n==LOADAVG==\n0 0 0 1/1 1\n==STAT==\ncpu 1 1 1 1\n==MEMINFO==\n\
+MemTotal: 16777216 kB\nMemFree: 1000 kB\nMemAvailable: 12582912 kB\nSwapTotal: 2097152 kB\nSwapFree: 1048576 kB\n\
+==CGROUP==\n{cgroup}==NETDEV==\n"
+        );
+        let s = parse(&text).unwrap();
+        (s.mem_total, s.mem_used, s.swap_total, s.swap_used)
+    }
+
+    /// 没有 cgroup 限制时应该和只看 /proc/meminfo 一样
+    const HOST_MEM: (u64, u64, u64, u64) = (16 * GIB, 4 * GIB, 2 * GIB, GIB);
+
+    #[test]
+    fn cgroup_v2_limit_replaces_host_memory() {
+        // docker run --memory 1g：总量是限制，用量照 docker stats 扣掉 inactive_file；交换分区不变
+        let cg = "\
+/sys/fs/cgroup/memory.max:1073741824
+/sys/fs/cgroup/memory.current:314572800
+/sys/fs/cgroup/memory.stat:inactive_file 104857600
+";
+        assert_eq!(mem_with_cgroup(cg), (GIB, 200 * MIB, 2 * GIB, GIB));
+        // inactive_file 不比用量小时不扣；用量超过限制时按限制算
+        let cg = "\
+/sys/fs/cgroup/memory.max:1073741824
+/sys/fs/cgroup/memory.current:2147483648
+/sys/fs/cgroup/memory.stat:inactive_file 4294967296
+";
+        assert_eq!(mem_with_cgroup(cg), (GIB, GIB, 2 * GIB, GIB));
+        // memory.stat 读不到时不扣
+        let cg = "/sys/fs/cgroup/memory.max:1073741824\n/sys/fs/cgroup/memory.current:314572800\n";
+        assert_eq!(mem_with_cgroup(cg).1, 300 * MIB);
+    }
+
+    #[test]
+    fn cgroup_v2_without_limit_keeps_meminfo() {
+        // 不限内存的容器：memory.max 是 max
+        let cg = "\
+/sys/fs/cgroup/memory.max:max
+/sys/fs/cgroup/memory.current:11907072
+/sys/fs/cgroup/memory.stat:inactive_file 0
+";
+        assert_eq!(mem_with_cgroup(cg), HOST_MEM);
+        // 普通服务器（cgroup v2）：根 cgroup 没有 memory.max、memory.current，只有 memory.stat
+        assert_eq!(mem_with_cgroup("/sys/fs/cgroup/memory.stat:inactive_file 2147483648\n"), HOST_MEM);
+        // 文件都不在（macOS、没挂 cgroup 的系统）、或旧版本的采样命令没有这一段
+        assert_eq!(mem_with_cgroup(""), HOST_MEM);
+        let text = "==UPTIME==\n1 1\n==LOADAVG==\n0 0 0 1/1 1\n==STAT==\ncpu 1 1 1 1\n==MEMINFO==\n\
+MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n";
+        assert_eq!(parse(text).map(|s| (s.mem_total, s.mem_used)), Some((16 * GIB, 4 * GIB)));
+        // 限制不比宿主机内存小（比如装了 LXCFS，/proc/meminfo 已经是容器的）：照旧
+        let cg = "/sys/fs/cgroup/memory.max:34359738368\n/sys/fs/cgroup/memory.current:314572800\n";
+        assert_eq!(mem_with_cgroup(cg), HOST_MEM);
+        let cg = format!("/sys/fs/cgroup/memory.max:{}\n/sys/fs/cgroup/memory.current:1\n", 16 * GIB);
+        assert_eq!(mem_with_cgroup(&cg), HOST_MEM);
+        // 只有限制没有用量、限制是 0、内容乱的：都不用
+        assert_eq!(mem_with_cgroup("/sys/fs/cgroup/memory.max:1073741824\n"), HOST_MEM);
+        assert_eq!(mem_with_cgroup("/sys/fs/cgroup/memory.max:0\n/sys/fs/cgroup/memory.current:0\n"), HOST_MEM);
+        assert_eq!(mem_with_cgroup("garbage\n/sys/fs/cgroup/memory.max:1g\n/sys/fs/cgroup/memory.current:\n"), HOST_MEM);
+    }
+
+    #[test]
+    fn cgroup_v1_limit_and_unlimited() {
+        // cgroup v1 的容器限了 512 MiB：扣含子组的 total_inactive_file，不是只算本组的 inactive_file
+        let cg = "\
+/sys/fs/cgroup/memory/memory.limit_in_bytes:536870912
+/sys/fs/cgroup/memory/memory.usage_in_bytes:209715200
+/sys/fs/cgroup/memory/memory.stat:inactive_file 10485760
+/sys/fs/cgroup/memory/memory.stat:total_inactive_file 52428800
+";
+        assert_eq!(mem_with_cgroup(cg), (512 * MIB, 150 * MIB, 2 * GIB, GIB));
+        // 老内核没有 total_ 开头的那行时用 inactive_file
+        let cg = "\
+/sys/fs/cgroup/memory/memory.limit_in_bytes:536870912
+/sys/fs/cgroup/memory/memory.usage_in_bytes:209715200
+/sys/fs/cgroup/memory/memory.stat:inactive_file 10485760
+";
+        assert_eq!(mem_with_cgroup(cg).1, 190 * MIB);
+        // 不限：v1 写的是一个极大值（普通服务器上的根 cgroup 也是这样）
+        let cg = "\
+/sys/fs/cgroup/memory/memory.limit_in_bytes:9223372036854771712
+/sys/fs/cgroup/memory/memory.usage_in_bytes:5368709120
+/sys/fs/cgroup/memory/memory.stat:inactive_file 1073741824
+/sys/fs/cgroup/memory/memory.stat:total_inactive_file 1073741824
+";
+        assert_eq!(mem_with_cgroup(cg), HOST_MEM);
+        // v2 有限制时以 v2 为准；v2 是 max 时再看 v1
+        let both = format!("/sys/fs/cgroup/memory.max:1073741824\n/sys/fs/cgroup/memory.current:104857600\n{cg}");
+        assert_eq!(mem_with_cgroup(&both).0, GIB);
+        let v2_max = "/sys/fs/cgroup/memory.max:max\n/sys/fs/cgroup/memory.current:1\n\
+/sys/fs/cgroup/memory/memory.limit_in_bytes:536870912\n/sys/fs/cgroup/memory/memory.usage_in_bytes:209715200\n";
+        assert_eq!(mem_with_cgroup(v2_max).0, 512 * MIB);
     }
 
     #[test]

@@ -9,12 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse, Prompt};
-use russh::keys::PrivateKeyWithHashAlg;
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
 use russh::{MethodKind, MethodSet};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroize;
 
+use crate::server_id::Software;
 use crate::{Auth, AuthFailure, Client, ConnectConfig, Error, Result, keys, now, text, timeout};
 
 /// 键盘交互认证里服务器的一轮提问。文字都是服务器给的，已经清掉控制字符（[`text::untrusted_multiline`]），
@@ -100,9 +101,16 @@ const MAX_STEPS: usize = 6;
 const MAX_KBD_ROUNDS: usize = 20;
 const MAX_PROMPTS: usize = 10;
 
-/// 登录认证。没通过返回的错误说明原因，界面按 [`Error::AuthFailed`] 的文字决定要不要弹框要密码
-pub(crate) async fn authenticate(handle: &mut Handle<Client>, user: &str, auth: &Auth, cfg: &ConnectConfig) -> Result<()> {
-    let mut a = Authenticator { handle, user, cfg, clock: Clock::new(cfg.auth_timeout) };
+/// 登录认证。没通过返回的错误说明原因，界面按 [`Error::AuthFailed`] 的文字决定要不要弹框要密码。
+/// `server`：服务器自报的软件和版本，私钥被拒时用来说明是不是它不认这种私钥
+pub(crate) async fn authenticate(
+    handle: &mut Handle<Client>,
+    user: &str,
+    auth: &Auth,
+    cfg: &ConnectConfig,
+    server: Option<Software>,
+) -> Result<()> {
+    let mut a = Authenticator { handle, user, cfg, clock: Clock::new(cfg.auth_timeout), server, key: None };
     a.run(auth).await
 }
 
@@ -148,6 +156,9 @@ struct Authenticator<'a> {
     user: &'a str,
     cfg: &'a ConnectConfig,
     clock: Clock,
+    server: Option<Software>,
+    /// 用来登录的私钥是什么类型，试过私钥以后才有
+    key: Option<Algorithm>,
 }
 
 impl Authenticator<'_> {
@@ -192,7 +203,7 @@ impl Authenticator<'_> {
             let remaining = match step.result {
                 AuthResult::Success => return Ok(()),
                 AuthResult::Failure { partial_success: true, ref remaining_methods } => remaining_methods.clone(),
-                AuthResult::Failure { ref remaining_methods, .. } => return Err(self.failed(&step, remaining_methods)),
+                AuthResult::Failure { ref remaining_methods, .. } => return Err(self.failed(&step, remaining_methods).await),
             };
             let after_key = step.method == MethodKind::PublicKey;
             step = match password {
@@ -214,7 +225,14 @@ impl Authenticator<'_> {
 
     async fn public_key(&mut self, pem: &str, passphrase: Option<&str>) -> Result<Step> {
         let key = keys::decode_for_login(pem, passphrase).map_err(Error::Key)?;
-        let hash = self.clock.server(self.handle.best_supported_rsa_hash()).await?.flatten();
+        self.key = Some(key.algorithm());
+        // 只有 RSA 私钥要挑签名用的哈希（rsa-sha2-512 / 256 还是老的 ssh-rsa）。russh 查的时候服务器没发
+        // server-sig-algs 会干等 1 秒（Dropbear 2019.78 就不发），别的私钥用不着问
+        let hash = if needs_rsa_hash(&key) {
+            self.clock.server(self.handle.best_supported_rsa_hash()).await?.flatten()
+        } else {
+            None
+        };
         let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
         let result = self.clock.server(self.handle.authenticate_publickey(self.user, key)).await?;
         Ok(Step::new(result, MethodKind::PublicKey))
@@ -297,7 +315,7 @@ impl Authenticator<'_> {
     }
 
     /// 认证没通过（不是部分成功）时说明是哪一项不对
-    fn failed(&self, step: &Step, remaining: &MethodSet) -> Error {
+    async fn failed(&mut self, step: &Step, remaining: &MethodSet) -> Error {
         // 服务器在回答之前就断开时 russh 也报“失败”（可用方式为空），不能说成密码不对。
         // 正常的失败回答总会列出还能用的方式，回完再断开（超过尝试次数）的照样算密码不对
         // 报成“连接已断开”，由 Connection::connect 换成带步骤的说明
@@ -309,8 +327,45 @@ impl Authenticator<'_> {
             MethodKind::KeyboardInteractive if step.asked_user => Error::AuthFailed(AuthFailure::Verification),
             MethodKind::KeyboardInteractive if step.auto_answered => Error::AuthFailed(AuthFailure::Password),
             MethodKind::KeyboardInteractive => Error::AuthUnsupported("服务器不接受键盘交互认证".into()),
-            _ => Error::AuthFailed(AuthFailure::Key),
+            _ => Error::AuthFailed(self.key_failure().await),
         }
+    }
+
+    /// 私钥被拒的说明，见 [`key_failure`]。服务器的软件认不出来时，再看它发没发 server-sig-algs：
+    /// 较新的实现（russh、Go、AsyncSSH、libssh 等）都发，也都认 Ed25519、ECDSA，不必提；不发的多是老旧的、
+    /// 网络设备和嵌入式系统上的，才提一句可能不认这种私钥。没发时 russh 要等 1 秒才确定，只在这种情况下多等
+    async fn key_failure(&mut self) -> AuthFailure {
+        let failure = key_failure(self.key.as_ref(), self.server);
+        if matches!(failure, AuthFailure::KeyTypeMaybe { .. })
+            && matches!(self.clock.server(self.handle.best_supported_rsa_hash()).await, Ok(Some(_)))
+        {
+            return AuthFailure::Key;
+        }
+        failure
+    }
+}
+
+fn needs_rsa_hash(key: &PrivateKey) -> bool {
+    key.algorithm().is_rsa()
+}
+
+/// 私钥被拒时说得具体些：老服务器（Dropbear 2020.79 以前、OpenSSH 6.5 以前）不认 Ed25519，
+/// 不说清楚用户会以为是钥匙配错了。服务器的软件认不出来时只提一句可能（[`Authenticator::key_failure`] 还会再筛）
+fn key_failure(key: Option<&Algorithm>, server: Option<Software>) -> AuthFailure {
+    let name = match key {
+        Some(Algorithm::Ed25519) => "Ed25519",
+        Some(Algorithm::Ecdsa { .. }) => "ECDSA",
+        _ => return AuthFailure::Key,
+    };
+    let key = key.unwrap();
+    let ecdsa = Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 };
+    match server {
+        Some(s) if s.accepts(key) => AuthFailure::Key,
+        Some(s) => {
+            let instead = if name == "Ed25519" && s.accepts(&ecdsa) { "RSA 或 ECDSA" } else { "RSA" };
+            AuthFailure::KeyType { key: name, server: s.label(), instead }
+        }
+        None => AuthFailure::KeyTypeMaybe { key: name, instead: if name == "Ed25519" { "RSA 或 ECDSA" } else { "RSA" } },
     }
 }
 
@@ -396,6 +451,46 @@ mod tests {
         assert_eq!(taken, ["123456"]);
         assert!(a.is_empty());
         assert_eq!(format!("{:?}", Prompter::new().0), "Prompter(..)");
+    }
+
+    #[test]
+    fn only_rsa_keys_ask_for_the_signature_hash() {
+        use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData, RsaKeypair};
+        let ed = PrivateKey::new(KeypairData::from(Ed25519Keypair::from_seed(&[7; 32])), "").unwrap();
+        assert!(!needs_rsa_hash(&ed));
+        let rsa = PrivateKey::new(KeypairData::from(RsaKeypair::random(&mut rand::rng(), 2048).unwrap()), "").unwrap();
+        assert!(needs_rsa_hash(&rsa));
+    }
+
+    #[test]
+    fn rejected_key_explains_old_servers() {
+        let ed = Algorithm::Ed25519;
+        let ecdsa = Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 };
+        let rsa = Algorithm::Rsa { hash: None };
+        let old_dropbear = Software::parse("SSH-2.0-dropbear_2019.78");
+        assert_eq!(
+            Error::AuthFailed(key_failure(Some(&ed), old_dropbear)).to_string(),
+            "认证失败：服务器（Dropbear 2019.78）不支持 Ed25519 私钥，请改用 RSA 或 ECDSA 私钥"
+        );
+        assert_eq!(
+            key_failure(Some(&ecdsa), Software::parse("SSH-2.0-dropbear_2012.55")),
+            AuthFailure::KeyType { key: "ECDSA", server: "Dropbear 2012.55".into(), instead: "RSA" }
+        );
+        // OpenSSH 6.0 认 ECDSA、不认 Ed25519
+        assert_eq!(
+            key_failure(Some(&ed), Software::parse("SSH-2.0-OpenSSH_6.0p1 Debian-4+deb7u2")),
+            AuthFailure::KeyType { key: "Ed25519", server: "OpenSSH 6.0".into(), instead: "RSA 或 ECDSA" }
+        );
+        // 认得的私钥被拒、RSA 私钥被拒、没试私钥：照旧
+        assert_eq!(key_failure(Some(&ed), Software::parse("SSH-2.0-OpenSSH_9.6p1")), AuthFailure::Key);
+        assert_eq!(key_failure(Some(&ed), Software::parse("SSH-2.0-dropbear_2020.79")), AuthFailure::Key);
+        assert_eq!(key_failure(Some(&rsa), old_dropbear), AuthFailure::Key);
+        assert_eq!(key_failure(None, old_dropbear), AuthFailure::Key);
+        // 认不出的服务器只提一句可能
+        assert_eq!(
+            Error::AuthFailed(key_failure(Some(&ed), Software::parse("SSH-2.0-HUAWEI-1.5"))).to_string(),
+            "认证失败：服务器不接受该私钥，或用户名不正确。部分旧服务器不支持 Ed25519 私钥，如确认私钥已添加到服务器，请改用 RSA 或 ECDSA 私钥"
+        );
     }
 
     #[test]

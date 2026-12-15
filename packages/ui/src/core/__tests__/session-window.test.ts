@@ -114,7 +114,7 @@ function fakeBackend() {
       return sessionFor(link);
     },
   } as unknown as SshBackend;
-  const manager = () => new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false });
+  const manager = () => new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false });
   return { links, adopts, state, backend, manager };
 }
 

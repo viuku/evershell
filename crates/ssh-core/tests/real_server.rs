@@ -661,9 +661,17 @@ async fn sftp_reopens_after_sftp_server_is_killed() {
     let Some((conn, _)) = connect().await else { return };
     let sftp = conn.sftp().await.unwrap();
     let home = sftp.home_dir().await.unwrap();
-    // 只杀这条连接的 sftp-server：它和执行命令的 shell 是同一个 sshd 进程的子进程
-    let out = conn.exec("pkill -x -P $PPID sftp-server; echo killed").await.unwrap();
-    assert_eq!(out.stdout_lossy(), "killed\n", "{:?}", String::from_utf8_lossy(&out.stderr));
+    // 只杀这条连接的 SFTP 进程：它和执行命令的 shell 是同一个 sshd 进程的子进程。
+    // 服务器配的是 internal-sftp（Alpine 的默认）时没有单独的 sftp-server，SFTP 跑在 sshd 分出来的子进程里，
+    // 进程名是「sshd: 用户@internal-sftp」（OpenSSH 9.8 起是 sshd-session）。匹配串以 sshd 开头，杀不到执行这条命令的 shell
+    let out = conn
+        .exec(
+            "if pkill -x -P $PPID sftp-server; then echo killed; \
+             elif pkill -P $PPID -f '^sshd.*@internal-sftp'; then echo killed; else echo none; fi",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_lossy(), "killed\n", "没找到 SFTP 进程：{:?}", String::from_utf8_lossy(&out.stderr));
     tokio::time::timeout(Duration::from_secs(5), async {
         while !sftp.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;

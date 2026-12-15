@@ -100,7 +100,7 @@ fn algorithm_name(alg: &Algorithm) -> String {
 fn bits(data: &KeyData) -> u32 {
     match data {
         KeyData::Rsa(rsa) => rsa.key_size(),
-        KeyData::Dsa(dsa) => dsa.p().as_positive_bytes().map_or(0, bit_len),
+        KeyData::Dsa(dsa) => bit_len(dsa.p().as_bytes()),
         KeyData::Ed25519(_) | KeyData::SkEd25519(_) => 256,
         KeyData::Ecdsa(ec) => curve_bits(ec.curve()),
         KeyData::SkEcdsaSha2NistP256(_) => 256,

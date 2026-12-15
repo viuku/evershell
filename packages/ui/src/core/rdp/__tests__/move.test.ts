@@ -161,7 +161,7 @@ function movable(screen = { dpr: 1 }) {
   } as unknown as SshBackend;
 
   const window = () =>
-    new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false }, {
+    new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, {
       connectStatus: new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS),
       mac: true,
       devicePixelRatio: () => screen.dpr,
@@ -683,7 +683,7 @@ describe('远程桌面移到别的窗口', () => {
   it('假后端（?mock）：搬到另一个窗口后接着出画面、收输入；已经接上的不能再接一次', async () => {
     const backend = { secrets: memorySecrets(), rdp: createMockRdp(), connect: () => Promise.reject(new Error('不连 SSH')) } as unknown as SshBackend;
     const win = () =>
-      new SessionManager(backend, { theme: {}, fontSize: 12, isLight: false }, {
+      new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, {
         connectStatus: new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS),
         mac: true,
         devicePixelRatio: () => 1,

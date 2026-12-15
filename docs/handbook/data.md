@@ -18,7 +18,7 @@
 | 快捷命令的分类 | `evershell.snippet-groups.v1`：分类名的数组，顺序即显示顺序（规格 [command-groups.md](../specs/command-groups.md)） | 键名里的 v1 | 整份一条（`meta` / `snippet-groups`），后写的赢 |
 | 历史命令 | `evershell.history.v1`；AI 接入执行的带 `by: 'ai'`（2026-12-08 起，旧版本原样保留、不显示徽标） | 键名里的 v1 | 按条同步（`history`）；用户自己的留 300 条、AI 执行的另留 100 条，挤出去的不算删除，「清空」写水位线 |
 | 最近连接 | `evershell.recents.v1` | 键名里的 v1 | 按服务器 id 同步（`recent`），清空同上 |
-| 终端外观 | `evershell.terminal-appearance.v1`、背景图 `evershell.terminal-bg-image`（data URL；2026-11-23 起选图后先在本机缩到长边 2560、压成 JPEG，不超过约 1 MB，之前存的原图不动） | 键名里的 v1 | 本机偏好，不同步 |
+| 终端外观 | `evershell.terminal-appearance.v1`（终端字体 `fontFamily` 是字体族名，没有这项或为 `null` 是系统默认，2026-12-11 加、没升版本，见规格 [terminal-font.md](../specs/terminal-font.md#数据格式)）、背景图 `evershell.terminal-bg-image`（data URL；2026-11-23 起选图后先在本机缩到长边 2560、压成 JPEG，不超过约 1 MB，之前存的原图不动） | 键名里的 v1 | 本机偏好，不同步 |
 | 界面状态 | `evershell.appearance-mode`、`evershell.sidebar-open`、`evershell.bottom-height`、`evershell.bottom-open`、`evershell.files.follow`、文件区「预加载子文件夹」`evershell.files.preload`、`evershell.manager.*`；「AI 接入」里收起的文件夹 `evershell.ai-access.collapsed`；表格选过的排法：左边状态栏进程表 `evershell.sidebar.proc-sort`（`core/procs.ts`）、进程页和网络页 `evershell.procs-tab.sort` / `evershell.net-tab.sort`（`core/monitor-tables.ts`）；命令页的编辑器宽度 `evershell.cmd-editor-width`、两个“发送到” `evershell.cmd-send-target` / `evershell.cmd-editor-target`、“发送后清空” `evershell.cmd-editor-clear`（`packages/ui/src/core/commands-panel.ts`；命令编辑器里的文字只在内存里） | 无 | 本机偏好，不同步 |
 | 主机密钥记录 | 桌面端：保险箱条目 `known_hosts`；网页端：`evershell.knownHosts`（`packages/ui/src/core/known-hosts.ts`）。远程桌面的证书指纹也记在这里，用自己的一种行（2026-12-10，见下面[远程桌面连接](#远程桌面连接2026-12-10)） | OpenSSH known_hosts 文本格式，另加 `x-rdp-cert-sha256` 这种行 | 按行同步（`known-host`），远程桌面证书的行一样 |
 | 远程桌面工具栏横条的位置（2026-12-10） | `evershell.rdp-toolbar.v1`：`{ 服务器 id: 横条中心在画面宽度上的比例 0～1 }`，拖完松手时记；最多记 200 台，多了丢最早记的；临时连接不记（`packages/ui/src/core/rdp/toolbar-pos.ts`） | 键名里的 v1 | 本机界面状态，不同步、不导出 |
@@ -95,7 +95,7 @@
 - **一键导入**：桌面端去各软件默认存配置的位置读文件（连接和快捷命令各一张位置表），位置表在 `apps/desktop/src-tauri/src/local_import.rs`，前端不能传路径；读到的文件交给同一套解析器。规格见 [docs/specs/one-click-import.md](../specs/one-click-import.md)。
 - **导出**：格式名 `evershell-connections`，版本 1，不含密码和私钥（`packages/ui/src/core/importers/export.ts`）；远程桌面连接带上 `rdp` 设置（见上面[远程桌面连接](#远程桌面连接2026-12-10)）。读到更高版本时提示并忽略不认识的字段。
 - **要做**：把导出格式写成一份公开的说明文档（字段含义、版本、以后的加密方式），这是“不跑路”承诺的一部分。写在 `docs/` 下，和导出格式一起改。
-- **以后**：加密导出（含密码），方案见 [security.md](security.md#加密选型)。
+- **完整备份**（2026-12-09）：格式名 `evershell-backup`，外层版本 1，扩展名 `.evershell-backup`，含密码和私钥，用口令加密（[security.md](security.md#加密选型)）。文件格式、备份范围、导回的合并规则（只加不删）、版本规则全文在规格 [backup.md](../specs/backup.md)，这份规格就是公开的格式说明。备份里 `data` 的各项和上面「本机存了什么」的存储格式一样，所以**改任何一项存储格式时，同时确认旧备份还能导回**（导回时按该项的迁移链升上来，比本机新的整项跳过）。加密在 `crates/vault/src/backup.rs`（每个外层版本留一份样例文件做测试），收集和合并在 `packages/ui/src/core/backup/`。
 
 ## 同步冲突
 

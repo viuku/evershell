@@ -19,11 +19,11 @@ use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrappe
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_cliprdr::pdu::ClipboardFormatId;
 use ironrdp_connector::connection_activation::{ConnectionActivationFactory, ConnectionActivationState};
-use ironrdp_connector::credssp::CredsspSequence;
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::credssp::NStatusCode;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, Config, ConnectionOutcome, ConnectorError, ConnectorErrorKind,
+    AudioPlaybackMode, ClientConnector, ClientConnectorState, Config, ConnectionOutcome, ConnectorError, ConnectorErrorKind,
     ConnectorResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -32,7 +32,7 @@ use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::Action;
-use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::gcc::{self, ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -620,6 +620,7 @@ where
 }
 
 /// 连接参数换成 IronRDP 的配置。`password` 单独传：重新激活用的那份传空串
+#[expect(deprecated, reason = "Config 没有 Default，旧字段 enable_audio_playback 也得填；声音去向以 audio_playback_mode 为准")]
 fn connector_config(opts: &Options, password: &str) -> Config {
     let (width, height) = MonitorLayoutEntry::adjust_display_size(u32::from(opts.width), u32::from(opts.height));
     Config {
@@ -663,6 +664,8 @@ fn connector_config(opts: &Options, password: &str) -> Config {
         // 没有 NLA 的服务器（xrdp）不在握手时验密码：不带上的话，连上会停在服务器自己的登录界面
         autologon: true,
         enable_audio_playback: opts.audio,
+        // 声音放在本机，或者哪儿都不放（不留在远程计算机上）
+        audio_playback_mode: Some(if opts.audio { AudioPlaybackMode::Client } else { AudioPlaybackMode::Disabled }),
         enable_audio_capture: false,
         performance_flags: PerformanceFlags::default(),
         license_cache: None,
@@ -675,6 +678,8 @@ fn connector_config(opts: &Options, password: &str) -> Config {
         multitransport_flags: None,
         // 不开图形管线（EGFX / H.264）：要另带视频解码器
         support_dyn_vc_gfx_protocol: false,
+        // 报 RDP 5 以上（IronRDP 0.12 及以前的固定值）；相对鼠标不开，用不着报更高的版本
+        rdp_version: gcc::RdpVersion::V5_PLUS,
     }
 }
 
@@ -751,7 +756,7 @@ where
         selected_protocol,
         ServerName::new(server_name.to_owned()),
         public_key,
-        None,
+        CredsspAuth::Ntlm,
     )
     .map_err(|e| credssp_error(&e))?;
     let mut buf = WriteBuf::new();

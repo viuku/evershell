@@ -29,6 +29,7 @@ import { FakeShell, fakeShellFlavor } from './fake-shell';
 import { MockFs, type MockNode } from './mock-fs';
 import { SOURCE_GONE } from '../core/file-drag';
 import { basename, joinPath, parentPath } from '../core/paths';
+import { createMockBackupPlatform } from './mock-backup';
 import { createMockSyncPlatform, createPreviewSyncFetch, type MockVault } from './mock-sync';
 import { createMockRdp, seedMockRdpServers } from './mock-rdp';
 import { browserDownload } from '../core/browser-download';
@@ -860,6 +861,7 @@ export function createMockBackend(): SshBackend {
     ...createMockFullscreen(),
     aiChannel: createMockAiChannel(),
     sync: createMockSyncPlatform(secrets, { fetch: createPreviewSyncFetch(), deriveDelayMs: 300 }),
+    backup: createMockBackupPlatform(secrets),
     async saveFile(name: string, data: Uint8Array): Promise<string> {
       return browserDownload(name, data);
     },

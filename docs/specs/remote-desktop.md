@@ -64,7 +64,7 @@ packages/ui（界面 + core 逻辑，三个平台共用）
 | 桌面端 | `ironrdp-tokio` | 0.12 |
 | `crates/rdp-core` 的 TLS | `rustls`（关掉默认特性，只开 `ring`、`std`、`tls12`） | 0.23 |
 
-它们会带进 `sspi` 0.23（NLA）、`picky`（证书解析）、RustCrypto 家族（`rsa`、`sha2`、`md4` 等）。
+它们会带进 `sspi`（NLA，2026-12-16 起 0.24）、`picky`（证书解析）、RustCrypto 家族（`rsa`、`sha2`、`md4` 等）。
 
 **不用 `ironrdp-tls`**（2026-12-09 施工时查出）：它的「接受任何证书」模式连握手签名也不校验（`NoCertificateVerification` 的 `verify_tls12_signature`、`verify_tls13_signature` 直接放行），中间人拿着真服务器公开的证书就能冒充，指纹比对形同虚设；它还会按环境变量 `SSLKEYLOGFILE` 把 TLS 密钥写进文件。所以 TLS 自己做：`rdp-core` 里写一个证书校验器，证书链一律放行（改由指纹 TOFU 把关），握手签名照常用 ring 校验；不设 key_log；关掉会话恢复；加密后端显式指定 ring，不靠进程默认值。
 
@@ -72,7 +72,7 @@ packages/ui（界面 + core 逻辑，三个平台共用）
 2. **不拉 aws-lc-rs**：实际编译的依赖图里没有 aws-lc-rs，只有 ring。但 `Cargo.lock` 里**会出现** `aws-lc-rs` 这一项：`sspi` 默认打开 `rustls?/aws-lc-rs` 这种「弱依赖特性」，Cargo 生成锁文件时会把它算进去，实际并不编译（Cargo 的已知行为）。`scripts/check-guards.sh` 现在是直接在 `Cargo.lock` 里找 `aws-lc`，会误报，要改成看实际编译的依赖图（`cargo tree -e normal,build --target all`），WASM 编译检查照旧兜底。
 3. **协议**：ironrdp-*、sspi、picky 都是 MIT OR Apache-2.0；ring 是 Apache-2.0 AND ISC；和 GPL-3.0-or-later 兼容。
 4. **维护**：仓库很活跃（2026 年每月几十到几百个提交，Devolutions 和 Teleport 在维护），没有安全公告。但全是 0.x，一年约 6 批破坏性改动：**版本钉死**（`=x.y.z`），只在有安全修复或要用新功能时升级，升级当成一次单独的改动来做。用到 IronRDP 的代码都收在 `crates/rdp-core` 和桌面端的 `rdp.rs` 里，升级只动这两处：改版本号、修编译错误、跑测试、真机连一次；不涉及数据迁移。
-5. **安全隐患**：`sspi` 0.23 锁死了 `rsa 0.10.0-rc.18`，这个版本在 RUSTSEC-2023-0071（Marvin，用私钥解密时的时序泄露）的影响范围内。客户端不持有 RSA 私钥，NTLM 也不用它解密，判断不受影响【推】；记进 [security.md](../handbook/security.md) 的已知缺口，`sspi` 换到 `rsa` 正式版后跟进。
+5. **安全隐患**（2026-12-16 已解决：IronRDP 0.13 这一代的 `sspi` 0.24 改用 `rsa` 0.10.0 正式版）：`sspi` 0.23 锁死了 `rsa 0.10.0-rc.18`，这个版本在 RUSTSEC-2023-0071（Marvin，用私钥解密时的时序泄露）的影响范围内。客户端不持有 RSA 私钥，NTLM 也不用它解密，判断不受影响【推】；记进 [security.md](../handbook/security.md) 的已知缺口，`sspi` 换到 `rsa` 正式版后跟进。
 6. **顺带进来、用不到的**：`sspi` 带的智能卡支持（`winscard`、`cryptoki`，只在用到时才去加载系统库）、Mac 上的 `async-dnssd`（找域控用，链接系统自带的 dns_sd）。编译通过，体积上可以接受，不另外处理。
 7. **体积**：参考：功能全得多的 `ironrdp-agent`（含声音）Mac 安装包约 6 MB。2026-12-10 实测：正式版 `EverShell.app` 从约 21 MB 涨到约 29 MB，多出的约 8 MB 几乎都在 Rust 程序本身（IronRDP、sspi、picky 和它们带的加密库）；同一次还合进了主线的小改动，可忽略。
 8. **要求的 Rust 版本**：1.94、edition 2024，现在用的 1.99.1，满足。

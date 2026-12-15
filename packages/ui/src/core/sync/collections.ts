@@ -99,7 +99,7 @@ export function stripServer(s: ServerRecord | Obj): Omit<ServerRecord, 'lastConn
   return rest;
 }
 
-function parseFolder(id: string, raw: unknown): FolderRecord | null {
+export function parseFolder(id: string, raw: unknown): FolderRecord | null {
   if (!isObj(raw) || raw.id !== id || typeof raw.name !== 'string') return null;
   return {
     ...(raw as unknown as FolderRecord),
@@ -110,7 +110,7 @@ function parseFolder(id: string, raw: unknown): FolderRecord | null {
   };
 }
 
-function parseServer(id: string, raw: unknown): Omit<ServerRecord, 'lastConnectedAt'> | null {
+export function parseServer(id: string, raw: unknown): Omit<ServerRecord, 'lastConnectedAt'> | null {
   if (!isObj(raw) || raw.id !== id || typeof raw.host !== 'string') return null;
   // 字段补齐照 hosts-store 的 normalize，免得别的版本少了字段界面出错
   return stripServer({
@@ -132,7 +132,7 @@ function parseServer(id: string, raw: unknown): Omit<ServerRecord, 'lastConnecte
   });
 }
 
-function parseKey(id: string, raw: unknown): KeyRecord | null {
+export function parseKey(id: string, raw: unknown): KeyRecord | null {
   if (!isObj(raw) || raw.id !== id || typeof raw.name !== 'string') return null;
   return {
     ...(raw as unknown as KeyRecord),
@@ -145,14 +145,14 @@ function parseKey(id: string, raw: unknown): KeyRecord | null {
   };
 }
 
-function parseSnippet(id: string, raw: unknown): Snippet | null {
+export function parseSnippet(id: string, raw: unknown): Snippet | null {
   if (!isObj(raw) || raw.id !== id || typeof raw.cmd !== 'string') return null;
   const { noEnter, ...rest } = raw as unknown as Snippet;
   const group = typeof raw.group === 'string' && raw.group.trim() ? raw.group : DEFAULT_GROUP;
   return { ...rest, name: str(raw.name), group, updatedAt: numOr(raw.updatedAt, 0), ...(noEnter === true ? { noEnter } : {}) };
 }
 
-function parseHistory(id: string, raw: unknown): HistoryEntry | null {
+export function parseHistory(id: string, raw: unknown): HistoryEntry | null {
   if (!isObj(raw) || raw.id !== id || typeof raw.cmd !== 'string' || numOrNull(raw.at) === null) return null;
   return { ...(raw as unknown as HistoryEntry), target: str(raw.target) };
 }

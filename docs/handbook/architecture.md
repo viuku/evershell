@@ -72,7 +72,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 - **监控采样不被一条命令拖住**（2026-11-24）：采样命令 15 秒、延迟 10 秒没回来，这一轮跳过；磁盘（`df`）单独一条命令在后台跑，10 秒没回来标记 `disksStale`、给上次的结果，60 秒后再试、再超时 5 分钟后再试，三次都超时这条连接就不再采磁盘（卡住的 `df` 在服务器上杀不掉，还占一个会话名额）。
 - **SFTP 会话断了会重开**：`Connection::sftp` 发现缓存的会话已断（sftp-server 被杀、服务器关了这个 channel）就重新打开一个，文件面板不用断开重连。
 - **按键顺序靠两层队列**：前端把 invoke 串成一条链，Rust 每个会话一个写入队列。不要为了简化拿掉。
-- **机密的流向**：现在三个平台都是前端通过 `SecretStore` 取出密码，放进连接参数交给后端。以后要收紧（前端只传连接编号，后端自己取），是 [security.md](security.md) 里的待办，改之前要三个后端一起改。
+- **机密的流向**：现在三个平台都是前端通过 `SecretStore` 取出密码，放进连接参数交给后端。以后要收紧（前端只传连接编号，后端自己取），是 [security.md](security.md) 里的待办，改之前要三个后端一起改；方案见 [secrets-backend.md](../specs/secrets-backend.md)（2026-12-10 写的规格，还没施工）。
 - **终端输出回压**：内核读 shell 输出的任务在“界面还没回执的字节 ≥ 256KB”（`OUTPUT_HIGH_WATER`）时停读；界面在 xterm 的 write 回调里确认画完，攒够 32KB（`OUTPUT_ACK_BATCH`）回执一次（`packages/ui/src/core/output-ack.ts`）。回执不能走按键队列，否则两边互相等：桌面端单独一个 `ssh_ack` 命令，网页端是 WASM 的 `ack()`。关会话前先 `OutputAck::release()`，不然暂停中的 russh 处理不了断开请求。暂停时整条连接都会慢，原因见 [pitfalls.md](pitfalls.md#终端输出暂停时整条-ssh-连接都会跟着慢2026-10-18)。
 - **心跳和断线原因**：`ConnectConfig::new` 默认每 15 秒一次、3 次没回应判断断线（和 OpenSSH 一样，实际约 60 秒）。界面按连接“高级”页的心跳间隔连（默认 15 秒，约 1 分钟判断断线；0 不发心跳；默认值原来是 30 秒，所有者 2026-11-24 定改成 15 秒，旧的 30 秒由 `core/hosts-store.ts` 的 `migrateKeepAliveDefault` 改过来），经 `ConnectConfig::set_keepalive_secs` 设置（[advanced-options.md](../specs/advanced-options.md)）。断线原因由内核写进 `ShellEvent::Exit` 的 `reason`，一路传到界面（标签上的橙点、终端里一行原因、状态栏）；正常退出、自己关闭时 `reason` 为空。
 - **主机密钥校验**：正式连接一律 `HostKeyCheck::KnownHosts`，`AcceptAny` 只给连本机测试服务器的测试用。没通过在认证之前就中止（`Error::HostKey`），界面收到 `HostKeyError` 后由 `session-manager.ts` 的 `resolveHostKey` 弹框，用户接受就记下再重连。记录是 OpenSSH known_hosts 格式的文本：桌面端存保险箱条目 `known_hosts`，网页端存浏览器本地存储 `evershell.knownHosts`，连接时整段传给内核（`crates/ssh-core/src/known_hosts.rs` 校验，不用 russh 自带的，原因见 [pitfalls.md](pitfalls.md#russh-自带的-known_hosts-不能用2026-10-18)）。用户选“只接受本次”时，这把密钥只在这次连接里有效（`trustOnce`），之后弹框要密码再重连也会带上，同一次连接不会问两遍主机密钥。
@@ -100,7 +100,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 
 **什么时候升**：IronRDP、`sspi`、`picky` 出了安全修复，尽快升（跟进办法见 [security.md](security.md#依赖和-russh)）；要用新功能时升；平时不追新。升级当成一次单独的改动，不和别的功能混在一起。
 
-**规矩**：所有 `ironrdp-*` 都用 `=x.y.z` 钉死，Cargo 不会自己升；而且必须是同一批发布的版本。它们互相依赖，`ironrdp-connector` 和 `sspi` 还把 `picky` 钉在一个预发布版本上（`=7.0.0-rc.…`），两批的子包混用时 Cargo 解不出来（[pitfalls.md](pitfalls.md#远程桌面测试不能用-ironrdp-server2026-12-09) 就是这样撞上的）。`sspi`、`picky` 不在我们的 `Cargo.toml` 里，跟着 `ironrdp-connector` 走，不要自己单独指定。Dependabot 要是单独提了某个 `ironrdp-*` 的升级，多半解不出来或编不过，不要单独合，照下面的步骤一起升。
+**规矩**：所有 `ironrdp-*` 都用 `=x.y.z` 钉死，Cargo 不会自己升；而且必须是同一批发布的版本。它们互相依赖，`ironrdp-connector` 和 `sspi` 还把 `picky` 钉在一个预发布版本上（`=7.0.0-rc.…`），两批的子包混用时 Cargo 解不出来（[pitfalls.md](pitfalls.md#远程桌面测试不能用-ironrdp-server2026-12-09) 就是这样撞上的）；钉死的预发布版还可能和 russh 要的正式版冲突（[pitfalls.md](pitfalls.md#ironrdp-012-和-russh-066-解不出来2026-12-12)）。`sspi`、`picky` 不在我们的 `Cargo.toml` 里，跟着 `ironrdp-connector` 走，不要自己单独指定。Dependabot 要是单独提了某个 `ironrdp-*` 的升级，多半解不出来或编不过，不要单独合，照下面的步骤一起升。
 
 **步骤**：
 
@@ -108,7 +108,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 2. **看更新说明**：IronRDP 仓库（GitHub 上的 Devolutions/IronRDP）每个子包目录下有 `CHANGELOG.md`。重点看：安全修复；不兼容的改动；`ironrdp-connector` 的 `Config`、`Credentials` 有没有加字段；`sspi`、`picky`、`rsa` 换没换版本；默认特性有没有新加会拉进 aws-lc-rs 或要联网的东西（比如 `sspi` 的 `network_client`）。
 3. **定一批版本**：先定 `ironrdp-session`、`ironrdp-connector` 的新版本，用 `cargo info ironrdp-session@<版本>`（要联网）看它要求的 `ironrdp-connector`、`ironrdp-pdu`、`ironrdp-graphics` 等是哪个版本，其余子包照着依次对上；`ironrdp-acceptor`、`ironrdp-tokio`、`ironrdp-async` 也要和 `ironrdp-connector` 同一批。
 4. **改版本号**：两个 `Cargo.toml` 里的 `ironrdp-*` 一起改（`crates/rdp-core/Cargo.toml` 开头那句「下面这批是…一起发的」顺手改日期），然后 `cargo check -p rdp-core`，Cargo 会按新的要求更新 `Cargo.lock`。报 `failed to select a version` 多半是混了两批，回第 3 步。
-5. **看预发布的那几个**：`cargo tree -i picky`、`cargo tree -i sspi`、`cargo tree -i rsa --target all` 看现在是哪个版本、谁拉进来的。`picky` 是预发布版本；`sspi` 本身是正式版本，但它和 `picky` 都把 `rsa` 钉在预发布的 `=0.10.0-rc.18`，所以 `deny.toml` 里跳过了 RUSTSEC-2023-0071。新一批换成 `rsa` 的正式版后，照 [security.md](security.md#依赖和-russh) 看这条能不能删（russh 也锁着 `rsa`，两边都换了才能删）。
+5. **看预发布的那几个**：`cargo tree -i picky`、`cargo tree -i sspi`、`cargo tree -i rsa --target all` 看现在是哪个版本、谁拉进来的。`picky` 是预发布版本。0.13 这一代（2026-12-16 升）起 `sspi` 0.24、`picky` 7.0.0-rc.31 用的是 `rsa`、`pkcs1` 的正式版，和 russh 一致；新一批要是又把它们钉回预发布版，会和 russh 解不出来（[pitfalls.md](pitfalls.md#ironrdp-012-和-russh-066-解不出来2026-12-12)），cargo-deny 也会重新报 RUSTSEC-2023-0071。
 6. **修编译错误**：会动到的地方集中在 `crates/rdp-core/src/session.rs`（连接配置 `connector_config` 把每个字段都写明了，IronRDP 加了字段这里就编不过，逐个想清楚取值，和证书、凭据、加密有关的尤其要想清楚）、`clipboard.rs`、`audio.rs`、`input.rs`，桌面端的 `rdp.rs` 和测试 `tests/rdp.rs`。
 7. **验**：`scripts/check.sh core desktop`。core 一档跑 rdp-core 的单元测试、clippy、WASM 编译检查和守则检查（会查实际编译的依赖里有没有 aws-lc）；desktop 一档跑 `tests/rdp.rs`：本机起一个用 `ironrdp-acceptor` 搭的假 RDP 服务器，走真实连接路径，其中两条是安全测试，「证书没通过时一个字节的凭据都没发出去」和「拿着记录过的证书、没有私钥的冒充者在 TLS 这一步就失败」，这两条挂了不能交付。这两档不用 test-sshd。再跑 `scripts/check.sh deny`（安全公告、协议）。
 8. **复查和 IronRDP 有关的坑**：[pitfalls.md](pitfalls.md) 里搜「IronRDP」「ironrdp」「sspi」：不用 `ironrdp-tls` 的原因（它修好了也别换回去，换的话先重跑上面的冒充测试）、`Config` 和 `Credentials` 一打印就是明文密码、`ironrdp-server` 能不能用了、macOS 上 sspi 带进来的包。坑没了就删掉那一条，有新坑当次写进去。
@@ -136,7 +136,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 |---|---|---|
 | 某块界面 | 界面上的中文文字是最好的线索 | `grep -rn "快速连接" packages/ui/src/components` |
 | 颜色 | `packages/ui/src/styles/base.css` 的变量，含义见下表；**改一个颜色常常要改好几处**（[pitfalls.md](pitfalls.md#颜色要一起改的几处)） | `grep -rn "var(--muted)" packages/ui/src/styles` 看谁在用 |
-| 终端配色、背景预设 | `packages/ui/src/core/terminal-appearance.ts` | |
+| 终端配色、背景预设、字体 | `packages/ui/src/core/terminal-appearance.ts`；字体列表在 `core/fonts.ts`，桌面端列本机字体在 `apps/desktop/src-tauri/src/fonts.rs` | |
 | `clear` 保留之前的内容、清空终端内容、终端右键菜单 | `packages/ui/src/core/terminal-clear.ts`；右键菜单在 `components/terminal/TerminalView.tsx`，快捷键和按键文字在 `core/platform.ts`；说明见 [compatibility.md](compatibility.md#终端显示) | |
 | 某个区域的样式 | `packages/ui/src/styles/` 下同名文件（`ls packages/ui/src/styles` 看） | 组件里的 `className` 搜到 CSS |
 | 快捷键、按键文字、拖动区域 | `packages/ui/src/core/platform.ts`；文件区的快捷键是其中的 `fileKeyAction` | |

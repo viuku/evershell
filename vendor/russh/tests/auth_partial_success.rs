@@ -43,7 +43,7 @@ impl server::Handler for PartialSuccessServer {
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        _public_key: &ssh_key::PublicKey,
+        _public_key: server::PublicKeyOffer<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Accept)
     }
@@ -51,7 +51,7 @@ impl server::Handler for PartialSuccessServer {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &ssh_key::PublicKey,
+        _public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(partial_success_reject())
     }
@@ -252,7 +252,7 @@ async fn handlerless_rejection_after_partial_success() {
     let expired_cert = builder.sign(&ca).unwrap();
 
     let second = session
-        .authenticate_openssh_cert("alice", key, expired_cert)
+        .authenticate_openssh_cert("alice", PrivateKeyWithHashAlg::new(key, None), expired_cert)
         .await
         .unwrap();
     // An empty method set means the server disconnected instead of answering.

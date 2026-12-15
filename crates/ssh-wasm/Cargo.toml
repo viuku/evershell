@@ -9,6 +9,10 @@ crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ssh-core = { path = "../ssh-core" }
+# 完整备份的加解密（docs/specs/backup.md），和桌面端同一份代码
+vault = { path = "../vault" }
+# 口令用完清零（vault、ssh-core 本来就在用）
+zeroize = "1"
 tokio = { workspace = true, features = ["sync", "io-util"] }
 serde = "1"
 serde-wasm-bindgen = "0.6"

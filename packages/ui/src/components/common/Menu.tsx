@@ -18,6 +18,8 @@ export type MenuItem =
       hint?: string;
       /** 文字放不下被省略时，将指针悬停在该项上显示的全文；不给就显示 label */
       tip?: string;
+      /** 文字的样式，如字体下拉里每个字体名用它自己的字体显示 */
+      labelStyle?: React.CSSProperties;
     };
 
 /** 悬停提示最多显示这么多字，几千字的命令也不会铺满屏幕 */
@@ -56,7 +58,8 @@ function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListP
   const enabled = () => refs.current.filter((b): b is HTMLButtonElement => !!b && !b.disabled);
 
   useEffect(() => {
-    if (autoFocus) enabled()[0]?.focus();
+    // 不滚动外面的区域：第一项本来就在菜单顶上看得见，滚了反而会让放在滚动区域里的下拉被收起
+    if (autoFocus) enabled()[0]?.focus({ preventScroll: true });
   }, [autoFocus]);
 
   useLayoutEffect(() => {
@@ -177,7 +180,7 @@ function MenuList({ items, onClose, ariaLabel, autoFocus = true, onBack }: ListP
             }}
           >
             <span className="menu__check">{item.checked && <CheckIcon size={11} />}</span>
-            <span className="menu__text">{item.label}</span>
+            <span className="menu__text" style={item.labelStyle}>{item.label}</span>
             {item.hint && <span className="menu__hint">{item.hint}</span>}
           </button>
         );
@@ -237,12 +240,25 @@ interface DropdownProps {
   /** 向上弹（命令栏在底部时用） */
   direction?: 'down' | 'up';
   ariaLabel?: string;
+  /**
+   * 弹出层按窗口定位（fixed），不随按钮所在的区域裁切。按钮放在会滚动的区域里时用（如外观浮层），
+   * 否则弹出层会被那个区域裁掉。打开时那个区域一滚动就收起
+   */
+  fixed?: boolean;
+}
+
+/** fixed 时弹出层的位置（窗口坐标） */
+interface FixedPos {
+  left?: number;
+  right?: number;
+  top?: number;
+  bottom?: number;
 }
 
 /** 菜单离窗口边至少留多少（含和按钮之间 4px 的空隙） */
 const EDGE = 12;
 
-export function Dropdown({ trigger, items = [], panel, align = 'left', direction = 'down', ariaLabel }: DropdownProps) {
+export function Dropdown({ trigger, items = [], panel, align = 'left', direction = 'down', ariaLabel, fixed = false }: DropdownProps) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -250,18 +266,61 @@ export function Dropdown({ trigger, items = [], panel, align = 'left', direction
   const [shift, setShift] = useState(0);
   /** 按钮到窗口上边（向上弹）或下边的空间，菜单最高这么高，超出可以滚动 */
   const [room, setRoom] = useState<number | null>(null);
+  /** fixed 时量好的位置和实际方向；不是 fixed 或还没打开时为 null */
+  const [placed, setPlaced] = useState<{ pos: FixedPos; dir: 'down' | 'up' } | null>(null);
   const close = () => setOpen(false);
   useDismiss(close, btnRef);
+
+  /** fixed：按按钮现在的位置算弹出层的位置。想要的方向放不下（不到 240px）而另一边更宽时，换到另一边 */
+  const measureFixed = (): { pos: FixedPos; dir: 'down' | 'up'; room: number } | null => {
+    const b = btnRef.current?.getBoundingClientRect();
+    if (!b) return null;
+    const above = Math.floor(b.top - EDGE);
+    const below = Math.floor(window.innerHeight - b.bottom - EDGE);
+    const want = direction === 'up' ? above : below;
+    const other = direction === 'up' ? below : above;
+    const dir = want < 240 && other > want ? (direction === 'up' ? 'down' : 'up') : direction;
+    const pos: FixedPos = {
+      ...(align === 'left' ? { left: b.left } : { right: window.innerWidth - b.right }),
+      ...(dir === 'up' ? { bottom: window.innerHeight - b.top + 4 } : { top: b.bottom + 4 }),
+    };
+    return { pos, dir, room: dir === 'up' ? above : below };
+  };
+
+  // fixed 时按钮所在的区域滚动了、窗口大小变了，弹出层就不再贴着按钮：收起。
+  // 只认包含按钮的区域（或整页）的滚动，弹出层自己、别处的列表滚动不算
+  useEffect(() => {
+    if (!open || !fixed) return;
+    const onScroll = (e: Event) => {
+      const target = e.target as Node;
+      if (target === document || (btnRef.current && target.contains?.(btnRef.current))) setOpen(false);
+    };
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [open, fixed]);
 
   useLayoutEffect(() => {
     if (!open) {
       setShift(0);
+      if (placed) setPlaced(null);
       return;
     }
-    const b = btnRef.current?.getBoundingClientRect();
-    if (b) {
-      const nextRoom = Math.floor(direction === 'up' ? b.top - EDGE : window.innerHeight - b.bottom - EDGE);
-      if (nextRoom !== room) setRoom(nextRoom);
+    if (fixed) {
+      const m = measureFixed();
+      if (m) {
+        if (m.room !== room) setRoom(m.room);
+        if (JSON.stringify({ pos: m.pos, dir: m.dir }) !== JSON.stringify(placed)) setPlaced({ pos: m.pos, dir: m.dir });
+      }
+    } else {
+      const b = btnRef.current?.getBoundingClientRect();
+      if (b) {
+        const nextRoom = Math.floor(direction === 'up' ? b.top - EDGE : window.innerHeight - b.bottom - EDGE);
+        if (nextRoom !== room) setRoom(nextRoom);
+      }
     }
     const r = popRef.current?.getBoundingClientRect();
     if (!r) return;
@@ -273,15 +332,38 @@ export function Dropdown({ trigger, items = [], panel, align = 'left', direction
     if (next !== shift) setShift(next);
   });
 
+  const toggle = () => {
+    // fixed：打开前先量好位置，第一帧就按窗口定位。否则第一帧弹出层还在滚动区域里，
+    // 菜单把焦点放到第一项时浏览器会滚动那个区域，弹出层随即被上面的监听收起
+    if (fixed && !open) {
+      const m = measureFixed();
+      if (m) {
+        setPlaced({ pos: m.pos, dir: m.dir });
+        setRoom(m.room);
+      }
+    }
+    setOpen((o) => !o);
+  };
+  const dir = fixed && placed ? placed.dir : direction;
+
   return (
     <div className="dropdown">
-      {trigger({ onClick: () => setOpen((o) => !o), 'aria-expanded': open, 'aria-haspopup': panel ? 'dialog' : 'menu', ref: btnRef })}
+      {trigger({ onClick: toggle, 'aria-expanded': open, 'aria-haspopup': panel ? 'dialog' : 'menu', ref: btnRef })}
       {open && (
         <div
           ref={popRef}
-          className={`dropdown__pop dropdown__pop--${align} dropdown__pop--${direction}`}
+          className={`dropdown__pop dropdown__pop--${align} dropdown__pop--${dir}`}
           style={
             {
+              ...(fixed && placed
+                ? {
+                    position: 'fixed',
+                    left: placed.pos.left ?? 'auto',
+                    right: placed.pos.right ?? 'auto',
+                    top: placed.pos.top ?? 'auto',
+                    bottom: placed.pos.bottom ?? 'auto',
+                  }
+                : {}),
               transform: shift ? `translateX(${-shift}px)` : undefined,
               '--menu-max-h': room !== null ? `${Math.max(room, 0)}px` : undefined,
             } as React.CSSProperties
