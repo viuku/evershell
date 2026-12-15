@@ -6,6 +6,7 @@
   "manager",
   "import",
   "export",
+  "backup",
   "close",
   "find",
   "clear",

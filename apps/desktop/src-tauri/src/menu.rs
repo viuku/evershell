@@ -116,6 +116,7 @@ const LAYOUT: &[Top] = &[
             Sep,
             Ours("import", "导入连接…", None),
             Ours("export", "导出连接…", None),
+            Ours("backup", "备份与恢复…", None),
             Sep,
             Ours(CLOSE, "关闭标签", Some("Cmd+W")),
         ],

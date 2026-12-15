@@ -223,6 +223,7 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
       appearance: mode,
       hasWindows: false,
       aiAvailable: false,
+      backupAvailable: false,
       editable: !!editableServer,
     }),
   );

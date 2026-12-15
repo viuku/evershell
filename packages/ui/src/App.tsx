@@ -599,6 +599,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           appearance: mode,
           hasWindows: !!backend.windows,
           aiAvailable: !!ai,
+          backupAvailable: !!backend.backup,
           editable: !!editableServer,
         }),
       )
@@ -638,6 +639,9 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
         return openManager(true);
       case 'export':
         return exportAll();
+      case 'backup':
+        if (backend.backup) setBackupOpen(true);
+        return;
       case 'find':
         if (ssh && tab) openFind(tab.id);
         return;

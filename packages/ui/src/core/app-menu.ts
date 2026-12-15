@@ -19,6 +19,7 @@ export const MENU_IDS = [
   'manager',
   'import',
   'export',
+  'backup',
   'close',
   'find',
   'clear',
@@ -67,6 +68,8 @@ export interface MenuContext {
   hasWindows: boolean;
   /** 平台支持 AI 接入 */
   aiAvailable: boolean;
+  /** 平台支持完整备份（SshBackend.backup） */
+  backupAvailable: boolean;
   /** 选中会话的连接还在连接管理器里（没删除），可以编辑 */
   editable: boolean;
 }
@@ -77,7 +80,7 @@ export function menuIsId(id: string): id is MenuId {
 
 /**
  * 各项的状态，键是 MENU_IDS 的全部。小窗里没有标签栏，新标签页、复制会话、移到新窗口、切标签不可用，
- * 云同步、AI 接入、导入导出也只在主窗口做；「关闭」的文字是「关闭窗口」。
+ * 云同步、AI 接入、导入导出、完整备份也只在主窗口做；「关闭」的文字是「关闭窗口」。
  * 主窗口的可用条件和 App.tsx 里同一操作的快捷键、≡ 菜单、标签右键菜单一致（app-menu.test.ts 核对）：
  * 选中信息页、新标签页时会话类的项都不可用。模态窗开着时状态照报，由收到单击的窗口自己忽略
  */
@@ -99,6 +102,7 @@ export function menuState(ctx: MenuContext): Record<MenuId, MenuItemState> {
     manager: on(true),
     import: on(main),
     export: on(main),
+    backup: on(main && ctx.backupAvailable),
     close: main ? { enabled: tab !== null, label: '关闭标签' } : { enabled: true, label: '关闭窗口' },
     find: on(!!ssh),
     // 全屏程序（vim、htop 等）开着时不能清

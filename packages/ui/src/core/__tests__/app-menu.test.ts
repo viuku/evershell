@@ -53,6 +53,7 @@ function ctx(over: Partial<MenuContext> = {}): MenuContext {
     appearance: 'system',
     hasWindows: false,
     aiAvailable: false,
+    backupAvailable: false,
     editable: true,
     ...over,
   };
@@ -88,9 +89,9 @@ describe('小窗的菜单状态', () => {
     expect(s.close).toEqual({ enabled: true, label: '关闭窗口' });
   });
 
-  it('云同步、AI 接入、导入导出只在主窗口；退出、帮助两项始终可用', () => {
-    const s = menuState(ctx({ aiAvailable: true }));
-    for (const id of ['sync', 'ai-access', 'import', 'export'] as const) expect(s[id].enabled).toBe(false);
+  it('云同步、AI 接入、导入导出、备份只在主窗口；退出、帮助两项始终可用', () => {
+    const s = menuState(ctx({ aiAvailable: true, backupAvailable: true }));
+    for (const id of ['sync', 'ai-access', 'import', 'export', 'backup'] as const) expect(s[id].enabled).toBe(false);
     for (const id of ['quit', 'changelog', 'report', 'manager'] as const) expect(s[id].enabled).toBe(true);
   });
 
@@ -168,11 +169,11 @@ describe('小窗的菜单状态', () => {
 });
 
 describe('主窗口的菜单状态', () => {
-  const main = (over: Partial<MenuContext> = {}) => ctx({ role: 'main', hasWindows: true, aiAvailable: true, sidebarOpen: true, ...over });
+  const main = (over: Partial<MenuContext> = {}) => ctx({ role: 'main', hasWindows: true, aiAvailable: true, backupAvailable: true, sidebarOpen: true, ...over });
   const rdp = (over: Partial<SessionInfo> = {}) =>
     info({ id: 'w1', name: 'win-01', kind: 'rdp', port: 3389, cols: 0, rows: 0, termType: '', encoding: '', ...over });
   /** 选中哪种标签都可用的几项 */
-  const always = ['sync', 'ai-access', 'quit', 'new-tab', 'manager', 'import', 'export', 'close', 'sidebar'];
+  const always = ['sync', 'ai-access', 'quit', 'new-tab', 'manager', 'import', 'export', 'backup', 'close', 'sidebar'];
   const looks = ['appearance-system', 'appearance-light', 'appearance-dark', 'fullscreen'];
 
   it('选中终端标签：会话类的项、移到新窗口可用；远程桌面两项、放回主窗口不可用；关闭的文字是「关闭标签」', () => {
@@ -224,10 +225,11 @@ describe('主窗口的菜单状态', () => {
     expect(enabled(menuState(main({ tab: { id: 't1', session: null, info: null } })))).toEqual(only);
   });
 
-  it('没有选中的标签时不能关闭；平台没有小窗时不能移到新窗口；不支持 AI 接入时 AI 接入不可用', () => {
+  it('没有选中的标签时不能关闭；平台没有小窗时不能移到新窗口；不支持 AI 接入、完整备份时这两项不可用', () => {
     expect(menuState(main({ tab: null })).close.enabled).toBe(false);
     expect(menuState(main({ hasWindows: false }))['move-out'].enabled).toBe(false);
     expect(menuState(main({ aiAvailable: false }))['ai-access'].enabled).toBe(false);
+    expect(menuState(main({ backupAvailable: false })).backup.enabled).toBe(false);
   });
 
   it('AI 标签页、正在连接的会话也能单击「移到新窗口」（不能移时单击后弹框说明原因）', () => {
