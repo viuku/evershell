@@ -797,12 +797,12 @@ class MockSecrets implements MockVault {
  * 模拟一次 AI 请求（先在「AI 接入」里打开总开关）；工具名和参数同 docs/specs/ai-channel.md
  */
 function createMockAiChannel(): AiChannelPlatform {
-  let handler: ((request: AiRequest) => Promise<AiReply>) | null = null;
+  let handler: ((request: AiRequest, signal: AbortSignal) => Promise<AiReply>) | null = null;
   if (typeof window !== 'undefined') {
     // 文件工具放行时前端回 grant，桌面端由平台接着用 SFTP 读写；预览里只把它换成一句文字（不是产品文案）
     (window as unknown as { __evershellMockAi?: unknown }).__evershellMockAi = async (tool: string, args?: unknown, client = 'Claude Code（模拟）') => {
       if (!handler) return { ok: false, error: 'EverShell 未运行，或未开启 AI 接入' };
-      const reply = await handler({ client, tool, args: args ?? {} });
+      const reply = await handler({ client, tool, args: args ?? {} }, new AbortController().signal);
       return reply.ok && 'grant' in reply ? { ok: true, text: `（预览）已放行 ${tool}，会话 ${reply.grant.session}` } : reply;
     };
   }

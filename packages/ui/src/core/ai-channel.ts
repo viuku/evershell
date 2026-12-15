@@ -1,5 +1,6 @@
 import type { AiChannelPlatform, AiReply, AiRequest, AuthConfig, SshBackend } from '../types';
 import {
+  AiCancelled,
   AiError,
   COMMAND_LOG_MAX,
   realClock,
@@ -494,6 +495,13 @@ interface Tracked {
 interface PendingConfirm {
   promise: Promise<boolean>;
   abort: AbortController;
+  /** 正在等这个确认框的请求数。等着的都作废了（AI 取消了调用）就关掉它 */
+  waiters: number;
+}
+
+/** 这次调用已作废：抛 AiCancelled，后面的步骤都不做 */
+function checkLive(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new AiCancelled();
 }
 
 export class AiChannel {
@@ -537,7 +545,7 @@ export class AiChannel {
 
   /** 挂上请求处理；设置里开着就开始监听。返回停止函数（React 的 useEffect 直接返回它） */
   start(): () => void {
-    const offRequest = this.platform.onRequest((req) => this.handle(req));
+    const offRequest = this.platform.onRequest((req, signal) => this.handle(req, signal));
     const offSessions = this.manager.subscribe(() => this.watchSessions());
     if (this.settings.get().enabled) {
       this.platform.setEnabled(true).catch((err: unknown) => this.patch({ enableError: errorText(err) }));
@@ -615,23 +623,33 @@ export class AiChannel {
     }
   }
 
-  /** 处理一次 AI 请求。总开关中途关掉时立即答复，不悬着 */
-  handle(request: AiRequest): Promise<AiReply> {
+  /**
+   * 处理一次 AI 请求。总开关中途关掉时立即答复，不悬着。
+   * signal 中止表示这次调用作废（AI 取消了调用、超时或退出了）：立即答复（没人收），还没做的步骤都不做——
+   * 首次确认框只有这一个请求在等的就关掉，命令、按键在写进终端之前拦下，文件工具不放行
+   */
+  handle(request: AiRequest, signal?: AbortSignal): Promise<AiReply> {
     return new Promise<AiReply>((resolve) => {
       const cancel = (error: string) => resolve({ ok: false, error });
+      const onAbort = () => cancel(new AiCancelled().message);
       this.inflight.add(cancel);
-      this.dispatch(request)
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.dispatch(request, signal)
         .then(
           (result) => resolve(typeof result === 'string' ? { ok: true, text: result } : { ok: true, grant: result.grant }),
           (err: unknown) => resolve({ ok: false, error: err instanceof AiError ? err.message : `执行失败：${errorText(err)}` }),
         )
-        .finally(() => this.inflight.delete(cancel));
+        .finally(() => {
+          this.inflight.delete(cancel);
+          signal?.removeEventListener('abort', onAbort);
+        });
     });
   }
 
   // ---------- 工具 ----------
 
-  private async dispatch(request: AiRequest): Promise<string | FileGrant> {
+  private async dispatch(request: AiRequest, signal?: AbortSignal): Promise<string | FileGrant> {
+    checkLive(signal);
     if (!this.settings.get().enabled) throw new AiError(AI_MESSAGES.disabled);
     const client = cleanClient(request.client);
     const args = argsOf(request.args);
@@ -639,7 +657,7 @@ export class AiChannel {
       case 'list_servers':
         return this.listServers();
       case 'run_command':
-        return this.runCommand(client, args);
+        return this.runCommand(client, args, signal);
       case 'read_terminal':
         return this.readTerminal(args);
       case 'list_commands':
@@ -647,14 +665,14 @@ export class AiChannel {
       case 'read_command_output':
         return this.readCommandOutput(args);
       case 'send_input':
-        return this.sendInput(args);
+        return this.sendInput(args, signal);
       case 'close_session':
         return this.closeSession(args);
       case 'read_file':
       case 'write_file':
       case 'upload_file':
       case 'download_file':
-        return this.fileTool(request.tool, client, args);
+        return this.fileTool(request.tool, client, args, signal);
       default:
         throw new AiError(`不支持的工具：${cleanClient(request.tool)}`);
     }
@@ -679,18 +697,24 @@ export class AiChannel {
     return resolveServer(this.hosts.get(), this.settings.get(), ref);
   }
 
-  private async runCommand(client: string, args: Args): Promise<string> {
+  private async runCommand(client: string, args: Args, signal?: AbortSignal): Promise<string> {
     const server = this.server(args);
     const command = checkCommand(stringArg(args, 'command', { required: true, max: COMMAND_MAX }));
     const timeout = numberArg(args, 'timeout_seconds', 1, RUN_TIMEOUT_MAX, RUN_TIMEOUT_DEFAULT);
-    await this.gate(server, client);
-    const id = await this.ensureSession(server, client);
+    await this.gate(server, client, signal);
+    const id = await this.ensureSession(server, client, signal);
+    checkLive(signal);
     const shell = this.shellOf(id);
-    // 真正发到终端时才记：AI 操作记录一条，命令栏「历史 ▾」一条
-    const outcome = await shell.run(command, Math.round(timeout * 1000), () => {
-      this.record(server.id, server.name, 'command', command);
-      this.addHistory(command, server.name);
-    });
+    // 真正发到终端时才记：AI 操作记录一条，命令栏「历史 ▾」一条。作废了的在写进终端之前拦下（core/ai-shell.ts 的 runStart）
+    const outcome = await shell.run(
+      command,
+      Math.round(timeout * 1000),
+      () => {
+        this.record(server.id, server.name, 'command', command);
+        this.addHistory(command, server.name);
+      },
+      signal,
+    );
     if (outcome.kind === 'busy') throw new AiError(formatBusy(outcome.reason, outcome.recent));
     const text =
       outcome.kind === 'running'
@@ -745,7 +769,7 @@ export class AiChannel {
     return formatCommandOutput(out);
   }
 
-  private async sendInput(args: Args): Promise<string> {
+  private async sendInput(args: Args, signal?: AbortSignal): Promise<string> {
     const server = this.server(args);
     const text = stringArg(args, 'text', { required: false, max: INPUT_TEXT_MAX });
     const enter = boolArg(args, 'enter');
@@ -756,7 +780,7 @@ export class AiChannel {
     const info = this.openTab(server);
     if (info.status !== 'connected') throw new AiError(AI_MESSAGES.notConnected);
     const bytes = `${(text ?? '').replace(/\r\n?|\n/g, '\r')}${enter ? '\r' : ''}${key?.bytes ?? ''}`;
-    await this.shellOf(info.id).input(bytes);
+    await this.shellOf(info.id).input(bytes, signal);
     // 输入的内容可能是密码，记录里只记字数和按键
     const parts = [
       ...(text ? [`发送输入（${Array.from(text).length} 个字符）`] : []),
@@ -780,12 +804,14 @@ export class AiChannel {
    * 文件工具：内容不经过前端。这里只过闸门、连好 AI 标签页、记一条操作记录，然后把会话编号交还平台，
    * 由平台在那条连接上用 SFTP 读写。不要求终端空闲（不走终端）。偏移、大小、内容、本机路径等参数前端不看、不记
    */
-  private async fileTool(tool: FileTool, client: string, args: Args): Promise<FileGrant> {
+  private async fileTool(tool: FileTool, client: string, args: Args, signal?: AbortSignal): Promise<FileGrant> {
     const ref = stringArg(args, 'server', { required: true, max: 500 });
     const path = remotePathArg(args, FILE_TOOLS[tool].pathArg);
     const server = resolveServer(this.hosts.get(), this.settings.get(), ref);
-    await this.gate(server, client);
-    const id = await this.ensureSession(server, client);
+    await this.gate(server, client, signal);
+    const id = await this.ensureSession(server, client, signal);
+    // 作废了的不放行，也不记操作记录（Rust 那头也已经不等了）
+    checkLive(signal);
     const session = this.manager.aiSessionRef(id);
     if (!session) throw new AiError(AI_MESSAGES.noFileSupport);
     this.record(server.id, server.name, 'file', `${FILE_TOOLS[tool].label}${path}`);
@@ -807,13 +833,34 @@ export class AiChannel {
 
   // ---------- 确认 ----------
 
-  /** 每台服务器本次运行第一次被用时问一次。同一台的共用一个确认框，不同服务器的排队，一次一个 */
-  private async gate(server: ServerRecord, client: string): Promise<void> {
+  /**
+   * 每台服务器本次运行第一次被用时问一次。同一台的共用一个确认框，不同服务器的排队，一次一个。
+   * 等着的请求作废了（signal）就不再等；在等这个框的请求全都作废了，框也关掉（排着队的不再弹），
+   * 免得所有者之后点「允许」时 AI 早就走了。等了 2 分钟先回「请稍后重试」的不算作废，框留着
+   */
+  private async gate(server: ServerRecord, client: string, signal?: AbortSignal): Promise<void> {
+    checkLive(signal);
     if (this.approved.has(server.id)) return;
     const pending = this.confirms.get(server.id) ?? this.askConfirm(server, client);
-    const ok = await this.withTimeout(pending.promise, AI_WAIT_MS, AI_MESSAGES.confirmPending);
-    if (pending.abort.signal.aborted) throw new AiError(AI_MESSAGES.turnedOff);
-    if (!ok) throw new AiError(AI_MESSAGES.rejected);
+    pending.waiters++;
+    let onAbort: () => void = () => {};
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new AiCancelled());
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    aborted.catch(() => {});
+    try {
+      const ok = await this.withTimeout(Promise.race([pending.promise, aborted]), AI_WAIT_MS, AI_MESSAGES.confirmPending);
+      if (pending.abort.signal.aborted) throw new AiError(AI_MESSAGES.turnedOff);
+      if (!ok) throw new AiError(AI_MESSAGES.rejected);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      pending.waiters--;
+      if (signal?.aborted && pending.waiters === 0 && !pending.abort.signal.aborted) {
+        pending.abort.abort();
+        if (this.confirms.get(server.id) === pending) this.confirms.delete(server.id);
+      }
+    }
   }
 
   private askConfirm(server: ServerRecord, client: string): PendingConfirm {
@@ -838,7 +885,7 @@ export class AiChannel {
         this.patch({ confirming: null });
       }
     })();
-    const pending: PendingConfirm = { promise, abort };
+    const pending: PendingConfirm = { promise, abort, waiters: 0 };
     this.confirmQueue = promise.catch(() => {});
     this.confirms.set(server.id, pending);
     void promise.then((ok) => {
@@ -850,8 +897,11 @@ export class AiChannel {
 
   // ---------- AI 标签页 ----------
 
-  /** 这台服务器的 AI 标签页，连上为止。已连接的复用（不切换当前标签），断开的走重连，没有的新开 */
-  private async ensureSession(server: ServerRecord, client: string): Promise<string> {
+  /**
+   * 这台服务器的 AI 标签页，连上为止。已连接的复用（不切换当前标签），断开的走重连，没有的新开。
+   * 调用作废了就不再等连接（连接本身照旧进行，连接时的弹框是所有者的事）
+   */
+  private async ensureSession(server: ServerRecord, client: string, signal?: AbortSignal): Promise<string> {
     const existing = this.manager.aiSessionFor(server.id);
     if (existing) {
       if (existing.status === 'connected') return existing.id;
@@ -860,7 +910,7 @@ export class AiChannel {
         const now = this.sessionInfo(existing.id);
         if (now && now.status !== 'connecting' && now.status !== 'connected') throw new AiError(AI_MESSAGES.cancelled);
       }
-      await this.waitConnected(existing.id);
+      await this.waitConnected(existing.id, signal);
       return existing.id;
     }
     let opening = this.opening.get(server.id);
@@ -869,7 +919,7 @@ export class AiChannel {
       this.opening.set(server.id, opening);
     }
     const id = await opening;
-    await this.waitConnected(id);
+    await this.waitConnected(id, signal);
     return id;
   }
 
@@ -888,16 +938,22 @@ export class AiChannel {
     return id;
   }
 
-  /** 等连上，最多 2 分钟（多半是在等人处理主机密钥、密码、二次验证的弹框）；AI 这头不参与 */
-  private waitConnected(id: string): Promise<void> {
+  /** 等连上，最多 2 分钟（多半是在等人处理主机密钥、密码、二次验证的弹框）；AI 这头不参与。signal 中止就不等了 */
+  private waitConnected(id: string, signal?: AbortSignal): Promise<void> {
     // 这之后记下的失败才是这一轮的（主机密钥被拒之类不记失败的 error，不拿以前的次数说事）
     const since = this.now();
     return new Promise<void>((resolve, reject) => {
       let timer: unknown = null;
       let off: () => void = () => {};
+      const onAbort = () => {
+        this.clock.clearTimeout(timer);
+        off();
+        reject(new AiCancelled());
+      };
       const end = (err?: string) => {
         this.clock.clearTimeout(timer);
         off();
+        signal?.removeEventListener('abort', onAbort);
         if (err) reject(new AiError(err));
         else resolve();
       };
@@ -911,6 +967,8 @@ export class AiChannel {
       };
       off = this.manager.subscribe(check);
       timer = this.clock.setTimeout(() => end(AI_MESSAGES.connectPending), AI_WAIT_MS);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) return onAbort();
       check();
     });
   }

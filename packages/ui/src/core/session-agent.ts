@@ -205,8 +205,8 @@ export class SessionAgent {
         (a) => isStr(a.command) && a.command.length <= COMMAND_CHARS && isStr(a.call) && a.call.length <= 64,
         async (shell, { command, call }, signal) => {
           await live(shell, signal);
-          // 真正写进终端的那一刻告诉主窗口：控制器在这时记操作记录
-          return shell.runStart(command, () => this.peer.notify('ai.sent', { call }));
+          // 真正写进终端的那一刻告诉主窗口：控制器在这时记操作记录。主窗口取消了（调用作废）就不写
+          return shell.runStart(command, () => this.peer.notify('ai.sent', { call }), signal);
         },
       ),
       'ai.runWait': ai<{ run: number; timeoutMs: number }>(
@@ -225,7 +225,7 @@ export class SessionAgent {
         (a) => isStr(a.bytes) && a.bytes.length <= COMMAND_CHARS,
         async (shell, { bytes }, signal) => {
           await live(shell, signal);
-          await shell.input(bytes);
+          await shell.input(bytes, signal);
           return null;
         },
       ),

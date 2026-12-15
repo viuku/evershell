@@ -54,7 +54,19 @@ export class AiMoved extends AiError {
   }
 }
 
-export type BusyReason = '上一条命令仍在运行' | '终端中有命令正在执行' | '终端中有尚未发送的输入';
+/** 这次调用已作废（AI 那头取消了、超时或退出了）：不再往终端里写。答复没人收，文字只给测试和日志看 */
+export class AiCancelled extends AiError {
+  constructor() {
+    super('AI 已取消本次调用');
+  }
+}
+
+export type BusyReason =
+  | '上一条命令仍在运行'
+  | '终端中有命令正在执行'
+  | '终端中有尚未发送的输入'
+  | '终端中有全屏程序正在运行'
+  | '终端中可能有程序正在运行或等待输入';
 
 /**
  * done、running 里的 earlier：这条 AI 命令发出之前，所有者执行了、AI 还没被告知的命令（只有钩子模式分得出）；
@@ -113,6 +125,10 @@ export interface AiRunningState {
   prompt: string;
   /** 命令记录里那一条的 id（钩子模式为 null） */
   log: number | null;
+  /** 发命令时认出的提示符（Running.promptSeen）；没有这项当作空串 */
+  promptSeen?: string;
+  /** 运行中按过 Ctrl+C 之类（Running.interrupted）；没有这项当作没按过 */
+  interrupted?: boolean;
 }
 
 /** 一次执行的结果 */
@@ -147,6 +163,10 @@ export interface AiShellState {
   running: AiRunningState | null;
   /** 最近结束的一次执行：搬家途中结束的，后来的 runWait 按编号取 */
   lastDone: AiRunDone | null;
+  /** 第 2、3 档上次认出的提示符（AiShell.shellPrompt）；没有这项当作 null */
+  shellPrompt?: string | null;
+  /** 第 2 档“接下来一定是提示符”（AiShell.fresh）：'line' 从行首算，位置从那里算；没有这项当作 null */
+  fresh?: AiPos | 'line' | null;
 }
 
 // ---------- 命令记录 ----------
@@ -231,6 +251,17 @@ export function hookInput(command: string): string {
   return `${trimCommand(command).replace(/\n/g, '\r')}\r`;
 }
 
+/**
+ * 钩子模式（bash、zsh）：多行命令包进 `{ … }`，shell 读完整组才开始执行，整组跑完只显示一次提示符（一个 P 标记）。
+ * 不包的话每一行各是一条命令：第一行跑完就来了 P，后面几行还在跑就当成结束了（bash 4.4 以前没有 C 标记，
+ * 下一条命令还会被敲进正在运行的程序）。单行命令同 hookInput
+ */
+export function hookGroupInput(command: string): string {
+  const cmd = trimCommand(command);
+  if (!cmd.includes('\n')) return hookInput(cmd);
+  return `{ ${cmd.replace(/\n/g, '\r')}\r}\r`;
+}
+
 /** 逐条标记的结束标记要不要另起一行：多行命令、带 # 的（尾巴可能被当成注释）另起一行 */
 function tailOnOwnLine(command: string): boolean {
   return command.includes('\n') || command.includes('#');
@@ -254,6 +285,41 @@ export function shellProfile(shellPath: string): { install: boolean; statusVar: 
   const name = (shellPath.trim().split('/').pop() ?? '').replace(/^-/, '').toLowerCase();
   if (name === 'fish' || name === 'csh' || name === 'tcsh') return { install: false, statusVar: 'status' };
   return { install: true, statusVar: '?' };
+}
+
+// ---------- 认提示符（第 2、3 档判断忙不忙） ----------
+
+/** 光标前面的文字去掉行首终端回显的 ^C、^Z、^\（ksh 按 Ctrl+C 后新提示符接在 ^C 后面，不换行）和行尾空格 */
+export function promptText(text: string): string {
+  return text.replace(/^(?:\^[CZ\\])+/, '').trimEnd();
+}
+
+/**
+ * 光标前面的文字和上次认出的提示符是不是同一个。一样的当然算；另外只有中间一段不含空格的文字不同也算
+ * （多半是当前目录、时间、上一条的退出码，比如 `user@host:~$` 和 `user@host:/tmp$`），这时要求结尾的符号一样、
+ * 开头也一样，开头不同的（`~ $` 和 `/tmp $`）结尾至少两个字符一样。空的不算提示符（程序在跑，光标停在空行开头）
+ */
+export function samePrompt(current: string, known: string): boolean {
+  const a = promptText(current);
+  const b = promptText(known);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a[a.length - 1] !== b[b.length - 1]) return false;
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  if (p === 0 && s < 2) return false;
+  return !/\s/.test(a.slice(p, a.length - s)) && !/\s/.test(b.slice(p, b.length - s));
+}
+
+/**
+ * 还没认出过提示符时（第 3 档的第一条命令、所有者先回车执行过命令），只能看光标前面的文字像不像提示符：
+ * 以 $ # % > 结尾。只有 > 和 -、.（续行提示符、mysql 的续行）的不算
+ */
+export function looksLikePrompt(text: string): boolean {
+  const t = promptText(text);
+  return /[$#%>]$/.test(t) && !/^[\s>.-]*$/.test(t);
 }
 
 // ---------- 标记 ----------
@@ -283,51 +349,79 @@ export function exitCodeOf(param: string): number | null {
   return /^\d{1,3}$/.test(param.trim()) ? Number(param.trim()) : null;
 }
 
+/** 标记的内容（口令、事件、参数）最长多少字节，再长的不是我们的标记。参数最长的是探测回来的 $SHELL 路径 */
+const MARKER_BODY_MAX = 4096;
+const OSC_PREFIX = Array.from(`\x1b]${AI_OSC};`, (c) => c.charCodeAt(0));
+
 /**
- * 在原始字节里找标记（“不显示”窗口里用，这些字节不经过 xterm）。end 是标记最后一个字节之后的位置。
- * 没收完整的标记不算，下次带上新数据重新找
+ * 在原始字节流里找标记（“不显示”窗口里用，这些字节不经过 xterm）。一块一块喂，每块只看新来的字节，
+ * 标记分在几块里也认得；没收完整的先记着，等下一块。end 是标记最后一个字节之后的位置，从喂的第一个字节算起
  */
-export function scanMarkers(bytes: Uint8Array, token: string): (AiMarker & { end: number })[] {
-  const out: (AiMarker & { end: number })[] = [];
-  const prefix = `\x1b]${AI_OSC};`;
-  let text = '';
-  for (const b of bytes) text += String.fromCharCode(b);
-  let from = 0;
-  for (;;) {
-    const at = text.indexOf(prefix, from);
-    if (at < 0) break;
-    const bodyStart = at + prefix.length;
-    let end = -1;
-    let stop = -1;
-    /** 后面还没收到：等下一块数据 */
-    let partial = true;
-    for (let i = bodyStart; i < text.length; i++) {
-      const c = text.charCodeAt(i);
-      if (c === 0x07) {
-        stop = i;
-        end = i + 1;
-        break;
+export class MarkerScanner {
+  /** 已经看过的字节数 */
+  private seen = 0;
+  /** 前缀 `ESC ] 7797 ;` 已经对上了几个字节 */
+  private matched = 0;
+  /** 正在收的标记内容；不在标记里为 null */
+  private body: number[] | null = null;
+  /** 标记内容里刚收到一个 ESC（后面是 \ 就是结尾） */
+  private esc = false;
+
+  constructor(private readonly token: string) {}
+
+  feed(bytes: Uint8Array): (AiMarker & { end: number })[] {
+    const out: (AiMarker & { end: number })[] = [];
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i]!;
+      this.seen++;
+      if (this.body) {
+        if (this.esc) {
+          this.esc = false;
+          if (b === 0x5c) {
+            this.close(out);
+            continue;
+          }
+          // 中间夹了别的转义序列，不是完整的标记：那个 ESC 可能是下一个标记的开头
+          this.body = null;
+          this.matched = 1;
+        } else if (b === 0x07) {
+          this.close(out);
+          continue;
+        } else if (b === 0x1b) {
+          this.esc = true;
+          continue;
+        } else if (this.body.length < MARKER_BODY_MAX) {
+          this.body.push(b);
+          continue;
+        } else {
+          this.body = null;
+          this.matched = 0;
+        }
       }
-      if (c === 0x1b) {
-        if (i + 1 >= text.length) break;
-        if (text[i + 1] === '\\') {
-          stop = i;
-          end = i + 2;
-        } else partial = false;
-        break;
+      // 找前缀。前缀里只有第一个字节是 ESC，对不上时从这个字节重新开始对就行
+      if (b === OSC_PREFIX[this.matched]) this.matched++;
+      else this.matched = b === 0x1b ? 1 : 0;
+      if (this.matched === OSC_PREFIX.length) {
+        this.matched = 0;
+        this.body = [];
       }
     }
-    if (end < 0) {
-      if (partial) break;
-      // 中间夹了别的转义序列，不是完整的标记，从下一个字节接着找
-      from = bodyStart;
-      continue;
-    }
-    const m = parseMarker(text.slice(bodyStart, stop), token);
-    if (m) out.push({ ...m, end });
-    from = end;
+    return out;
   }
-  return out;
+
+  private close(out: (AiMarker & { end: number })[]): void {
+    const body = this.body ?? [];
+    this.body = null;
+    let text = '';
+    for (const c of body) text += String.fromCharCode(c);
+    const m = parseMarker(text, this.token);
+    if (m) out.push({ ...m, end: this.seen });
+  }
+}
+
+/** 在一段完整的原始字节里找标记（同 MarkerScanner，一次喂完）。没收完整的标记不算 */
+export function scanMarkers(bytes: Uint8Array, token: string): (AiMarker & { end: number })[] {
+  return new MarkerScanner(token).feed(bytes);
 }
 
 // ---------- 从缓冲区取文字 ----------
@@ -442,7 +536,17 @@ interface Running {
   quietTimer: unknown;
   /** 逐条标记、按安静判断时这条命令在命令记录里的那一条（钩子模式由提示符标记记，这里为 null） */
   log: Logged | null;
+  /** 发命令时认出的提示符（promptText 处理过）。逐条标记模式按过 Ctrl+C 后，回到这个提示符就算结束 */
+  promptSeen: string;
+  /**
+   * 逐条标记模式下运行中按过 Ctrl+C、Ctrl+Z 或 Ctrl+\：dash、ksh、tcsh 会连同后面那句 printf 一起丢掉，结束标记不再来。
+   * 之后输出安静下来、光标停在 promptSeen 那样的提示符上就算结束（退出码未知）；结束标记照样来的照常收
+   */
+  interrupted: boolean;
 }
+
+/** “不显示”窗口里最多攒这么多字节，超过就和超时一样放弃：攒着的原样补写，不再找标记 */
+export const HELD_MAX = 1 << 20;
 
 /** 命令记录里的一条（内部）。位置都用 xterm 的 marker 记，跟着滚动走，滚出缓冲区就失效 */
 interface Logged {
@@ -492,9 +596,11 @@ export class AiShell {
   private settleTimer: unknown = null;
   private settleMaxTimer: unknown = null;
   private windowTimer: unknown = null;
-  /** “不显示”窗口里攒着的字节 */
+  /** “不显示”窗口里攒着的字节，最多 HELD_MAX */
   private held: Uint8Array[] = [];
-  private handledMarks = 0;
+  private heldBytes = 0;
+  /** 在攒着的字节里找标记，每块只看新来的 */
+  private scanner: MarkerScanner | null = null;
   /** 窗口没结束时所有者敲的字，结束后再发 */
   private queuedInput = '';
 
@@ -503,6 +609,17 @@ export class AiShell {
   /** 提示符后面敲了字还没回车 */
   private draft = false;
   private running: Running | null = null;
+  /**
+   * 第 2、3 档：上次认出的提示符（promptText 处理过）。没有钩子，shell 不报告什么时候回到提示符，
+   * 发命令前拿光标所在行和它比，对不上就当作有程序在跑（所有者开着交互程序、在输密码）。还没认出过为 null
+   */
+  private shellPrompt: string | null = null;
+  /**
+   * 第 2 档：AI 命令的结束标记（或探测、安装行的回应）到了，之后没人再敲过字，shell 接下来一定是显示提示符：
+   * 发命令时光标所在行就是提示符，不用比，直接记下来。'line' 表示提示符从行首画，锚点表示从标记的位置画
+   *（输出没以换行结尾时，提示符接在输出后面）；不是这种情况为 null
+   */
+  private fresh: Anchor | 'line' | null = null;
 
   // 命令记录（list_commands、read_command_output）
   private readonly now: () => number;
@@ -587,6 +704,8 @@ export class AiShell {
     this.atPrompt = false;
     this.draft = false;
     this.queuedInput = '';
+    this.shellPrompt = null;
+    this.setFresh(null);
     if (this.sawOutput) this.armSettle();
     this.settleMaxTimer = this.clock.setTimeout(() => this.beginWindow(), AI_TIMING.settleMax);
   }
@@ -604,6 +723,7 @@ export class AiShell {
     this.sawOutput = false;
     this.offReason = reason;
     this.phaseValue = 'off';
+    this.setFresh(null);
     this.loseOpen();
     this.failWaiters(reason);
   }
@@ -625,7 +745,10 @@ export class AiShell {
     this.bufferWatch = null;
   }
 
-  /** 一块远端输出。“不显示”窗口里先攒着、马上回执（不回执的话后端停读，两边互等）；其他时候照常写进终端 */
+  /**
+   * 一块远端输出。“不显示”窗口里先攒着、马上回执（不回执的话后端停读，两边互等），攒到 HELD_MAX 就放弃窗口；
+   * 其他时候照常写进终端
+   */
   output(data: Uint8Array, ack: () => void): void {
     if (this.moved) {
       // 搬走以后不该再有输出（后端已经暂停）；万一有，回执掉，不卡住流控
@@ -634,15 +757,16 @@ export class AiShell {
     }
     if (this.phaseValue === 'probing' || this.phaseValue === 'installing') {
       this.held.push(data);
+      this.heldBytes += data.length;
       ack();
-      this.scanHeld();
+      this.scanHeld(data);
       return;
     }
     this.term.write(data, ack);
     this.sawOutput = true;
     if (this.phaseValue === 'settling') this.armSettle();
     const r = this.running;
-    if (r && this.phaseValue === 'ready' && this.modeValue === 'quiet') this.armQuiet(r);
+    if (r && this.phaseValue === 'ready' && (this.modeValue === 'quiet' || r.interrupted)) this.armQuiet(r);
   }
 
   /** 所有者在终端里敲的字（含命令栏、快捷命令发来的）。窗口没结束时先攒着 */
@@ -730,8 +854,21 @@ export class AiShell {
       seen: pos(this.seen),
       extra: this.extra ? { ...this.extra } : null,
       nextRun: this.nextRun,
-      running: r ? { run: r.run, start: pos(r.start) ?? 'gone', exec: pos(r.exec), echo: r.echo, prompt: r.prompt, log: r.log?.id ?? null } : null,
+      running: r
+        ? {
+            run: r.run,
+            start: pos(r.start) ?? 'gone',
+            exec: pos(r.exec),
+            echo: r.echo,
+            prompt: r.prompt,
+            log: r.log?.id ?? null,
+            promptSeen: r.promptSeen,
+            interrupted: r.interrupted,
+          }
+        : null,
       lastDone: this.lastDone ? { ...this.lastDone, output: [...this.lastDone.output] } : null,
+      shellPrompt: this.shellPrompt,
+      fresh: this.fresh === 'line' ? 'line' : pos(this.fresh),
     };
     this.leave();
     return state;
@@ -768,7 +905,7 @@ export class AiShell {
     this.readyWait = deferred<void>();
     wait.resolve();
     const r = this.running;
-    if (r && this.modeValue === 'quiet') this.armQuiet(r);
+    if (r && (this.modeValue === 'quiet' || r.interrupted)) this.armQuiet(r);
   }
 
   // ---------- 控制器调用 ----------
@@ -780,11 +917,17 @@ export class AiShell {
     if (this.phaseValue !== 'ready') await this.readyWait.promise;
   }
 
-  /** 现在能不能发命令；能发返回 null */
+  /**
+   * 现在能不能发命令；能发返回 null。看的是终端缓冲区，调用前先等 xterm 把收到的输出写完。
+   * 备用屏幕开着（vim、top、less 这类全屏程序）一律算忙。第 1 档靠提示符标记；第 2、3 档没有钩子，
+   * 拿光标所在行和上次认出的提示符比（samePrompt），对不上就算忙（所有者开着 mysql、sudo 在等密码之类）
+   */
   busyReason(): BusyReason | null {
     if (this.running) return '上一条命令仍在运行';
+    if (this.term.buffer.active.type === 'alternate') return '终端中有全屏程序正在运行';
     if (this.modeValue === 'hook' && !this.atPrompt) return '终端中有命令正在执行';
     if (this.draft) return '终端中有尚未发送的输入';
+    if ((this.modeValue === 'marker' || this.modeValue === 'quiet') && !this.atShellPrompt()) return '终端中可能有程序正在运行或等待输入';
     return null;
   }
 
@@ -795,18 +938,21 @@ export class AiShell {
 
   /**
    * 执行一条命令，等它结束或到 timeoutMs。到时限时这条命令继续算在跑，之后结束标记到了再清。
-   * onSent 在真正写进终端时调用（忙的时候不调），控制器在这里记操作记录。就是 runStart + runWait
+   * onSent 在真正写进终端时调用（忙的时候不调），控制器在这里记操作记录。就是 runStart + runWait。
+   * signal 中止表示这次调用作废（AI 取消了、超时或退出了）：还没写进终端的不再写，抛 AiCancelled
    */
-  async run(command: string, timeoutMs: number, onSent?: () => void): Promise<RunOutcome> {
-    const start = await this.runStart(command, onSent);
+  async run(command: string, timeoutMs: number, onSent?: () => void, signal?: AbortSignal): Promise<RunOutcome> {
+    const start = await this.runStart(command, onSent, signal);
     if (start.kind === 'busy') return start;
-    const result = await this.runWait(start.run, timeoutMs);
+    const result = await this.runWait(start.run, timeoutMs, signal);
     return start.earlier ? { ...result, earlier: start.earlier } : result;
   }
 
-  /** 发出一条命令，不等结果（忙就返回 busy）。onSent 同 run */
-  async runStart(command: string, onSent?: () => void): Promise<RunStart> {
+  /** 发出一条命令，不等结果（忙就返回 busy）。onSent、signal 同 run */
+  async runStart(command: string, onSent?: () => void, signal?: AbortSignal): Promise<RunStart> {
     await this.writable(true);
+    // 从这里到写进终端之间没有 await：这时还没作废，就一定是在作废之前写的
+    if (signal?.aborted) throw new AiCancelled();
     const send = this.send;
     if (!send || this.phaseValue !== 'ready') throw new AiError(this.offReason);
     const busy = this.busyReason();
@@ -815,16 +961,31 @@ export class AiShell {
     const buf = this.term.buffer.active;
     const start = this.anchor();
     const prompt = buf.getLine(start.row)?.translateToString(true, 0, start.col) ?? '';
+    const promptSeen = this.currentPrompt();
+    if (mode2or3(this.modeValue) && promptSeen) this.shellPrompt = promptSeen;
+    this.setFresh(null);
     const cmd = trimCommand(command);
     const mode = this.modeValue ?? 'quiet';
-    const input = mode === 'marker' ? markerInput(cmd, this.token, this.statusVar) : hookInput(cmd);
+    const input = mode === 'marker' ? markerInput(cmd, this.token, this.statusVar) : mode === 'hook' ? hookGroupInput(cmd) : hookInput(cmd);
     const multi = mode === 'marker' ? tailOnOwnLine(cmd) : cmd.includes('\n');
     const typed = input.replace(/\r$/, '');
     const echo = multi ? 0 : echoRows(start.col, typed, this.term.cols);
     const run = this.nextRun++;
-    const running: Running = { run, start, exec: null, echo, prompt, done: deferred(), quietTimer: null, log: null };
+    const running: Running = {
+      run,
+      start,
+      exec: null,
+      echo,
+      prompt,
+      done: deferred(),
+      quietTimer: null,
+      log: null,
+      promptSeen,
+      interrupted: false,
+    };
     const earlier = this.unseenOwnerCommands();
-    const enters = input.split('\r').length - 1;
+    // 钩子模式的多行命令包成了一组，shell 当一条执行
+    const enters = mode === 'hook' && multi ? 1 : input.split('\r').length - 1;
     // 命令记录：钩子模式由提示符标记记（一次敲进去的几条命令也分得开），另两档在这里记、结束时一起收
     if (mode === 'hook') this.submit('ai', cmd, this.anchor(), echo, enters);
     else running.log = this.addEntry({ by: 'ai', text: cmd, line: this.anchor(), echo });
@@ -841,23 +1002,32 @@ export class AiShell {
    * 还在跑就等；已经结束、是最近一次的就直接给结果；编号对不上抛 AiError。
    * 到时限返回 running（到目前为止的输出），命令继续算在跑
    */
-  async runWait(run: number, timeoutMs: number): Promise<RunResult> {
+  async runWait(run: number, timeoutMs: number, signal?: AbortSignal): Promise<RunResult> {
     this.ensureLive();
     const r = this.running;
     if (!r || r.run !== run) return this.finished(run);
     if (timeoutMs > 0) {
       let timer: unknown = null;
+      let onAbort: () => void = () => {};
       const timeout = new Promise<'timeout'>((res) => {
         timer = this.clock.setTimeout(() => res('timeout'), timeoutMs);
       });
+      // 调用作废了就不再等（命令已经发出去了，照常跑完）
+      const aborted = new Promise<'aborted'>((res) => {
+        onAbort = () => res('aborted');
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
       try {
-        const result = await Promise.race([r.done.promise, timeout]);
+        const result = await Promise.race([r.done.promise, timeout, aborted]);
+        if (result === 'aborted') throw new AiCancelled();
         if (result !== 'timeout') {
           this.markSeen();
           return { kind: 'done', ...result };
         }
       } finally {
         this.clock.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
       }
     }
     await this.flush();
@@ -898,9 +1068,13 @@ export class AiShell {
     return { lines, scrolledOut };
   }
 
-  /** AI 送一段文字或按键。和所有者敲字一样算进“有未发送的输入”；在提示符后面按的回车，这条命令记成 AI 执行的 */
-  async input(bytes: string): Promise<void> {
+  /**
+   * AI 送一段文字或按键。和所有者敲字一样算进“有未发送的输入”；在提示符后面按的回车，这条命令记成 AI 执行的。
+   * signal 同 run：作废了就不再写
+   */
+  async input(bytes: string, signal?: AbortSignal): Promise<void> {
     await this.writable(false);
+    if (signal?.aborted) throw new AiCancelled();
     const send = this.send;
     if (!send) throw new AiError(this.offReason);
     this.track(bytes, 'ai');
@@ -1045,8 +1219,35 @@ export class AiShell {
       if (this.running && !this.running.exec) this.running.exec = this.anchor();
       this.logExec();
     } else if (m.event === 'D') {
-      if (this.running) this.complete(this.running, exitCodeOf(m.param), false);
+      if (this.running) {
+        this.complete(this.running, exitCodeOf(m.param), false);
+        // 结束标记是那句 printf 打的，shell 接下来显示提示符：从这里画起
+        if (this.modeValue === 'marker') this.setFresh(this.anchor());
+      }
     }
+  }
+
+  // ---------- 第 2、3 档认提示符 ----------
+
+  /** 光标前面的文字（promptText 处理过）。第 2 档刚收到结束标记时，从标记的位置算起（前面是命令的输出） */
+  private currentPrompt(): string {
+    const cur = this.cursor();
+    const f = this.fresh;
+    const from = f && f !== 'line' ? this.posOf(f) : null;
+    const col = from && from.row === cur.row && from.col <= cur.col ? from.col : 0;
+    return promptText(this.term.buffer.active.getLine(cur.row)?.translateToString(true, col, cur.col) ?? '');
+  }
+
+  /** 第 2、3 档：光标是不是停在 shell 的提示符上（说明见 shellPrompt、fresh） */
+  private atShellPrompt(): boolean {
+    if (this.fresh) return true;
+    const cur = this.currentPrompt();
+    return this.shellPrompt !== null ? samePrompt(cur, this.shellPrompt) : looksLikePrompt(cur);
+  }
+
+  private setFresh(f: Anchor | 'line' | null): void {
+    if (this.fresh && this.fresh !== 'line') disposeAnchor(this.fresh);
+    this.fresh = f;
   }
 
   /**
@@ -1087,7 +1288,10 @@ export class AiShell {
     r.quietTimer = this.clock.setTimeout(() => void this.quietDone(r), AI_TIMING.quietDone);
   }
 
-  /** 按安静判断：输出停了 1.5 秒算结束，退出码未知。最后那行要是和起点的提示符一样，是新显示的提示符，不算输出 */
+  /**
+   * 按安静判断：输出停了 1.5 秒算结束，退出码未知。最后那行要是和起点的提示符一样，是新显示的提示符，不算输出。
+   * 逐条标记模式按过 Ctrl+C 的（interrupted）：光标得停在和发命令时一样的提示符上才算结束，不然接着等
+   */
   private async quietDone(r: Running): Promise<void> {
     await this.flush();
     if (this.running !== r || this.disposed) return;
@@ -1095,7 +1299,13 @@ export class AiShell {
     const { from, scrolledOut } = this.outputStart(r);
     let end = this.cursor();
     const current = buf.getLine(end.row)?.translateToString(true, 0, end.col) ?? '';
-    if (r.prompt.trim() && current.trim() === r.prompt.trim() && end.row > from.row) end = { row: end.row, col: 0 };
+    if (this.modeValue !== 'quiet') {
+      const known = r.promptSeen || this.shellPrompt;
+      if (buf.type !== 'normal' || !(known ? samePrompt(current, known) : looksLikePrompt(current))) return;
+      // 新提示符那一行不算输出（ksh 的 ^C 和新提示符在同一行，一起去掉）
+      end = { row: end.row, col: 0 };
+      this.shellPrompt = promptText(current);
+    } else if (r.prompt.trim() && current.trim() === r.prompt.trim() && end.row > from.row) end = { row: end.row, col: 0 };
     if (r.log) this.closeEntry(r.log, null, end, false);
     this.finish(r, { exitCode: null, output: extractLines(buf, from, end), scrolledOut });
   }
@@ -1105,10 +1315,25 @@ export class AiShell {
    * 钩子模式下顺带记命令：提示符后面第一次有输入时记下命令文字的起点，回车时记一条命令（by 是按回车的一方）
    */
   private track(text: string, by: CommandBy): void {
-    if (this.running) return;
-    if (this.modeValue === 'hook' && !this.atPrompt) return;
     // 焦点、鼠标上报不是输入
     if (/^\x1b\[(?:I|O|M[\s\S]{3}|<[\d;]+[mM])$/.test(text)) return;
+    // 有人敲字了，shell 不一定还停在提示符上。敲第一个字的时候光标还在提示符后面：先把提示符记下来
+    if (this.fresh && !this.running && mode2or3(this.modeValue)) {
+      const p = this.currentPrompt();
+      if (p) this.shellPrompt = p;
+    }
+    this.setFresh(null);
+    const r = this.running;
+    if (r) {
+      if (this.modeValue === 'marker' && /[\x03\x1a\x1c]/.test(text) && !r.interrupted) {
+        r.interrupted = true;
+        this.armQuiet(r);
+      }
+      return;
+    }
+    if (this.modeValue === 'hook' && !this.atPrompt) return;
+    // 全屏程序（vim、top）里敲的字是给它的，不是没发出的命令：不然按 q 退出 top 以后一直算“有尚未发送的输入”
+    if (this.term.buffer.active.type === 'alternate') return;
     const hook = this.modeValue === 'hook';
     // Ctrl-C、Ctrl-U：丢掉这一行
     if (!text.includes('\r') && /[\x03\x15]/.test(text)) {
@@ -1320,22 +1545,25 @@ export class AiShell {
     this.clearTimers();
     this.phaseValue = 'probing';
     this.held = [];
-    this.handledMarks = 0;
+    this.heldBytes = 0;
+    this.scanner = new MarkerScanner(this.token);
     this.windowTimer = this.clock.setTimeout(() => this.abortWindow('quiet'), AI_TIMING.markerWait);
     this.send(probeLine(this.token));
   }
 
-  private scanHeld(): void {
-    const bytes = concat(this.held);
-    const marks = scanMarkers(bytes, this.token);
-    for (; this.handledMarks < marks.length; this.handledMarks++) {
-      const m = marks[this.handledMarks]!;
+  /**
+   * 新攒进来一块：只在这一块里接着找标记（之前的已经找过）。攒着的超过 HELD_MAX 就和超时一样放弃：
+   * 登录后一直大量输出时（恶意服务器也可以这样），不能无限攒在内存里
+   */
+  private scanHeld(chunk: Uint8Array): void {
+    const marks = this.scanner?.feed(chunk) ?? [];
+    for (const m of marks) {
       if (this.phaseValue === 'probing' && m.event === 'S') {
         this.shellPath = m.param;
         const profile = shellProfile(m.param);
         this.statusVar = profile.statusVar;
         if (!profile.install) {
-          this.endWindow(bytes, m.end, 'marker');
+          this.endWindow(m.end, 'marker');
           return;
         }
         this.phaseValue = 'installing';
@@ -1344,18 +1572,28 @@ export class AiShell {
         this.windowTimer = this.clock.setTimeout(() => this.abortWindow('marker'), AI_TIMING.markerWait);
         this.send?.(installLine(this.token));
       } else if (this.phaseValue === 'installing' && (m.event === 'P' || m.event === 'N')) {
-        this.endWindow(bytes, m.end, m.event === 'P' ? 'hook' : 'marker');
+        this.endWindow(m.end, m.event === 'P' ? 'hook' : 'marker');
         return;
       }
     }
+    if (this.heldBytes > HELD_MAX) this.abortWindow(this.phaseValue === 'installing' ? 'marker' : 'quiet');
   }
 
-  /** 等到了标记：攒着的（我们那两行的回显）丢掉，清掉旧提示符所在的行，标记之后的（新提示符）照常显示 */
-  private endWindow(bytes: Uint8Array, end: number, mode: AiShellMode): void {
+  /**
+   * 等到了标记：攒着的（我们那两行的回显）丢掉，清掉旧提示符所在的行，标记之后的（新提示符）照常显示。
+   * end 是标记之后的位置，从窗口里攒的第一个字节算起
+   */
+  private endWindow(end: number, mode: AiShellMode): void {
     this.clock.clearTimeout(this.windowTimer);
+    const bytes = concat(this.held);
     this.held = [];
+    this.heldBytes = 0;
+    this.scanner = null;
     this.term.write('\r\x1b[2K');
     if (end < bytes.length) this.term.write(bytes.slice(end));
+    // shell 回应了探测、安装行，接下来显示的是提示符（上面清掉了旧的那一行，新提示符从行首画）。
+    // 放在 becomeReady 之前：那里补发攒着的按键时会清掉它
+    if (mode === 'marker') this.setFresh('line');
     this.becomeReady(mode);
     if (mode === 'hook') this.atPrompt = true;
   }
@@ -1370,6 +1608,8 @@ export class AiShell {
   private releaseHeld(): void {
     if (this.held.length > 0 && !this.disposed) this.term.write(concat(this.held));
     this.held = [];
+    this.heldBytes = 0;
+    this.scanner = null;
   }
 
   private becomeReady(mode: AiShellMode): void {
@@ -1480,8 +1720,12 @@ export class AiShell {
         done: deferred(),
         quietTimer: null,
         log: entry(r.log),
+        promptSeen: typeof r.promptSeen === 'string' ? r.promptSeen : '',
+        interrupted: r.interrupted === true,
       };
     }
+    this.shellPrompt = typeof s.shellPrompt === 'string' ? s.shellPrompt : null;
+    this.fresh = s.fresh === 'line' ? 'line' : this.anchorFrom(s.fresh ?? null);
     if (this.pendingAnchors.length > 0) {
       // 程序退出备用屏幕的那一刻（解析到一半，后面的输出还没写）把普通缓冲区里的位置标上
       this.bufferWatch = this.term.buffer.onBufferChange((buf) => {
@@ -1524,6 +1768,11 @@ export class AiShell {
     for (const wake of this.leaveWaiters) wake();
     this.leaveWaiters.clear();
   }
+}
+
+/** 第 2、3 档：没有钩子，靠认提示符判断忙不忙 */
+function mode2or3(mode: AiShellMode | null): boolean {
+  return mode === 'marker' || mode === 'quiet';
 }
 
 function disposeAnchor(a: Anchor | null): void {
