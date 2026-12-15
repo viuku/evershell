@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { closeTopModal, hasOpenModal, onModalsClosed, pushModal } from '../modal-stack';
+import { closeTopModal, hasOpenModal, onModalsChange, onModalsClosed, pushModal } from '../modal-stack';
 
 const tick = () => new Promise((r) => setTimeout(r, 1));
 
@@ -38,5 +38,16 @@ describe('模态窗登记', () => {
     release();
     release();
     expect(hasOpenModal()).toBe(false);
+  });
+
+  it('开、关都马上通知（主窗口有模态窗时不接受小窗拖回标签栏）', () => {
+    const seen: boolean[] = [];
+    const off = onModalsChange(() => seen.push(hasOpenModal()));
+    const release = pushModal(() => {});
+    release();
+    release();
+    off();
+    pushModal(() => {})();
+    expect(seen).toEqual([true, false]);
   });
 });

@@ -1,7 +1,18 @@
-import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { dragRegion, shortcutLabel } from '../core/platform';
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react';
+import { dragRegion, isMac, shortcutLabel } from '../core/platform';
 import { pairableTab, type InfoKind, type SessionInfo, type TabGroup, type TabInfo, type TabPair } from '../core/session-manager';
-import type { CloseScope } from '../core/tab-list';
+import { sameDropLayout, TabTear, tabDropLayout, type Box, type TabDropLayout, type TabTearHost } from '../core/tab-drag';
+import { dropTargets, type CloseScope } from '../core/tab-list';
 import { tabMenu, type TabMenuAction } from '../core/tab-menu';
 import { AiBadge } from './ai/AiBadge';
 import { CloseIcon, FolderOutlineIcon, MenuIcon, MonitorIcon, PlusIcon } from './common/Icons';
@@ -50,6 +61,14 @@ interface Props {
   onSplitWith?: (left: string, right: string) => void;
   onSplitSwap?: (tabId: string) => void;
   onSplitOff?: (tabId: string) => void;
+  /**
+   * 把会话标签拖出标签栏变成小窗（docs/specs/tab-windows.md「拖动」）。不传（平台没有独立窗口，如网页端）时标签不响应拖动
+   */
+  tearOff?: TabTearHost;
+  /** 小窗拖回标签栏时指着的插入位置（onDropZone 报的 befores 的下标），在那里画一条蓝线；没有为 null */
+  dropSlot?: number | null;
+  /** 标签栏能插入的位置变了（小窗拖回用），卸载时报 null。不传不量 */
+  onDropZone?: (layout: TabDropLayout | null) => void;
 }
 
 /** 换行后的排布：哪些标签是每行的第一个（不画左边的分隔线），选中的标签是否不在最后一行 */
@@ -59,6 +78,7 @@ interface Rows {
 }
 
 const NO_ROWS: Rows = { rowStarts: new Set(), activeUpper: false };
+const NO_TORN: ReadonlySet<string> = new Set();
 const NO_PAIRS: readonly TabPair[] = [];
 
 /** 组里的标签不再写服务器名（名字块上有），只写是哪一页 */
@@ -76,10 +96,15 @@ export function TabBar(props: Props) {
   const { tabs, activeId, groups, onSelect, onClose, onToggleGroup, onNewTab, onOpenManager, onShowSidebar, menuItems, leadingInset } = props;
   const { onCloseTabs, onDuplicate, onReconnect, onStopAi, onSendCtrlAltDel, onTypeClipboard, onEditConnection, canEditConnection } = props;
   const { onToggleFullscreen, fullscreen, onMoveOut, onSplitPick, onSplitWith, onSplitSwap, onSplitOff } = props;
+  const { tearOff, dropSlot = null, onDropZone } = props;
   const pairOf = (id: string | null) => (id ? pairs.find((p) => p.left === id || p.right === id) : undefined);
+  const barRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const pairs = props.pairs ?? NO_PAIRS;
   const rows = useRows(navRef, tabs, activeId, groups, pairs);
+  const dropLayout = useDropLayout(barRef, navRef, tabs, activeId, groups, pairs, onDropZone);
+  const { torn, suppressClick, startTear } = useTearOff(barRef, tearOff);
+  const dropMark = dropSlot === null ? undefined : dropLayout?.marks[dropSlot];
   /** 右键菜单开在哪个标签上 */
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   // 菜单开着时会话可能连上、断开，或者标签被别处关掉：跟着标签现在的样子重算
@@ -144,15 +169,20 @@ export function TabBar(props: Props) {
     onSplitOff,
   ]);
 
-  /** 组的名字块放在会话标签前面；会话标签总是组里的第一个 */
-  const chipOf = (t: TabInfo) => {
+  /**
+   * 组的名字块放在会话标签前面；会话标签总是组里的第一个。unit：它属于标签栏上哪个单位
+   * （单位打头的标签编号，量插入位置用，见 useDropLayout）
+   */
+  const chipOf = (t: TabInfo, unit?: string) => {
     const s = t.session;
     const group = s ? groups[s.id] : undefined;
-    return group && s && !t.info ? <GroupChip key={`g-${s.id}`} name={s.name} group={group} ai={!!s.ai} onToggle={() => onToggleGroup(s.id)} /> : null;
+    return group && s && !t.info ? (
+      <GroupChip key={`g-${s.id}`} name={s.name} group={group} ai={!!s.ai} unit={unit} onToggle={() => onToggleGroup(s.id)} />
+    ) : null;
   };
 
   /** 一个标签。inPair：在并排的一块里，选中的样子由外面那一块画，这里只标出是哪一半（tab--focus） */
-  const tabEl = (t: TabInfo, inPair = false) => {
+  const tabEl = (t: TabInfo, inPair = false, unit?: string) => {
     const on = t.id === activeId;
     const s = t.session;
     const group = s ? groups[s.id] : undefined;
@@ -168,15 +198,19 @@ export function TabBar(props: Props) {
       group && 'tab--grouped',
       rows.rowStarts.has(t.id) && 'tab--row-start',
       menuState && menu?.id === t.id && 'tab--menu',
+      // 拖出成小窗途中、松手后会话还没搬完：原位留一个虚线的空位
+      torn.has(t.id) && 'tab--torn',
     ];
     const where = s ? `${s.user}@${s.host}:${s.port}` : undefined;
     return (
       <div
         key={t.id}
         data-tab={t.id}
+        data-unit={unit}
         className={cls.filter(Boolean).join(' ')}
         style={group ? ({ '--group': `var(--group-${group.color})` } as CSSProperties) : undefined}
         title={t.info && s ? `${INFO_LABEL[t.info]} · ${s.name}` : where}
+        onPointerDown={(e) => startTear(e, t)}
         onContextMenu={(e) => {
           e.preventDefault();
           // 用键盘打开（Shift+F10、菜单键）时没有鼠标位置，贴在标签下面
@@ -189,7 +223,10 @@ export function TabBar(props: Props) {
           type="button"
           className="tab__pick"
           aria-current={on ? 'page' : undefined}
-          onClick={() => onSelect(t.id)}
+          onClick={() => {
+            // 拖过了（拖出成小窗、或在标签栏里拖了拖）：松手后的这一下单击不算选中
+            if (!suppressClick.current) onSelect(t.id);
+          }}
           onAuxClick={(e) => {
             if (e.button === 1) onClose(t.id);
           }}
@@ -212,7 +249,7 @@ export function TabBar(props: Props) {
   };
 
   return (
-    <div className="tabbar" style={leadingInset ? { paddingLeft: leadingInset } : undefined} {...dragRegion}>
+    <div ref={barRef} className="tabbar" style={leadingInset ? { paddingLeft: leadingInset } : undefined} {...dragRegion}>
       {onShowSidebar && <SidebarToggle onToggle={onShowSidebar} />}
       <button type="button" className="tb tabbar__manager" aria-label="连接管理器" title={`连接管理器（${shortcutLabel('o')}）`} onClick={onOpenManager}>
         <FolderOutlineIcon size={18} />
@@ -226,11 +263,17 @@ export function TabBar(props: Props) {
           if (p && r) {
             const on = activeId === p.left || activeId === p.right;
             const cls = ['tab-pair', on && 'tab-pair--on', on && rows.activeUpper && 'tab-pair--upper'];
+            // 整对是一个单位：小窗拖回时不插进两个中间
             return (
               <Fragment key={`p-${t.id}`}>
-                {chipOf(t)}
-                {chipOf(r)}
-                <div role="group" aria-label={`并排显示：${t.session?.name ?? ''}、${r.session?.name ?? ''}`} className={cls.filter(Boolean).join(' ')}>
+                {chipOf(t, t.id)}
+                {chipOf(r, t.id)}
+                <div
+                  role="group"
+                  data-unit={t.id}
+                  aria-label={`并排显示：${t.session?.name ?? ''}、${r.session?.name ?? ''}`}
+                  className={cls.filter(Boolean).join(' ')}
+                >
                   {tabEl(t, true)}
                   {tabEl(r, true)}
                 </div>
@@ -239,11 +282,11 @@ export function TabBar(props: Props) {
           }
           const s = t.session;
           const group = s ? groups[s.id] : undefined;
-          if (group?.collapsed) return chipOf(t);
+          if (group?.collapsed) return chipOf(t, t.id);
           return (
             <Fragment key={t.id}>
-              {chipOf(t)}
-              {tabEl(t)}
+              {chipOf(t, t.id)}
+              {tabEl(t, false, t.id)}
             </Fragment>
           );
         })}
@@ -262,14 +305,17 @@ export function TabBar(props: Props) {
         )}
       />
       {menuState && <ContextMenu state={menuState} onClose={() => setMenu(null)} />}
+      {/* 小窗拖回时的插入位置（远程桌面设计稿第 5 块 ③）：2 像素的蓝线，和标签文字同一条中线 */}
+      {dropMark && <div className="tabbar__drop" style={{ left: dropMark.x, top: dropMark.top + 3 }} aria-hidden="true" />}
     </div>
   );
 }
 
 /** 标签组的名字块：组的颜色、服务器名，点了收起 / 展开整组。收起时看不见会话标签，是 AI 标签页的话名字前面带「AI」徽标 */
-function GroupChip({ name, group, ai, onToggle }: { name: string; group: TabGroup; ai: boolean; onToggle(): void }) {
+function GroupChip({ name, group, ai, unit, onToggle }: { name: string; group: TabGroup; ai: boolean; unit?: string; onToggle(): void }) {
   return (
     <div
+      data-unit={unit}
       className={`tab-chip${group.collapsed ? ' tab-chip--collapsed' : ''}`}
       style={{ '--group': `var(--group-${group.color})`, '--group-fg': `var(--group-${group.color}-fg)` } as CSSProperties}
     >
@@ -331,4 +377,156 @@ function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a.size !== b.size) return false;
   for (const v of a) if (!b.has(v)) return false;
   return true;
+}
+
+const boxOf = (el: Element): Box => {
+  const r = el.getBoundingClientRect();
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+};
+
+/**
+ * 量标签栏能插入的位置（小窗拖回用，core/tab-drag.ts 的 tabDropLayout）：每个单位（标签、组的名字块加标签、并排的一对）
+ * 的元素标着 data-unit。布局变了（标签增减、换行、窗口大小、状态栏开关）才重新报。不传 onDropZone 时不量
+ */
+function useDropLayout(
+  barRef: RefObject<HTMLElement | null>,
+  navRef: RefObject<HTMLElement | null>,
+  tabs: TabInfo[],
+  activeId: string | null,
+  groups: Readonly<Record<string, TabGroup>>,
+  pairs: readonly TabPair[],
+  onDropZone: ((layout: TabDropLayout | null) => void) | undefined,
+): TabDropLayout | null {
+  const [layout, setLayout] = useState<TabDropLayout | null>(null);
+  const report = useRef(onDropZone);
+  report.current = onDropZone;
+  const last = useRef<TabDropLayout | null>(null);
+  const enabled = !!onDropZone;
+
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    const nav = navRef.current;
+    if (!enabled || !bar || !nav) return;
+    const measure = () => {
+      const units = Array.from(nav.querySelectorAll<HTMLElement>('[data-unit]')).map((el) => ({ id: el.dataset.unit!, ...boxOf(el) }));
+      const next = tabDropLayout(boxOf(bar), units, dropTargets(tabs, groups, pairs));
+      if (sameDropLayout(last.current, next)) return;
+      last.current = next;
+      setLayout(next);
+      report.current?.(next);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    observer.observe(nav);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [enabled, barRef, navRef, tabs, activeId, groups, pairs]);
+
+  // 标签栏收起（全屏的远程桌面）或卸载：不再接受拖回
+  useEffect(() => {
+    if (!enabled) return;
+    return () => {
+      last.current = null;
+      report.current?.(null);
+    };
+  }, [enabled]);
+
+  return enabled ? layout : null;
+}
+
+/**
+ * 标签上按下到松手（core/tab-drag.ts 的 TabTear）：拖离标签栏上下超过 20 像素就让平台亮出小窗跟着指针走，
+ * 标签原位留空位（torn）；松手在标签栏外走「移到新窗口」，空位留到移出结束；回到标签栏或按 Esc 等于没拖。
+ * 移动不到 5 像素仍是单击；拖过以后松手的那一下单击不算（suppressClick）。只有会话标签（终端、远程桌面）能拖
+ */
+function useTearOff(barRef: RefObject<HTMLElement | null>, host: TabTearHost | undefined) {
+  /** 画空位的标签：拖出中的那个，加上松了手、还在搬的（上一个还没搬完时又拖了一个，两个都留空位） */
+  const [torn, setTorn] = useState<ReadonlySet<string>>(NO_TORN);
+  const suppressClick = useRef(false);
+  /** 正在进行的那一次：结束它（拆掉监听，拖出中的收起小窗） */
+  const current = useRef<(() => void) | null>(null);
+  useEffect(() => () => current.current?.(), []);
+
+  const startTear = (e: ReactPointerEvent<HTMLElement>, t: TabInfo) => {
+    const s = t.session;
+    if (!host || !s || t.info || e.button !== 0) return;
+    // Mac 上 Ctrl+单击是右键；关闭按钮照常单击
+    if ((isMac && e.ctrlKey) || (e.target as HTMLElement).closest('.tab__close')) return;
+    current.current?.();
+    const el = e.currentTarget;
+    const pointerId = e.pointerId;
+    const bar = () => (barRef.current ? boxOf(barRef.current) : { left: 0, top: 0, right: 0, bottom: 0 });
+    const tear = new TabTear(s.id, { x: e.clientX, y: e.clientY }, host, (phase) => {
+      if (phase === 'dragging') {
+        suppressClick.current = true;
+        // 指针出了窗口也照样收到移动和松手（同拖动实验 ②）
+        try {
+          el.setPointerCapture(pointerId);
+        } catch {
+          // 指针已经松开
+        }
+      }
+      const hole = phase === 'torn' || phase === 'handing';
+      setTorn((prev) => {
+        if (prev.has(t.id) === hole) return prev;
+        const next = new Set(prev);
+        if (hole) next.add(t.id);
+        else next.delete(t.id);
+        return next;
+      });
+    });
+    const end = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onBlur);
+      if (current.current === abort) current.current = null;
+      // 松手后的单击紧接着就到，过了这一轮恢复
+      setTimeout(() => {
+        suppressClick.current = false;
+      }, 0);
+    };
+    const abort = () => {
+      tear.escape();
+      end();
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      end();
+      tear.up({ x: ev.clientX, y: ev.clientY }, bar());
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      // 松手没收到（按键已经放开）：当作在这里松手
+      if ((ev.buttons & 1) === 0) return onUp(ev);
+      tear.move({ x: ev.clientX, y: ev.clientY }, bar());
+    };
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId === pointerId) abort();
+    };
+    // 拖出中的 Esc 归拖动：小窗收起，不再交给终端（菜单快捷键的结论：网页处理了的键要 preventDefault）
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || !tear.escape()) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      end();
+    };
+    // 窗口失去焦点（切到别的应用）就不拖了；拖出中不算（小窗由平台跟着指针走，松手时照常收到）
+    const onBlur = () => {
+      if (tear.phase !== 'torn') abort();
+    };
+    current.current = abort;
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onBlur);
+  };
+
+  return { torn, suppressClick, startTear };
 }

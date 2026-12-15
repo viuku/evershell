@@ -30,7 +30,7 @@ import {
   type PickedUploads,
   type UploadClash,
 } from '../../core/upload-items';
-import type { FileEntry } from '../../types';
+import type { FileDragPlatform, FileEntry } from '../../types';
 import { useDialogs } from '../common/Dialogs';
 import { useRemoteEdit } from '../editor/remote-edit-context';
 import { MoveDialog } from './MoveDialog';
@@ -47,6 +47,8 @@ interface Props {
   follow: boolean;
   /** 在访达中选中下载下来的文件（SshBackend.revealInFolder）；网页端没有 */
   revealInFolder?: (localPath: string) => Promise<void>;
+  /** 把选中的项目拖到别的窗口的文件区（SshBackend.fileDrag，服务器之间复制）；网页端没有 */
+  fileDrag?: FileDragPlatform;
 }
 
 /** 进目录时超过这么久还没列出来，就把文件表换成“正在载入”；更快的话直接换成新列表，不闪 */
@@ -103,7 +105,7 @@ function errorText(err: unknown): string {
 }
 
 /** SFTP 文件面板：左边目录树，右边文件表 */
-export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
+export function FilesPanel({ files, session, follow, revealInFolder, fileDrag }: Props) {
   const state = useMaybeStore(files ? files.store : null);
   // 网络慢时进目录要等一会儿，不提示的话像没点上（所有者 2026-10-23 报的）
   const slowLoading = useLingering(!!state?.loading, LOADING_DELAY_MS);
@@ -768,8 +770,14 @@ export function FilesPanel({ files, session, follow, revealInFolder }: Props) {
                             canDrop: (dest) => blockedReason('cut', dir, list, dest) === null,
                             onDrop: (dest) => void dropMove(dir, list, dest),
                             onClick: () => setSel(clickSelect(files.store.get().selection, order(), f.name, mods)),
-                            // 拖到并排的另一块文件区：从这台服务器直接复制过去
-                            copy: { from: session.id, payload: () => files.dragPayload(dir, list) },
+                            // 拖到并排的另一块文件区、别的窗口的文件区：从这台服务器直接复制过去
+                            copy: {
+                              from: session.id,
+                              payload: () => files.dragPayload(dir, list),
+                              out: fileDrag,
+                              // 拖出窗口没成（比如选中的项目过多）：原因显示在文件表上方
+                              failed: (message) => files.showError(message),
+                            },
                           });
                           return;
                         }

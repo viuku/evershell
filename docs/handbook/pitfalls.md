@@ -173,6 +173,44 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **处理**：不用系统标题栏。`apps/desktop/src-tauri/tauri.macos.conf.json` 里 `titleBarStyle: Overlay`、`hiddenTitle`、`trafficLightPosition`，界面一直画到顶；可拖动的空白处用 `packages/ui/src/core/platform.ts` 的 `dragRegion` 标记（只对元素本身生效：铺满在上面的内层容器也要标，不然按下去点到的是内层，拖不动。2026-10-23 编辑窗口的文件标签栏就漏了这层），`capabilities/default.json` 加了 `core:window:allow-start-dragging`；侧栏收起时标签栏给红绿灯让出 78px（`apps/desktop/src/main.tsx` 只在 Mac 上传这个值）。
 - 调红绿灯位置只改 `trafficLightPosition`，改完用 `scripts/mac-preview.sh` 截图、`scripts/mac-window.sh shot --crop` 放大看对齐。
 
+### 系统自动加的菜单项、关于面板是英文（2026-12-10）
+
+- **症状**：菜单栏里我们自己的项是中文，macOS 自动往菜单里加的项（「编辑」里的开始听写、表情与符号，「窗口」里的平铺）、关于面板、系统的打开和保存面板、网页里的右键菜单却是英文。
+- **原因**：应用包的 Info.plist 没声明本地化，系统按开发语言显示自带的文字（Tauri 默认写的是 `English`）。
+- **处理**：`apps/desktop/src-tauri/Info.plist` 声明 `CFBundleDevelopmentRegion` 为 `zh_CN`、`CFBundleLocalizations` 为 `zh_CN` 和 `en`，Tauri 打包时把它并进应用的 Info.plist。交付后核对编好的应用：`plutil -p build/EverShell.app/Contents/Info.plist | grep -A3 Localizations`。
+
+### 拖着小窗走：要 Rust 自己读指针挪窗口，不能靠网页事件（2026-12-10）
+
+标签拖成小窗之前在所有者的 Mac（单屏 Retina）上做的实验，结论和做法见 [tab-windows.md](../specs/tab-windows.md#拖动)。
+
+- **网页驱动不跟手**：让网页每收到一次指针移动就请 Rust 挪窗口（实验里叫方式 J），指针出了窗口以后移动事件最长隔 36～50 毫秒才来一次；现建小窗那一下还卡了 232 毫秒。
+- **Rust 跟随跟手**（方式 R）：Rust 起线程每 8 毫秒读一次指针位置和鼠标键（`NSEvent` 的 `mouseLocation`、`pressedMouseButtons`，哪个线程都能读），交给主线程挪窗口，上一次还没挪完就只更新目标。挪窗口最长间隔 14～17 毫秒，Rust 比网页早 8～17 毫秒知道松手。标签拖出用它（`apps/desktop/src-tauri/src/tearoff.rs`，读指针在 `pointer.rs`）；现建窗口的 0.2 秒靠预先建好的备用小窗躲开（`session_windows.rs`）。
+- **拖回用系统的窗口拖动**：小窗标题栏是系统拖动区域，Rust 每 16 毫秒轮询指针。拖动期间通知最长 16 毫秒送到网页，半透明最长 4 毫秒生效，松手后 0～4 毫秒内知道。
+- **轮询从 `WindowEvent::Moved` 里起**（左键按着时）。实验日志里系统拖动开始后第一条 `Moved` 要 0.1～0.3 秒才来，所以蓝线会晚这么一点出现；实验时是网页在拖动区域按下就起轮询，正式代码没用这个入口。
+- 副屏、不同缩放比例下的坐标换算实验时没试。
+
+### 认指针下面是哪个窗口：`windowNumberAtPoint`（2026-12-16）
+
+- 跨窗口拖文件、拖回时看主窗口的标签栏有没有被挡住，都要知道指针下面最上层是哪个窗口。`NSWindow` 的 `windowNumberAtPoint_belowWindowWithWindowNumber` 实测可靠：每次平均 0.1～0.3 毫秒，多数在 4 毫秒以内，偶有一次 10 毫秒；指针在我们的窗口范围里、上面盖着别的应用的窗口时，认出的都是「不是我们的」（43 次全对）。
+- 只能在主线程上调。`below` 传被拖窗口的窗口号可以跳过它自己，看它下面是谁。拿到窗口号再和各窗口的 `windowNumber` 比对，只比看得见的。代码在 `apps/desktop/src-tauri/src/pointer.rs` 的 `mac::window_under`、`mac::top_below`。
+
+### 菜单快捷键：网页先收到按键，preventDefault 之后菜单就收不到（2026-12-16）
+
+- **实测**：菜单项配了快捷键时，网页的 `keydown` 不调 `preventDefault`，菜单和网页都会收到，网页先到（早 2～53 毫秒）；调了以后只有网页收到，菜单不触发。
+- **规矩**：`packages/ui/src/core/app-menu.ts` 的 `MENU_KEY_ROUTING` 是 `'page'`。网页自己处理了的快捷键一定要 `preventDefault`，不然菜单再做一遍；网页不处理的照常由菜单做。新加的按键处理（比如拖动时的 Esc）照这条。以后系统的表现变了，改 `MENU_KEY_ROUTING` 和同一文件里的 `menuOwnsKey`。
+
+### 网页左上角在屏幕上的位置，`inner_position` 量不出（2026-12-16）
+
+- **症状**：实验窗口按 `inner_position` 加网页坐标算出的标签栏范围，整体比实际高了一个标题栏（这台 Mac 上 32 点）。
+- **原因**：有系统标题栏的窗口上，网页视图本身从外框顶边开始，系统再把网页内容往下让出标题栏。`inner_position`、网页视图的 frame 都量不出这一段（实验日志里 `inner_position` 的纵坐标就等于外框顶边）。
+- **处理**：网页在指针移动时量 `screenX - clientX`、`screenY - clientY` 报给 Rust（命令 `window_origin`，网页这头在 `apps/desktop/src/tauri-backend.ts`），Rust 存成相对窗口外框左上角的偏移，之后一律用 `outer_position` 加偏移，窗口挪了也对；没报过按 0（主窗口、小窗隐藏了系统标题栏，网页本来就从外框顶边开始）。代码在 `apps/desktop/src-tauri/src/pointer.rs`。
+
+### 拉窗口边框改大小，也会报 `Moved`（2026-12-16）
+
+- **症状**：拉小窗的上边或左边改大小，会被当成在拖小窗。从主窗口错开放的小窗，顶边正好压在主窗口标签栏的范围里，拉一下顶边就可能被并回主窗口。
+- **原因**：tao（0.38）在 `windowDidResize` 里先发 `Resized`，紧接着发 `Moved`（拉上边、左边时左上角变了），只看 `Moved` 分不出是拖动还是改大小。跟随线程自己挪窗口时也会来 `Moved`，这时左键同样按着。
+- **处理**：`apps/desktop/src-tauri/src/tearoff.rs` 收到 `Resized` 记一笔，紧跟的那条 `Moved` 不算；拖回轮询途中改了大小也不算；拖出时先记下「正在跟随」再挪窗口。这条是读 tao 源码查清的，真机上拉边框还要所有者试。
+
 ### 调试版和正式版共用所有者的真实数据
 
 应用标识都是 `dev.evershell.desktop`（发布后不能再改，钥匙串和数据目录都挂在它下面），所以 `tauri dev`、调试版 .app、`build/EverShell.app` 读写的是同一份连接列表（WebView 的本地存储）、同一个保险箱（应用数据目录下的 `vault.json`）和同一批钥匙串条目（全部清单见 [data.md](data.md#本机存了什么)）。

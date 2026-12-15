@@ -19,6 +19,7 @@ use crate::outlet::{self, DETACH_TIMEOUT, MoveError, Outlets};
 use crate::rdp::RdpManager;
 use crate::secrets::Secrets;
 use crate::session::{self, ConnectParams, SessionManager, SessionOptions};
+use crate::session_windows::{self, SessionWindows};
 use crate::transfer::{
     CANCEL_GRACE, CancelToken, CancelWriter, Cancels, DOWNLOAD_CANCELLED, LocalTree, Renamed, Uploads, until_cancelled,
 };
@@ -780,9 +781,6 @@ async fn source_gone(ssh: &SessionManager, src: &str) -> bool {
 
 // ---------- 标签换窗口（docs/specs/tab-windows.md，outlet.rs） ----------
 
-/// 独立的会话窗口（小窗）的标签名前缀
-const SESSION_WINDOW_PREFIX: &str = "session-";
-
 /// 标签要移到别的窗口：暂停这条会话的推送（SSH、远程桌面共用）。在锁里先经原 Channel 发一条
 /// `{"detached":true}`，之后的推送排着，等 session_attach；界面等到这条标记才打包。只认会话现在所在的窗口。
 /// 暂停超过 30 秒（DETACH_TIMEOUT）没有窗口接上，关掉这条会话。要起计时任务，所以是 async
@@ -844,7 +842,7 @@ pub async fn session_attach(
 
 #[derive(Serialize)]
 pub struct SessionStats {
-    /// 显示着的小窗个数（藏着的备用小窗不算）
+    /// 小窗个数，最小化的也算（藏着的备用小窗不算）
     windows: usize,
     /// 不在主窗口、还没断开的会话（小窗里的、正在移动的）
     sessions: usize,
@@ -852,13 +850,20 @@ pub struct SessionStats {
 
 /// 关主窗口前的确认用
 #[tauri::command]
-pub fn session_stats(app: AppHandle, outlets: State<'_, Outlets<InvokeResponseBody>>) -> SessionStats {
-    let windows = app
-        .webview_windows()
-        .into_iter()
-        .filter(|(label, w)| label.starts_with(SESSION_WINDOW_PREFIX) && w.is_visible().unwrap_or(false))
-        .count();
+pub fn session_stats(
+    app: AppHandle,
+    outlets: State<'_, Outlets<InvokeResponseBody>>,
+    small: State<'_, SessionWindows>,
+) -> SessionStats {
+    let all = app.webview_windows();
+    let windows = count_session_windows(all.keys().map(String::as_str), |label| small.is_spare(label));
     SessionStats { windows, sessions: outlets.count_outside(crate::windows::MAIN) }
+}
+
+/// 数小窗：`session-` 开头、不是藏着的备用小窗的都算。不看窗口显示没显示：Mac 上最小化的窗口 `isVisible` 为假，
+/// 以前按它数，关主窗口的确认里「{m} 个独立窗口」会少算最小化的。小窗关掉就销毁、不会藏起来，藏着的只有备用小窗
+fn count_session_windows<'a>(labels: impl IntoIterator<Item = &'a str>, is_spare: impl Fn(&str) -> bool) -> usize {
+    labels.into_iter().filter(|label| label.starts_with(session_windows::PREFIX) && !is_spare(label)).count()
 }
 
 /// 窗口销毁时：关掉归它的会话。移动中的不归任何窗口，由暂停计时收尾
@@ -1060,6 +1065,20 @@ impl ProgressThrottle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 关主窗口前数小窗：只按标签名和是不是备用小窗数，最小化的（Mac 上 isVisible 为假）照样算；
+    /// 藏着的备用小窗、主窗口和其他独立窗口不算
+    #[test]
+    fn session_stats_counts_minimized_windows_but_not_the_spare() {
+        let labels = ["main", "editor", "manager", "ai", "session-1", "session-2", "session-3"];
+        let spare = |label: &str| label == "session-3";
+        assert_eq!(count_session_windows(labels, spare), 2);
+        // 只有备用小窗时是 0，没有备用小窗时都算
+        assert_eq!(count_session_windows(["main", "session-3"], spare), 0);
+        assert_eq!(count_session_windows(["main", "session-1", "session-3"], |_| false), 2);
+        // 标签名只是含 session、不以它开头的不算
+        assert_eq!(count_session_windows(["main", "my-session-1"], |_| false), 0);
+    }
 
     /// 界面按这些字段名认错误、决定弹哪种框（tauri-backend.ts 的 connectError），名字对不上就只剩一行报错
     #[test]

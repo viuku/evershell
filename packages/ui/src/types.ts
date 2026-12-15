@@ -981,8 +981,11 @@ export interface WindowsPlatform {
   onReturnHover(handler: (slot: number | null) => void): () => void;
   /** 标签栏的位置变了就报；全屏的远程桌面、有模态窗时给 null（不接受拖回） */
   setDropZone(zone: DropZone | null): void;
-  /** 开始拖出一个标签：平台亮出一个小窗跟着指针走 */
-  beginTearOff(opts: SessionWindowOptions): Promise<TearOff>;
+  /**
+   * 开始拖出一个标签：平台亮出一个小窗跟着指针走。平台做不了拖动标签（拖出、拖回，现在只有 Mac 能做）时不提供，
+   * 界面里标签不响应拖动、也不报标签栏的位置，右键菜单和菜单栏的「移到新窗口」照常
+   */
+  beginTearOff?(opts: SessionWindowOptions): Promise<TearOff>;
   /** 小窗有几个、小窗里连着的会话有几个（关主窗口前的确认用） */
   stats(): Promise<{ windows: number; sessions: number }>;
   /** 把某个小窗切到前面（AI 的确认框在小窗里弹时） */
@@ -1044,8 +1047,11 @@ export interface FileDrag {
 }
 
 export interface FileDragPlatform {
-  /** 指针拖出本窗口时开始。onEnd：在窗口外松了手（dropped 表示有窗口接了） */
-  begin(payload: FileDragPayload, label: string, onEnd: (dropped: boolean) => void): FileDrag;
+  /**
+   * 指针拖出本窗口时开始。onEnd：这次拖动结束了（dropped 表示松手时指针在我们别的窗口上）；
+   * 平台没接手这次拖动（比如选中的项目过多）时 dropped 为 false，error 是原因，界面显示在来源文件区
+   */
+  begin(payload: FileDragPayload, label: string, onEnd: (dropped: boolean, error?: string) => void): FileDrag;
   /** 别的窗口拖着文件经过本窗口：x、y 是本窗口内的坐标，label 是指针旁显示的文字；离开时为 null。返回取消函数 */
   onOver(handler: (over: { x: number; y: number; label: string } | null) => void): () => void;
   /** 别的窗口拖来的文件在本窗口松了手。返回取消函数 */

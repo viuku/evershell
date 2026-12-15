@@ -211,8 +211,6 @@ pub fn on_main_close_requested(app: &AppHandle, api: &CloseRequestApi) {
     }
     // 小窗自己的「确定要关闭该窗口吗」不再问：destroy 不经过关闭请求。归小窗的会话随窗口销毁关掉（lib.rs）
     session_windows::close_all(app);
-    #[cfg(all(debug_assertions, target_os = "macos"))]
-    crate::lab::close_all(app);
 }
 
 /// 独立窗口没了：告诉主窗口，它攒着的消息、记着的文档都可以忘了。会话小窗的见 session_windows.rs
@@ -244,18 +242,8 @@ pub fn on_window_destroyed(app: &AppHandle, label: &str) {
 /// - `EVERSHELL_OPEN=close`：启动 4 秒后像点了主窗口的关闭按钮一样，看“确定关闭窗口吗”
 /// - `EVERSHELL_OPEN=session`：启动 1 秒后像主窗口那样预先建好备用小窗，4 秒后像「移到新窗口」那样把它亮出来，
 ///   标题「会话窗口」，不带包（小窗里是「该窗口中没有会话」）。看小窗的标题栏、红绿灯、底色
-/// - `EVERSHELL_OPEN=lab`：启动 4 秒后打开「拖动实验」窗口和旁边一个实验小窗，菜单栏多一个「实验」菜单
-///   （Mac，src/lab.rs，标签拖成独立窗口的风险实验，用完删）
 #[cfg(debug_assertions)]
 pub fn open_from_env(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
-    if std::env::var("EVERSHELL_OPEN").as_deref() == Ok(crate::lab::LAB) {
-        let app = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(4));
-            crate::lab::open(&app);
-        });
-    }
     if std::env::var("EVERSHELL_OPEN").as_deref() == Ok("close") {
         let app = app.clone();
         std::thread::spawn(move || {

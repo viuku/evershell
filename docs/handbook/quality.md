@@ -49,6 +49,7 @@
 2. 放大细节：`scripts/mac-window.sh shot --pid <进程号> --crop x,y,宽,高`，坐标用窗口里的点（和 CSS 像素一样），自动换算 Retina。
    - 看连接管理器窗口：`EVERSHELL_OPEN=manager scripts/mac-preview.sh`，调试版启动 4 秒后会把它亮出来（只有调试版认这个变量），再 `scripts/mac-window.sh shot --pid <进程号> --name 连接管理器`（`--name` 按窗口标题找）。编辑窗口要先连上服务器，开不出来，请所有者截图。
    - 看点主窗口关闭按钮后的“确定要关闭窗口吗”：`EVERSHELL_OPEN=close scripts/mac-preview.sh`，调试版启动 4 秒后会像点了关闭按钮一样，再截主窗口。
+   - 看会话小窗（标签移出来的窗口）：`EVERSHELL_OPEN=session scripts/mac-preview.sh`，调试版启动 1 秒后像主窗口那样预先建好备用小窗，4 秒后像「移到新窗口」那样把它亮出来（标题「会话窗口」，不带会话，里面是「该窗口中没有会话」），再 `scripts/mac-window.sh shot --pid <进程号> --name 会话窗口`。看标题栏、红绿灯、底色；拖出、拖回、跨窗口拖文件只能请所有者试。
 3. 看完 `scripts/mac-preview.sh --stop`。它只关自己开的调试版并删掉它，所有者在用的窗口不受影响。所有者要求电脑上只留 `build/` 这一份应用（2026-10-23）。
 4. 截图报错或截出来全黑：所有者的屏幕锁着（[pitfalls.md](pitfalls.md#屏幕锁着时截不了原生窗口2026-10-18)），等他回来或请他看。
 

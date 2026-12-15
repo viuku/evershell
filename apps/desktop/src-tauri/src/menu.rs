@@ -17,7 +17,6 @@
 //!   由界面处理（app-menu.ts 的 `menuOwnsKey`），这里不管。
 //! - 窗口菜单、帮助菜单用 Tauri 约定的 id（`WINDOW_SUBMENU_ID`、`HELP_SUBMENU_ID`），Tauri 据此登记给系统：
 //!   系统才会往窗口菜单里列出各个窗口、往帮助菜单里加搜索框。
-//! - 调试版的拖动实验（lab.rs）在这套菜单后面再加一个「实验」菜单，id 不重，两边的事件处理互不干扰。
 
 // 只在 Mac 上挂菜单，其他系统上建菜单、处理单击的函数用不到
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -746,8 +745,8 @@ mod tests {
         inner.merge(MAIN, patch(&[(REPORT, on(false))]));
         assert!(!resolved(&inner, REPORT).enabled);
         // 不认识的 id 不存
-        inner.merge(MAIN, patch(&[("no-such-item", on(true)), ("lab-key-j", on(true))]));
-        assert!(!inner.windows[MAIN].contains_key("no-such-item") && !inner.windows[MAIN].contains_key("lab-key-j"));
+        inner.merge(MAIN, patch(&[("no-such-item", on(true)), ("other-item", on(true))]));
+        assert!(!inner.windows[MAIN].contains_key("no-such-item") && !inner.windows[MAIN].contains_key("other-item"));
     }
 
     #[test]
@@ -793,10 +792,10 @@ mod tests {
         inner.merge(MAIN, patch(&[("new-tab", on(true)), ("duplicate", on(false)), (CLOSE, on(true))]));
         assert_eq!(inner.route("new-tab"), Route::Deliver(MAIN.into()));
         assert_eq!(inner.route(CLOSE), Route::Deliver(MAIN.into()));
-        // 不可用的、没报的、不认识的（预置项、实验菜单）都不发
+        // 不可用的、没报的、不认识的（预置项等）都不发
         assert_eq!(inner.route("duplicate"), Route::Ignore);
         assert_eq!(inner.route("find"), Route::Ignore);
-        assert_eq!(inner.route("lab-key-j"), Route::Ignore);
+        assert_eq!(inner.route("other-item"), Route::Ignore);
         // 不看窗口的三项由 Rust 自己办
         assert_eq!(inner.route(QUIT), Route::Quit);
         assert_eq!(inner.route(CHANGELOG), Route::Open(CHANGELOG_URL));

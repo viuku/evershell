@@ -143,6 +143,11 @@ impl SessionWindows {
         self.packs.lock().unwrap().remove(label);
     }
 
+    /// 拿走备用小窗的标签名，拿走以后它就是普通小窗；没有时为 None
+    fn take_spare(&self) -> Option<String> {
+        self.spare.lock().unwrap().take()
+    }
+
     /// 是不是藏着的备用小窗（它不算小窗：不进统计、不能切到前面）
     pub(crate) fn is_spare(&self, label: &str) -> bool {
         self.spare.lock().unwrap().as_deref() == Some(label)
@@ -220,8 +225,8 @@ impl SessionWindows {
     }
 }
 
-/// 给了指针位置：小窗标题栏的中点对准它，返回窗口左上角
-fn centered_at(at: Point) -> (f64, f64) {
+/// 给了指针位置：小窗标题栏的中点对准它，返回窗口左上角（标签拖出时 tearoff.rs 也用它让小窗跟着指针走）
+pub(crate) fn centered_at(at: Point) -> (f64, f64) {
     (at.x - SIZE.0 / 2.0, at.y - TITLE_BAR / 2.0)
 }
 
@@ -273,18 +278,21 @@ fn default_position(app: &AppHandle, state: &SessionWindows) -> Option<(f64, f64
     Some(cascade(origin(base)?, work_area(base)?, origin(&main)?, work_area(&main)?))
 }
 
-/// 建一个藏着的小窗（还没放包）
+/// 建一个藏着的小窗（还没放包）。
+/// 第一下单击就交给网页（`accept_first_mouse`）：小窗的标题栏是网页画的拖动区域，不设的话小窗在后面时第一下按住只是把它
+/// 切到前面、拖不动，要按第二次才能拖回主窗口（实验小窗设了它，拖回实验时没遇到）。代价是小窗在后面时，单击内容区的第一下
+/// 也直接起作用（选中文件、按下按钮），不只是把它切到前面
 fn build(app: &AppHandle, label: &str, title: &str, background: Option<&str>) -> Result<WebviewWindow, String> {
     windows::builder(app, label, title, SIZE, MIN, background)
+        .accept_first_mouse(true)
         .visible(false)
         .build()
         .map_err(|e| format!("无法打开会话窗口：{e}"))
 }
 
-/// 拿走备用小窗；没有、或者它已经没了时为 None。拿走以后它就是普通小窗
+/// 拿走备用小窗；没有、或者它已经没了时为 None。拿走以后它就是普通小窗（标签拖出、移到新窗口都先用它）
 pub fn spare_take(app: &AppHandle, state: &SessionWindows) -> Option<WebviewWindow> {
-    let label = state.spare.lock().unwrap().take()?;
-    app.get_webview_window(&label)
+    app.get_webview_window(&state.take_spare()?)
 }
 
 /// 没有备用小窗就建一个藏着的。会等主线程建窗口，不要在主线程上调
@@ -607,6 +615,21 @@ mod tests {
         assert!(state.forget("session-3"));
         assert!(!state.is_spare("session-3"));
         assert!(!state.forget("session-3"));
+    }
+
+    /// 备用小窗只能拿走一次，拿走后再拿为 None；拿走前它不算小窗（不进统计、不能切到前面、给不了包、销毁时不发「没了」），
+    /// 拿走后就是普通小窗。统计（commands.rs 的 session_stats）按 `is_spare` 跳过备用小窗
+    #[test]
+    fn spare_is_taken_once_and_counts_only_after() {
+        let state = SessionWindows::default();
+        assert_eq!(state.take_spare(), None);
+        *state.spare.lock().unwrap() = Some("session-5".into());
+        assert!(state.is_spare("session-5"));
+        assert_eq!(state.take_spare().as_deref(), Some("session-5"));
+        assert_eq!(state.take_spare(), None);
+        assert!(!state.is_spare("session-5"));
+        // 拿走以后销毁要告诉主窗口「没了」
+        assert!(!state.forget("session-5"));
     }
 
     /// 主窗口不理：到时报「主窗口未响应」，存着的包删掉
