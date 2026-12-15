@@ -38,7 +38,7 @@ zeroize = "1"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 # 证书指纹，和 vault 用的同一版
 sha2 = { version = "0.11", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 thiserror = { workspace = true }
 

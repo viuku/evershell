@@ -26,7 +26,7 @@ ironrdp-tokio = "=0.13.0"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 把命令队列接成 rdp-core 要的 Stream；远程指针图像转 base64 推给界面。两个包本来就在依赖树里
 futures-util = { version = "0.3", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 tauri = { version = "2.12", features = [] }
 # net、io-util：AI 接入的本机套接字（src/ai_channel.rs）
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "fs", "time", "net", "io-util"] }
