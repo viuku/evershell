@@ -101,6 +101,7 @@
 | 远程桌面的协议数据（证书指纹和记录行、按键表、画面矩形、剪贴板、声音解码） | 单元测试 | `crates/rdp-core/src` 各文件里 |
 | 远程桌面的连接路径（证书在凭据之前、冒充者过不了 TLS、认证失败、取消） | 进程内的假 RDP 服务器 | `apps/desktop/src-tauri/tests/rdp.rs` |
 | 网页链路 | `scripts/e2e-web-ssh.mjs` | |
+| 桌面端命令交给界面的结构化返回、错误（新加或改字段时） | 单元测试把它序列化成 JSON，逐个核对界面读的字段名（serde 的 `rename_all` 写在带标签的枚举上只改变体名，不改变体里的字段名，要另加 `rename_all_fields`；2026-12-16 旧算法的错误漏了它，桌面端只报错、不弹询问框，`?mock` 和内核测试都看不出来）。照 `commands.rs` 的 `connect_error_fields_match_the_frontend` 写 | 和命令放一起，如 `apps/desktop/src-tauri/src/commands.rs` |
 | 修 bug | 能写就先写一个会失败的测试 | 跟着被测代码 |
 
 界面目前没有自动化测试，靠网页版 `?mock` 看。终端显示的手测清单在 [compatibility.md](compatibility.md#终端显示)。
