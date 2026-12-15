@@ -3,7 +3,7 @@ import type { HostsData } from '../../core/hosts-store';
 import { findDuplicates, type DuplicatePolicy, type ImportTarget } from '../../core/importers/merge';
 import type { SourceInfo } from '../../core/importers/sources';
 import type { ImportedFolder, ImportedServer, ImportResult } from '../../core/importers/types';
-import { DisclosureIcon, FolderFillIcon, ServerIcon } from '../common/Icons';
+import { DisclosureIcon, FolderFillIcon, RemoteDesktopIcon, ServerIcon } from '../common/Icons';
 import { Segmented } from '../common/Segmented';
 
 // 导入预览：和连接管理器一样的文件夹树，每行一个勾选框；下面是导入位置、重名策略和解析问题。
@@ -176,7 +176,13 @@ export function ImportPreview({ source, result, existing, selected, onSelected, 
                       </button>
                     )}
                   </span>
-                  {row.kind === 'folder' ? <FolderFillIcon size={16} /> : <ServerIcon size={16} fill="var(--server)" />}
+                  {row.kind === 'folder' ? (
+                    <FolderFillIcon size={16} />
+                  ) : row.server.proto === 'rdp' ? (
+                    <RemoteDesktopIcon size={16} fill="var(--server)" />
+                  ) : (
+                    <ServerIcon size={16} fill="var(--server)" />
+                  )}
                   <span className="ellipsis">{row.kind === 'folder' ? row.folder.name : row.server.name}</span>
                   {row.kind === 'folder' && <span className="muted mgr__count">{row.count} 台</span>}
                   {dup && (

@@ -1,4 +1,4 @@
-import type { FolderRecord, HostsData, ServerRecord } from '../hosts-store';
+import { normalizeRdp, type FolderRecord, type HostsData, type ServerRecord } from '../hosts-store';
 import { findKey, keysStore, type KeysData } from '../key-library';
 
 // EverShell 自己的导出格式：JSON，带格式名和版本号，保留文件夹层级和所有非机密字段。
@@ -14,7 +14,11 @@ export interface ExportedFolder {
   name: string;
 }
 
-export type ExportedServer = Pick<ServerRecord, 'id' | 'parentId' | 'name' | 'host' | 'port' | 'user' | 'note' | 'proto' | 'auth' | 'keyLabel' | 'advanced' | 'forwards'>;
+/** rdp 只在远程桌面连接（和带着远程桌面设置的记录）上有，只写认识的 7 个字段 */
+export type ExportedServer = Pick<
+  ServerRecord,
+  'id' | 'parentId' | 'name' | 'host' | 'port' | 'user' | 'note' | 'proto' | 'auth' | 'keyLabel' | 'advanced' | 'forwards' | 'rdp'
+>;
 
 export interface ExportFile {
   format: typeof EXPORT_FORMAT;
@@ -45,6 +49,7 @@ function pickServer(s: ServerRecord, parentId: string | null, keys: KeysData | n
     keyLabel: keyLabelOf(s, keys),
     advanced: s.advanced,
     forwards: s.forwards,
+    ...(s.rdp || s.proto === 'rdp' ? { rdp: normalizeRdp(s.rdp) } : {}),
   };
 }
 

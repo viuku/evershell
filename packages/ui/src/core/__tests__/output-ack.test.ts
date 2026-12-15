@@ -38,4 +38,28 @@ describe('AckBatcher', () => {
     expect(drawn - total).toBeLessThan(OUTPUT_ACK_BATCH);
     expect(drawn - total).toBeGreaterThanOrEqual(0);
   });
+
+  it('flushNow：不足一批的也马上回执（标签移到别的窗口前用），之后从零重新攒', () => {
+    const sent: number[] = [];
+    const acks = new AckBatcher();
+    acks.attach((n) => sent.push(n));
+    acks.done(100);
+    acks.flushNow();
+    expect(sent).toEqual([100]);
+    // 没有攒着的不发
+    acks.flushNow();
+    expect(sent).toEqual([100]);
+    acks.done(OUTPUT_ACK_BATCH - 1);
+    expect(sent).toEqual([100]);
+  });
+
+  it('flushNow：还没接上去处时先攒着，接上时一并回执', () => {
+    const sent: number[] = [];
+    const acks = new AckBatcher();
+    acks.done(5);
+    acks.flushNow();
+    expect(sent).toEqual([]);
+    acks.attach((n) => sent.push(n));
+    expect(sent).toEqual([5]);
+  });
 });

@@ -1,12 +1,17 @@
 import { lazy } from 'react';
-export { HostKeyError } from './types';
+export { HostKeyError, RdpAuthError, RdpCertError } from './types';
 export type {
   AiWindowHost,
   AuthConfig,
+  ClipboardPlatform,
   ConnectOptions,
   CopyItem,
   DownloadDirResult,
+  DropZone,
   EditorWindowHost,
+  FileDrag,
+  FileDragPayload,
+  FileDragPlatform,
   FileEntry,
   HostKeyInfo,
   HostKeyProblem,
@@ -16,22 +21,39 @@ export type {
   LocalRename,
   LocalTextFile,
   ManagerWindowHost,
+  MenuPlatform,
   MonitorDetail,
   MonitorSnapshot,
   PermScope,
   PrivateKeyInfo,
+  RdpCertProblem,
+  RdpConnectOptions,
+  RdpExit,
+  RdpFacts,
+  RdpHandlers,
+  RdpInputEvent,
+  RdpPlatform,
+  RdpPointer,
+  RdpSession,
   RecordAad,
   SecretStore,
+  SessionWindowHost,
+  SessionWindowOptions,
   ShellHandlers,
   SshBackend,
   SshSession,
   StorageSync,
   SyncPlatform,
   SystemInfo,
+  TearOff,
   TransferProgress,
   WindowLink,
+  WindowsPlatform,
 } from './types';
 export { App, type AppProps } from './App';
+/** 只放一个会话的独立窗口（小窗，docs/specs/tab-windows.md）。和主窗口共用会话界面，不另外按需加载 */
+export { SessionWindowApp, type SessionWindowAppProps } from './components/session-window/SessionWindowApp';
+export type { OpenSessionOptions } from './core/session-manager';
 export type { EditorAppProps } from './components/editor/EditorApp';
 /** 桌面端独立编辑窗口的界面，按需加载 */
 export const EditorApp = lazy(() => import('./components/editor/EditorApp'));

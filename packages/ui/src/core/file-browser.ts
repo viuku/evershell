@@ -1,4 +1,4 @@
-import type { DownloadDirResult, FileEntry, PermScope, SshSession } from '../types';
+import type { DownloadDirResult, FileDragPayload, FileEntry, PermScope, SshSession } from '../types';
 import {
   blockedReason,
   clashMessage,
@@ -9,8 +9,10 @@ import {
   type AskClash,
   type ClipMode,
 } from './file-clipboard';
+import { copyRoute, SOURCE_GONE } from './file-drag';
 import { ancestors, basename, joinPath, normalizePath, parentPath } from './paths';
 import { emptySelection, pruneSelection, type Selection } from './selection';
+import type { FilesPack } from './session-move';
 import { Store } from './store';
 import {
   isActive,
@@ -21,6 +23,7 @@ import {
   transfersStore,
   type QueueEntry,
   type QueuedTransfer,
+  type TransferDir,
 } from './transfers-store';
 import { foldersToCreate, type UploadItem } from './upload-items';
 
@@ -84,6 +87,17 @@ export interface FileBrowserOptions {
   preloadDelayMs?: number;
   /** 现在的时间（毫秒），量预读快慢用 */
   now?: () => number;
+  /**
+   * 会话从别的窗口搬过来时（docs/specs/tab-windows.md）：init 进这个目录（不是家目录），
+   * 再把原来展开着的文件夹逐个展开，已经不在了的跳过。由原窗口的 exportState 给
+   */
+  restore?: FilesPack;
+  /**
+   * 本会话的身份：在两台服务器之间复制（docs/specs/tab-windows.md）时拼路线文字、判断是不是同一台、是不是同一条会话。
+   * server 是显示用的连接名；hostKey 是 core/file-drag.ts 的 serverKey；ref 是后端会话号（SshSession.ref），没有时为 null。
+   * 不给时本文件区既拖不出、也接不了别的服务器的文件
+   */
+  self?: { server: string; hostKey: string; ref: () => string | null };
 }
 
 function sortEntries(entries: FileEntry[]): FileEntry[] {
@@ -189,6 +203,10 @@ export class FileBrowser {
   private readonly preload: () => boolean;
   private readonly preloadDelayMs: number;
   private readonly now: () => number;
+  private restore: FilesPack | null;
+  /** 本文件区登记过的传输（transfersStore 里的编号），结束了的在 transferring 里拿掉 */
+  private readonly jobs = new Set<string>();
+  private readonly self: FileBrowserOptions['self'] | null;
 
   constructor(
     private readonly session: SshSession,
@@ -197,6 +215,8 @@ export class FileBrowser {
     this.preload = options.preload ?? (() => false);
     this.preloadDelayMs = options.preloadDelayMs ?? 300;
     this.now = options.now ?? (() => Date.now());
+    this.restore = options.restore ?? null;
+    this.self = options.self ?? null;
   }
 
   private patch(p: Partial<FileBrowserState>): void {
@@ -204,12 +224,62 @@ export class FileBrowser {
   }
 
   async init(): Promise<void> {
+    const restore = this.restore;
+    this.restore = null;
     try {
       const home = normalizePath(await this.session.homeDir());
       this.patch({ home });
-      await this.open(home);
+      await this.open(restore?.cwd ?? home);
+      if (restore) for (const path of restore.expanded) await this.expand(path);
     } catch (err) {
       this.patch({ loading: false, error: errorText(err) });
+    }
+  }
+
+  /**
+   * 搬去别的窗口时带走的状态：当前目录、目录树上展开着的文件夹。收起的文件夹里面即使展开过也看不见，不算；
+   * 父文件夹排在前面，restore 时按顺序展开就行
+   */
+  exportState(): FilesPack {
+    const { cwd, root } = this.store.get();
+    const expanded: string[] = [];
+    const walk = (node: TreeNode) => {
+      for (const child of node.children ?? []) {
+        if (!child.expanded) continue;
+        expanded.push(child.path);
+        walk(child);
+      }
+    };
+    walk(root);
+    return { cwd, expanded };
+  }
+
+  /** 本文件区发起的上传、下载、服务器之间复制还有排队中或正在传的（这时不能把会话移到别的窗口：进度回调在本窗口里） */
+  transferring(): boolean {
+    const active = new Set(transfersStore.get().filter(isActive).map((t) => t.id));
+    for (const id of this.jobs) if (!active.has(id)) this.jobs.delete(id);
+    return this.jobs.size > 0;
+  }
+
+  /** 登记一批传输，记下是本文件区的（transferring 用） */
+  private queue(dir: TransferDir, entries: readonly QueueEntry[]): QueuedTransfer[] {
+    const jobs = queueTransfers(dir, entries);
+    for (const job of jobs) this.jobs.add(job.id);
+    return jobs;
+  }
+
+  /** 恢复时展开一个文件夹：只展开、不收起；上面几层还没列过的先列出来。树上没有这个文件夹（已经不在了）就跳过 */
+  private async expand(path: string): Promise<void> {
+    for (const p of ancestors(path)) {
+      if (this.disposed) return;
+      const node = findNode(this.store.get().root, p);
+      if (!node) return;
+      if (p !== path) {
+        if (node.children === null) await this.loadChildren(p);
+        continue;
+      }
+      if (!node.expanded) this.patch({ root: updateNode(this.store.get().root, p, (n) => ({ ...n, expanded: true })) });
+      if (node.children === null) await this.loadChildren(p);
     }
   }
 
@@ -524,10 +594,14 @@ export class FileBrowser {
 
   // ---- 剪切、复制、粘贴、移动（docs/specs/file-ops.md「移动和复制」）----
 
-  /** 剪切 / 复制 dir 里的 list，记进剪贴板（core/file-clipboard.ts），换掉原来的 */
+  /**
+   * 剪切 / 复制 dir 里的 list，记进剪贴板（core/file-clipboard.ts），换掉原来的。
+   * 复制的同时记下来源会话（dragPayload），同一个窗口里别的服务器的文件区可以粘贴
+   */
   clip(mode: ClipMode, dir: string, list: readonly FileEntry[]): void {
     if (list.length === 0) return;
-    fileClipboard.set({ mode, owner: this, dir, entries: [...list] });
+    const source = mode === 'copy' ? this.dragPayload(dir, list) : null;
+    fileClipboard.set({ mode, owner: this, dir, entries: [...list], source });
   }
 
   /** 取消剪切（Esc）：剪贴板里是这个文件区剪切的就清掉，返回清了没有 */
@@ -547,16 +621,30 @@ export class FileBrowser {
     if (fileClipboard.get()?.owner === this) fileClipboard.set(null);
   }
 
-  /** 剪贴板里的能不能粘贴到 dest：是这个连接剪切 / 复制的，而且不是放进它自己里面、不是剪切到原来的文件夹 */
+  /**
+   * 剪贴板里的能不能粘贴到 dest：是这个连接剪切 / 复制的，而且不是放进它自己里面、不是剪切到原来的文件夹；
+   * 别的连接「复制」的，能从那台服务器复制过来（canCopyFrom）时也能粘贴。「剪切」的只认这个连接
+   */
   canPaste(dest: string): boolean {
     const clip = fileClipboard.get();
-    return clip?.owner === this && blockedReason(clip.mode, clip.dir, clip.entries, dest) === null;
+    if (!clip) return false;
+    if (clip.owner === this) return blockedReason(clip.mode, clip.dir, clip.entries, dest) === null;
+    return clip.mode === 'copy' && clip.source !== null && this.canCopyFrom(clip.source, dest);
   }
 
-  /** 粘贴到 dest：剪切的移动过去（成功后清空剪贴板），复制的在服务器上复制一份 */
+  /**
+   * 粘贴到 dest：剪切的移动过去（成功后清空剪贴板），复制的在服务器上复制一份；
+   * 别的连接复制的从那台服务器直接复制过来（copyFromSession）
+   */
   async paste(dest: string, ask: AskClash): Promise<void> {
     const clip = fileClipboard.get();
-    if (clip?.owner !== this) return;
+    if (!clip) return;
+    if (clip.owner !== this) {
+      if (clip.mode === 'copy' && clip.source && this.canCopyFrom(clip.source, dest)) {
+        await this.copyFromSession(clip.source, dest, ask);
+      }
+      return;
+    }
     if (clip.mode === 'copy') {
       await this.copyMany(clip.dir, clip.entries, dest, ask);
       return;
@@ -566,7 +654,8 @@ export class FileBrowser {
   }
 
   /**
-   * 同名的问一次（和上传一样，全部覆盖或全部跳过）。返回要做的项和要先删掉的目标；取消、或者覆盖会删掉源自己时返回 null
+   * 同名的问一次（和上传一样，全部覆盖或全部跳过）。返回要做的项和要先删掉的目标；取消、或者覆盖会删掉源自己时返回 null。
+   * sameFs 为 false（源在另一台服务器上）时不查「覆盖会删掉源自己」：两边的路径不在同一个文件系统里
    */
   private async settleClashes(
     mode: ClipMode,
@@ -574,6 +663,7 @@ export class FileBrowser {
     list: readonly FileEntry[],
     dest: string,
     ask: AskClash,
+    sameFs = true,
   ): Promise<{ items: FileEntry[]; replace: Map<string, FileEntry> } | null> {
     const clashes = nameClashes(list, await this.existing(dest));
     if (clashes.length === 0) return { items: [...list], replace: new Map() };
@@ -581,7 +671,7 @@ export class FileBrowser {
     if (choice === 'cancel') return null;
     const names = new Set(clashes.map((c) => c.name));
     if (choice === 'skip') return { items: list.filter((e) => !names.has(e.name)), replace: new Map() };
-    const self = selfOverwrite(dir, dest, clashes);
+    const self = sameFs ? selfOverwrite(dir, dest, clashes) : null;
     if (self !== null) {
       this.patch({ opError: `无法覆盖「${self}」：要${mode === 'cut' ? '移动' : '复制'}的项目位于其中` });
       return null;
@@ -760,7 +850,7 @@ export class FileBrowser {
       }
     }
     const files = items.flatMap(({ path, file }) => (file ? [{ rel: path, file }] : []));
-    const jobs = queueTransfers(
+    const jobs = this.queue(
       'up',
       files.map(({ rel, file }) => ({ name: file.name, route: `本机 → ${parentPath(at(rel)) ?? dest}`, total: file.size })),
     );
@@ -791,18 +881,107 @@ export class FileBrowser {
     this.changed(dirs);
   }
 
+  // ---- 在两台服务器之间复制（docs/specs/tab-windows.md「在两台服务器之间复制文件」）----
+  // 只复制、不移动。目标文件区负责这次复制：查同名、问怎么办、排进传输列表、完成后刷新；
+  // 数据由平台在两台服务器之间直接传（SshSession.copyFrom），不经本机磁盘
+
+  /** 本会话现在的后端会话号；没有身份（self）、平台不支持服务器之间复制、已断开时为 null */
+  private copyRef(): string | null {
+    if (!this.self || this.disposed || !this.session.copyFrom) return null;
+    return this.self.ref();
+  }
+
+  /**
+   * 本文件区 dir 里的 list 打成跨服务器复制的来源：拖到别的服务器的文件区、「复制」后到别的连接「粘贴」时用。
+   * 平台不支持（没有会话号、没有 copyFrom）、没连着、list 为空时为 null
+   */
+  dragPayload(dir: string, list: readonly FileEntry[]): FileDragPayload | null {
+    const ref = this.copyRef();
+    if (ref === null || !this.self || list.length === 0) return null;
+    return { ref, server: this.self.server, hostKey: this.self.hostKey, dir: normalizePath(dir), entries: [...list] };
+  }
+
+  /**
+   * 现在能不能把 payload 放进 dest：平台支持服务器之间复制、本文件区连着、不是同一条会话（那走现有的复制、移动），
+   * 同一台服务器上时目标不能在要复制的文件夹里面
+   */
+  canCopyFrom(payload: FileDragPayload, dest: string): boolean {
+    const ref = this.copyRef();
+    if (ref === null || payload.ref === ref || payload.entries.length === 0) return false;
+    return this.copyBlocked(payload, dest) === null;
+  }
+
+  /** 同一台服务器上把文件夹复制进它自己里面：返回给用户看的原因（和同一个连接里复制时的文字一样）；不是同一台不查 */
+  private copyBlocked(payload: FileDragPayload, dest: string): string | null {
+    if (payload.hostKey !== this.self?.hostKey) return null;
+    return blockedReason('copy', payload.dir, payload.entries, dest);
+  }
+
+  /**
+   * 从另一台服务器（另一条会话）把 payload 复制进 dest。同名的先问一次（「存在同名项目」）：覆盖时文件直接盖、
+   * 文件夹合并（和上传文件夹一样，后端先写临时文件再改名，失败、取消都不留半个文件），跳过的不传。
+   * 然后一项一个传输任务，先全部登记成排队中再依次执行：文件夹先显示「正在统计文件夹…」；取消的跳过，不算失败；
+   * 失败的报在文件表上方，源或本会话断开了的话剩下的不再逐个去试，合成一条记录。结束后刷新 dest。
+   * 不能放（canCopyFrom 为 false）时什么也不做；同一台服务器上放进要复制的文件夹里面时报原因
+   */
+  async copyFromSession(payload: FileDragPayload, dest: string, ask: AskClash): Promise<void> {
+    const copyFrom = this.session.copyFrom?.bind(this.session);
+    const ref = this.copyRef();
+    const self = this.self;
+    if (!copyFrom || !self || ref === null || payload.ref === ref || payload.entries.length === 0) return;
+    const target = normalizePath(dest);
+    const blocked = this.copyBlocked(payload, target);
+    if (blocked) {
+      this.patch({ opError: blocked });
+      return;
+    }
+    const sameFs = payload.hostKey === self.hostKey;
+    const plan = await this.settleClashes('copy', payload.dir, payload.entries, target, ask, sameFs);
+    // 等回答的时候断开了：不再开始
+    if (!plan || plan.items.length === 0 || this.disposed) return;
+    const { items } = plan;
+    const route = copyRoute(payload, self, target);
+    const jobs = this.queue(
+      'copy',
+      items.map((e) =>
+        e.kind === 'dir' ? { name: e.name, route, total: 0, waiting: '正在统计文件夹…' } : { name: e.name, route, total: e.size },
+      ),
+    );
+    for (const [i, entry] of items.entries()) {
+      const from = joinPath(payload.dir, entry.name);
+      const to = joinPath(target, entry.name);
+      try {
+        await jobs[i]!.run((onProgress, signal) => copyFrom(payload.ref, from, to, entry.kind === 'dir', onProgress, signal));
+      } catch (err) {
+        if (isTransferCancelled(err)) continue;
+        const reason = errorText(err);
+        this.patch({ opError: `复制「${entry.name}」失败：${reason}` });
+        const rest = items.slice(i + 1).map((x, k) => ({ job: jobs[i + 1 + k]!, size: x.kind === 'dir' ? 0 : x.size }));
+        // 源会话断开只能从报错认出来（本窗口里可能没有那条会话）；本会话断开照上传的做法去查
+        if (await this.giveUpIfGone('copy', route, rest, reason === SOURCE_GONE)) break;
+      }
+    }
+    if (this.disposed) return;
+    // 复制进去的各项（文件夹合并时里面各层也变了）忘掉记住的列表；拖到当前目录里某个文件夹上的，那个文件夹的修改时间也变了
+    for (const entry of items) this.forgetTree(joinPath(target, entry.name));
+    const parent = parentPath(target);
+    this.refreshAfter(parent !== null && parent === this.store.get().cwd ? [target, parent] : [target]);
+  }
+
   /**
    * 一项失败后看会话还在不在：断开了的话，剩下还在排队的不再逐个去试（每个都会失败一次，
    * 传几千个文件的文件夹时会刷出几千条），从列表里拿掉，合成一条「其余 N 项」的记录。
+   * gone 为 true 表示调用方已经知道断开了（服务器之间复制时源会话断开），不用再查。
    * 返回是否断开了；剩下的都已取消、或者没有剩下的时不去查，返回 false
    */
   private async giveUpIfGone(
-    dir: 'up' | 'down',
+    dir: TransferDir,
     route: string,
     rest: readonly { job: QueuedTransfer; size: number }[],
+    gone = false,
   ): Promise<boolean> {
     if (!rest.some(({ job }) => !job.cancelled)) return false;
-    if (!(await this.sessionGone())) return false;
+    if (!gone && !(await this.sessionGone())) return false;
     // 查的这一会儿里用户又取消了的，照常显示「已取消」
     const left = rest.filter(({ job }) => !job.cancelled);
     for (const { job } of left) job.drop();
@@ -849,7 +1028,7 @@ export class FileBrowser {
 
   /** 一个个下载，先全部登记成排队中；会话断开后剩下的不再逐个去试，合成一条记录 */
   async downloadMany(dir: string, list: readonly FileEntry[]): Promise<void> {
-    const jobs = queueTransfers(
+    const jobs = this.queue(
       'down',
       list.map((e) => this.downloadEntry(dir, e)),
     );
@@ -862,7 +1041,7 @@ export class FileBrowser {
 
   /** 下载到本机，传输记录里写上实际存到哪（重名时后端会加序号）。返回是否下载成功，取消了的算没成功 */
   async download(dir: string, entry: FileEntry): Promise<boolean> {
-    const [job] = queueTransfers('down', [this.downloadEntry(dir, entry)]);
+    const [job] = this.queue('down', [this.downloadEntry(dir, entry)]);
     return (await this.runDownload(dir, entry, job!)) === 'done';
   }
 
@@ -893,7 +1072,7 @@ export class FileBrowser {
     if (!pack || !first) return;
     const label = list.length === 1 ? `${first.name}（打包）` : `${first.name} 等 ${list.length} 项（打包）`;
     const names = list.map((e) => e.name);
-    const [job] = queueTransfers('down', [{ name: label, route: `${dir} → 本机`, total: 0, waiting: '正在服务器上打包…' }]);
+    const [job] = this.queue('down', [{ name: label, route: `${dir} → 本机`, total: 0, waiting: '正在服务器上打包…' }]);
     try {
       await job!.run((onProgress, signal) => pack(dir, names, onProgress, signal), {
         savedTo: packedLocation,

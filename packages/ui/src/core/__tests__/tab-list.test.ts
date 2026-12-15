@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { InfoKind, SessionInfo, TabGroup, TabInfo } from '../session-manager';
-import { closeConfirm, numberedTab, relativeTab, tabSlots, tabsToClose } from '../tab-list';
+import { closeConfirm, dropTargets, numberedTab, relativeTab, tabSlots, tabsToClose } from '../tab-list';
 
 function session(id: string, name = id): SessionInfo {
   return {
@@ -22,6 +22,8 @@ function session(id: string, name = id): SessionInfo {
     encoding: 'UTF-8',
     ai: null,
     altScreen: false,
+    kind: 'ssh',
+    rdp: null,
   };
 }
 
@@ -108,5 +110,13 @@ describe('关标签前的确认', () => {
     expect(closeConfirm([s('web', false, ['a.conf']), s('db', false)])?.message).toBe(
       '「a.conf」尚未保存。关闭会话后，需重新连接对应的服务器才能保存。确定要关闭吗？',
     );
+  });
+});
+
+describe('小窗拖回标签栏的插入位置', () => {
+  it('只在组的边界：不插进会话标签和它的信息页之间，最后一个位置是末尾', () => {
+    expect(dropTargets(tabs, open)).toEqual(['t1', 's1', 's2', 't2', null]);
+    expect(dropTargets(tabs, folded)).toEqual(['t1', 's1', 's2', 't2', null]);
+    expect(dropTargets([], {})).toEqual([null]);
   });
 });

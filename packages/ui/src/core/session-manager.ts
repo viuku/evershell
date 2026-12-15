@@ -1,14 +1,17 @@
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
+import { SerializeAddon } from '@xterm/addon-serialize';
 import { Terminal, type IDisposable, type ITheme } from '@xterm/xterm';
 import {
   HostKeyError,
   type AuthConfig,
+  type ClipboardPlatform,
   type ConnectOptions,
   type HostKeyProblem,
   type KeyboardInteractiveRequest,
   type MonitorDetail,
   type MonitorSnapshot,
+  type ShellHandlers,
   type SshBackend,
   type SshSession,
   type SystemInfo,
@@ -24,17 +27,30 @@ import {
   type ConnectSettings,
   type ConnectTarget,
 } from './connect';
-import { AiShell } from './ai-shell';
+import { AiMoved, AiShell, type AiShellState } from './ai-shell';
 import { connectStatusStore, recordConnectFail, recordConnectOk, type ConnectStatusData } from './connect-status';
-import { getServer, hostsStore } from './hosts-store';
+import { getServer, hostsStore, type Protocol, type RdpOptions } from './hosts-store';
 import { cleanRequest } from './keyboard-interactive';
 import { FileBrowser } from './file-browser';
+import { serverKey } from './file-drag';
 import { preloadSubfolders } from './settings';
 import { pushHistory } from './history-store';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce, type AskableHostKeyProblem, type HostKeyDecision } from './known-hosts';
 import { hasOpenModal } from './modal-stack';
 import { AckBatcher } from './output-ack';
 import { normalizePath } from './paths';
+import { isMac } from './platform';
+import { parseRdpMoveState, RdpController, type RdpCertPrompt, type RdpMoveState, type RdpTabState } from './rdp/controller';
+import {
+  moveBlock as moveBlockOf,
+  MOVE_BLOCK_TEXT,
+  PACK_VERSION,
+  type FilesPack,
+  type MoveBlock,
+  type RdpPack,
+  type SessionPack,
+  type SshPack,
+} from './session-move';
 import { Store } from './store';
 import { clearTerminal, keepScrollbackOnClear } from './terminal-clear';
 
@@ -69,6 +85,13 @@ export interface SessionInfo {
   ai: { client: string } | null;
   /** 终端在备用屏幕上（vim、htop、less 这类全屏程序开着）：这时不能「清空终端内容」 */
   altScreen: boolean;
+  /**
+   * 终端会话（ssh）还是远程桌面（rdp，docs/specs/remote-desktop.md）。远程桌面没有终端、命令栏、文件区、监控、
+   * 信息页、复制会话、AI；它的 cols、rows 为 0，termType、encoding 为空串，exitCode 一直为 null
+   */
+  kind: 'ssh' | 'rdp';
+  /** 远程桌面的状态（core/rdp/controller.ts）；终端会话为 null */
+  rdp: RdpTabState | null;
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -111,7 +134,12 @@ export interface OpenSessionOptions {
   host: string;
   port: number;
   user: string;
+  /** 远程桌面只用密码（auth.type 为 password；密码为空时连接前先看保险箱、再弹密码框） */
   auth: AuthConfig;
+  /** rdp 开成远程桌面标签；不给就是 SSH */
+  proto?: Protocol;
+  /** 远程桌面设置。有 serverId 时每次连接按连接清单里的最新值，这里的只在记录里没有时用；都没有用默认值 */
+  rdp?: RdpOptions;
 }
 
 /** 状态栏用的监控数据：最新快照 + 最近若干次采样画图 */
@@ -214,6 +242,13 @@ interface Entry {
   finding: boolean;
   /** AI 标签页的 shell 状态机（core/ai-shell.ts）；普通会话为 null */
   ai: AiShell | null;
+  /** 这次连接的回执（core/output-ack.ts）；没连着为 null。搬去别的窗口前要把攒着的发掉 */
+  acks: AckBatcher | null;
+  /**
+   * 正在搬去别的窗口（暂停推送前后）时所有者敲的字，先攒着不发：暂停以后写进去的到不了服务器。
+   * 搬成了随包带过去，没搬成在原处补发；不在搬家时为 null
+   */
+  held: string | null;
 }
 
 /** 不带密码没连上时向用户要密码；返回 null 表示取消 */
@@ -254,6 +289,7 @@ const FIND_COLORS = {
 };
 
 export type { AskableHostKeyProblem, HostKeyDecision } from './known-hosts';
+export type { RdpCertDecision, RdpCertPrompt, RdpCertQuestion, RdpTabState } from './rdp/controller';
 /** 由界面提供：弹“安全警告”框，返回用户的决定 */
 export type HostKeyPrompt = (problem: AskableHostKeyProblem) => Promise<HostKeyDecision>;
 
@@ -262,6 +298,8 @@ const encoder = new TextEncoder();
 export const RECONNECT_HINT = '\x1b[90m[按回车键重新连接]\x1b[0m\r\n';
 /** AI 结束使用（close_session）后写在终端里的一行 */
 const AI_ENDED_LINE = '\r\n\x1b[90m[AI 已结束使用]\x1b[0m\r\n';
+/** 搬出失败接回时 AI 的状态机没能原样带回：等着的调用拿这句 */
+const AI_REINIT = 'AI 标签页已重新初始化，请重试';
 
 /**
  * 持有所有标签页、终端实例和连接状态，不依赖具体后端。
@@ -270,6 +308,8 @@ const AI_ENDED_LINE = '\r\n\x1b[90m[AI 已结束使用]\x1b[0m\r\n';
  */
 export class SessionManager {
   private readonly entries = new Map<string, Entry>();
+  /** 远程桌面标签：SessionInfo 和它的控制器。和 entries 分开放，终端的那些操作按 id 找不到它，自然不起作用 */
+  private readonly rdps = new Map<string, { info: SessionInfo; ctl: RdpController }>();
   private readonly listeners = new Set<() => void>();
   private snapshot: WorkspaceSnapshot = { tabs: [], activeId: null, groups: {} };
   private seq = 0;
@@ -279,21 +319,28 @@ export class SessionManager {
   private hostKeyPrompt: HostKeyPrompt = async () => 'cancel';
   private passwordPrompt: PasswordPrompt = async () => null;
   private keyboardInteractivePrompt: KeyboardInteractivePrompt = async () => null;
+  private rdpCertPrompt: RdpCertPrompt = async () => 'cancel';
   private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
   /** 每台保存过的服务器上次连得怎么样（core/connect-status.ts）；测试里换成内存里的 */
   private readonly connectStatus: Store<ConnectStatusData>;
   private readonly now: () => number;
+  /** 远程桌面按 Mac 的键盘处理；测试里指定 */
+  private readonly mac: boolean;
+  /** 远程桌面取屏幕缩放比例用；不给时控制器读 globalThis.devicePixelRatio，测试里指定 */
+  private readonly devicePixelRatio: (() => number) | undefined;
 
   constructor(
     private readonly backend: SshBackend,
     look: TerminalLook,
-    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number } = {},
+    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number; mac?: boolean; devicePixelRatio?: () => number } = {},
   ) {
     this.look = look;
     this.knownHosts = new KnownHostsStore(backend.secrets);
     this.connectStatus = deps.connectStatus ?? connectStatusStore;
     this.now = deps.now ?? Date.now;
+    this.mac = deps.mac ?? isMac;
+    this.devicePixelRatio = deps.devicePixelRatio;
   }
 
   /** 界面挂上确认框；没挂时一律当作不连 */
@@ -309,6 +356,11 @@ export class SessionManager {
   /** 界面挂上二次验证的输入框；没挂时服务器问验证码就当作取消 */
   setKeyboardInteractivePrompt(prompt: KeyboardInteractivePrompt): void {
     this.keyboardInteractivePrompt = prompt;
+  }
+
+  /** 界面挂上远程桌面的证书框；没挂时一律当作不连 */
+  setRdpCertPrompt(prompt: RdpCertPrompt): void {
+    this.rdpCertPrompt = prompt;
   }
 
   /** 界面挂上重连流程；没挂时照上次的设置重连 */
@@ -339,7 +391,51 @@ export class SessionManager {
    * ai 不为空时是 AI 标签页（core/ai-channel.ts 开的），连上后自动装提示符钩子
    */
   openSession(options: OpenSessionOptions, replaceTabId?: string | null, ai?: { client: string } | null): string {
+    // 远程桌面没有 AI 接入（core/ai-channel.ts 只列 SSH 服务器），ai 不看
+    if (options.proto === 'rdp') return this.openRdp(options, replaceTabId);
     const id = `s${++this.seq}`;
+    const settings = this.settingsFor(options.serverId);
+    const entry = this.createTerminal(
+      id,
+      options,
+      (term) => ({
+        id,
+        serverId: options.serverId,
+        name: options.name,
+        host: options.host,
+        port: options.port,
+        user: options.user,
+        status: 'connecting',
+        fingerprint: null,
+        error: null,
+        exitCode: null,
+        cols: term.cols,
+        rows: term.rows,
+        cwd: null,
+        cancelled: false,
+        termType: settings.termType,
+        encoding: settings.encoding,
+        ai: ai ? { client: ai.client } : null,
+        altScreen: false,
+        kind: 'ssh',
+        rdp: null,
+      }),
+      (term) => (ai ? new AiShell(term) : null),
+    );
+    this.placeTab(entry.info, replaceTabId);
+    return id;
+  }
+
+  /**
+   * 建终端和会话条目，挂上终端自己的监听（目录、标题、大小、断线后按回车重连），放进 entries。
+   * 新开会话（openSession）和从别的窗口搬进来（importSession）共用
+   */
+  private createTerminal(
+    id: string,
+    options: OpenSessionOptions,
+    makeInfo: (term: Terminal) => SessionInfo,
+    makeAi: (term: Terminal) => AiShell | null,
+  ): Entry {
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: this.look.fontFamily,
@@ -358,27 +454,7 @@ export class SessionManager {
     const container = document.createElement('div');
     container.className = 'term-host';
 
-    const settings = this.settingsFor(options.serverId);
-    const info: SessionInfo = {
-      id,
-      serverId: options.serverId,
-      name: options.name,
-      host: options.host,
-      port: options.port,
-      user: options.user,
-      status: 'connecting',
-      fingerprint: null,
-      error: null,
-      exitCode: null,
-      cols: term.cols,
-      rows: term.rows,
-      cwd: null,
-      cancelled: false,
-      termType: settings.termType,
-      encoding: settings.encoding,
-      ai: ai ? { client: ai.client } : null,
-      altScreen: false,
-    };
+    const info = makeInfo(term);
     const entry: Entry = {
       info,
       options,
@@ -402,7 +478,9 @@ export class SessionManager {
       connecting: null,
       attempt: 0,
       finding: false,
-      ai: ai ? new AiShell(term) : null,
+      held: null,
+      ai: makeAi(term),
+      acks: null,
     };
     this.entries.set(id, entry);
 
@@ -438,13 +516,83 @@ export class SessionManager {
           entry.reconnectRequested = false;
         });
     });
+    return entry;
+  }
 
-    const tab: TabInfo = { id, session: info, info: null };
+  /** 新会话的标签：replaceTabId 指向一个“新标签页”时原地替换它，否则追加到末尾；并选中它 */
+  private placeTab(info: SessionInfo, replaceTabId?: string | null): void {
+    const tab: TabInfo = { id: info.id, session: info, info: null };
     const index = replaceTabId ? this.snapshot.tabs.findIndex((t) => t.id === replaceTabId && t.session === null) : -1;
     const tabs = index >= 0 ? this.snapshot.tabs.map((t, i) => (i === index ? tab : t)) : [...this.snapshot.tabs, tab];
-    this.snapshot = { ...this.snapshot, tabs, activeId: id };
+    this.snapshot = { ...this.snapshot, tabs, activeId: info.id };
     this.emit();
+  }
+
+  /** 远程桌面标签。视图第一次挂上时（manager.rdp(id).start）才开始连，那时才知道画面区域多大 */
+  private openRdp(options: OpenSessionOptions, replaceTabId?: string | null): string {
+    const id = `s${++this.seq}`;
+    const ctl = this.rdpController(id, options, () => info);
+    const info: SessionInfo = {
+      id,
+      serverId: options.serverId,
+      name: options.name,
+      host: options.host,
+      port: options.port,
+      user: options.user,
+      status: 'connecting',
+      fingerprint: null,
+      error: null,
+      exitCode: null,
+      cols: 0,
+      rows: 0,
+      cwd: null,
+      cancelled: false,
+      termType: '',
+      encoding: '',
+      ai: null,
+      altScreen: false,
+      kind: 'rdp',
+      rdp: ctl.tabState,
+    };
+    this.rdps.set(id, { info, ctl });
+    this.placeTab(info, replaceTabId);
     return id;
+  }
+
+  /**
+   * 建远程桌面标签 id 的控制器。initial 是放进 rdps 之前的 SessionInfo；
+   * adopt 是从别的窗口搬来时带的状态（importSession）
+   */
+  private rdpController(
+    id: string,
+    options: OpenSessionOptions,
+    initial: () => SessionInfo,
+    adopt?: { ref: string | null; state: RdpMoveState },
+  ): RdpController {
+    return new RdpController(options, {
+      rdp: this.backend.rdp ?? null,
+      knownHosts: this.knownHosts,
+      secrets: this.backend.secrets,
+      info: () => this.rdps.get(id)?.info ?? initial(),
+      update: (patch) => this.update(id, patch),
+      askPassword: (target) => this.passwordPrompt(target),
+      askCert: (question) => this.rdpCertPrompt(question),
+      connectStatus: this.connectStatus,
+      now: this.now,
+      mac: this.mac,
+      devicePixelRatio: this.devicePixelRatio,
+      ...(adopt ? { adopt } : {}),
+    });
+  }
+
+  /** 远程桌面标签的控制器（components/rdp/ 用）；不是远程桌面标签、标签已关时返回 null */
+  rdp(id: string | null): RdpController | null {
+    return id ? (this.rdps.get(id)?.ctl ?? null) : null;
+  }
+
+  /** 本机剪贴板（SshBackend.clipboard），远程桌面的视图用；平台没有时为 null，视图改用浏览器接口 */
+  get clipboard(): ClipboardPlatform | null {
+    return this.backend.clipboard ?? null;
   }
 
   /**
@@ -525,6 +673,12 @@ export class SessionManager {
     if (!closing) return;
     const owner = closing.session ? this.entries.get(closing.session.id) : undefined;
     const entry = closing.info ? undefined : owner;
+    // 远程桌面标签：断开、停掉自动重连（它没有信息页）
+    const rdp = closing.session && !closing.info ? this.rdps.get(closing.session.id) : undefined;
+    if (rdp) {
+      rdp.ctl.dispose();
+      this.rdps.delete(rdp.info.id);
+    }
     if (entry) {
       // 等着的 AI 请求马上得到答复；要在 term.dispose 之前
       entry.ai?.dispose('用户已关闭该 AI 标签页');
@@ -540,8 +694,20 @@ export class SessionManager {
       entry.container.remove();
       this.entries.delete(id);
     }
+    const tabs = this.removeTabs(closing, entry ? entry.info.id : null);
+    if (owner && !entry) this.syncDetail(owner);
+    // 始终保留至少一个标签
+    if (tabs.length === 0) this.openNewTab();
+  }
+
+  /**
+   * 从标签栏拿掉 closing；withInfoOf 不为 null 时连同这个会话的信息页一起（会话最后一个信息页没了组就散了）。
+   * 选中的被拿掉了就选附近的。返回剩下的标签（关标签、搬去别的窗口共用）
+   */
+  private removeTabs(closing: TabInfo, withInfoOf: string | null): TabInfo[] {
+    const { id } = closing;
     const index = this.snapshot.tabs.findIndex((t) => t.id === id);
-    const gone = (t: TabInfo) => t.id === id || (!!entry && t.session?.id === entry.info.id);
+    const gone = (t: TabInfo) => t.id === id || (withInfoOf !== null && t.session?.id === withInfoOf);
     const tabs = this.snapshot.tabs.filter((t) => !gone(t));
     const groups = { ...this.snapshot.groups };
     const sid = closing.session?.id;
@@ -552,9 +718,7 @@ export class SessionManager {
     const targetSid = target?.session?.id;
     this.snapshot = { tabs, activeId, groups: targetSid ? withExpanded(groups, targetSid) : groups };
     this.emit();
-    if (owner && !entry) this.syncDetail(owner);
-    // 始终保留至少一个标签
-    if (tabs.length === 0) this.openNewTab();
+    return tabs;
   }
 
   // ---------- 终端挂载 ----------
@@ -587,13 +751,16 @@ export class SessionManager {
 
   focus(id: string): void {
     this.entries.get(id)?.term.focus();
+    this.rdps.get(id)?.ctl.focus();
   }
 
-  /** 选中的是会话标签（不是信息页）就把焦点放进它的终端；模态窗全部关掉后用 */
+  /** 选中的是会话标签（不是信息页）就把焦点放进它的终端（远程桌面是画面）；模态窗全部关掉后用 */
   focusActive(): void {
     const tab = this.snapshot.tabs.find((t) => t.id === this.snapshot.activeId);
-    const entry = tab && !tab.info && tab.session ? this.entries.get(tab.session.id) : undefined;
+    const sid = tab && !tab.info ? tab.session?.id : undefined;
+    const entry = sid ? this.entries.get(sid) : undefined;
     if (entry?.container.isConnected) entry.term.focus();
+    if (sid) this.rdps.get(sid)?.ctl.focus();
   }
 
   /** 命令栏输入框里还没发出去的命令，每个会话一份 */
@@ -785,9 +952,11 @@ export class SessionManager {
     return count;
   }
 
+  /** 连着的会话数，远程桌面也算（关窗口前的确认用） */
   connectedCount(): number {
     let n = 0;
     for (const e of this.entries.values()) if (e.info.status === 'connected') n++;
+    for (const r of this.rdps.values()) if (r.info.status === 'connected') n++;
     return n;
   }
 
@@ -796,8 +965,9 @@ export class SessionManager {
     return '';
   }
 
-  /** 主动断开：标签留着，终端里提示一行，之后可以重连 */
+  /** 主动断开：标签留着，终端里提示一行，之后可以重连。远程桌面还会放弃正在进行的连接、停掉自动重连 */
   disconnect(id: string): void {
+    this.rdps.get(id)?.ctl.disconnect();
     const entry = this.entries.get(id);
     const session = entry?.session;
     if (!entry || !session || entry.info.status !== 'connected') return;
@@ -869,19 +1039,25 @@ export class SessionManager {
 
   /** 断开的会话走界面挂上的重连流程（和在终端里按回车键一样，按连接管理器里的最新设置） */
   requestReconnect(id: string): Promise<void> {
-    const entry = this.entries.get(id);
-    if (!entry) return Promise.resolve();
-    return Promise.resolve().then(() => this.reconnectRequest(entry.info));
+    const holder = this.entries.get(id) ?? this.rdps.get(id);
+    if (!holder) return Promise.resolve();
+    return Promise.resolve().then(() => this.reconnectRequest(holder.info));
   }
 
-  /** 所有者的输入（终端里敲的、命令栏发的）：AI 标签页要经过状态机，它据此判断终端忙不忙 */
+  /** 所有者的输入（终端里敲的、命令栏发的）：AI 标签页要经过状态机，它据此判断终端忙不忙。正在搬家时先攒着 */
   private ownerWrite(entry: Entry, text: string): void {
+    if (entry.held !== null) {
+      entry.held += text;
+      return;
+    }
     if (entry.ai) entry.ai.ownerInput(text);
     else entry.session?.write(encoder.encode(text));
   }
 
   /** 重连。fresh 是连接管理器里的最新设置（用齿轮改过的这时生效），不给就照上次的连 */
   reconnect(id: string, fresh?: OpenSessionOptions): void {
+    // 远程桌面：不管 fresh 里的 proto，标签照旧是远程桌面
+    this.rdps.get(id)?.ctl.reconnect(fresh);
     const entry = this.entries.get(id);
     if (!entry || entry.info.status === 'connecting' || entry.info.status === 'connected') return;
     if (fresh) {
@@ -895,6 +1071,330 @@ export class SessionManager {
     // 监控数据和系统信息留到连上再清：连不上时信息页还能看断开前的数据，和顶上的提示对得上
     this.update(id, { status: 'connecting', error: null, exitCode: null, fingerprint: null });
     void this.connect(entry);
+  }
+
+  // ---------- 移到别的窗口（docs/specs/tab-windows.md） ----------
+
+  /** 会话标签现在能不能移到别的窗口：能移为 null，不能时是原因（文字见 session-move.ts 的 MOVE_BLOCK_TEXT） */
+  moveBlock(id: string): MoveBlock | null {
+    const entry = this.entries.get(id);
+    if (entry) return moveBlockOf({ status: entry.info.status, rdpWaiting: false, transfers: entry.files?.transferring() ?? false });
+    const rdp = this.rdps.get(id);
+    if (rdp) return moveBlockOf({ status: rdp.info.status, rdpWaiting: rdp.ctl.waiting, transfers: false });
+    return null;
+  }
+
+  /**
+   * 搬出：暂停后端推送、打包、把标签（连同它的信息页）从本窗口拿掉，连接不关。
+   * 不能移、或者暂停没成功时本窗口状态不变并抛错；暂停之后出了错，在原位接回同一条连接（编号不变）再抛错
+   */
+  async exportSession(id: string): Promise<SessionPack> {
+    const rdp = this.rdps.get(id);
+    if (rdp) return this.exportRdp(id, rdp);
+    const entry = this.entries.get(id);
+    if (!entry) throw new Error('会话不存在或已关闭');
+    const block = this.moveBlock(id);
+    if (block) throw new Error(MOVE_BLOCK_TEXT[block]);
+    if (this.moving.has(id)) throw new Error('该会话正在移动');
+    const unsupported = (s: SshSession | null) => s !== null && (!s.detach || !s.ref);
+    if (unsupported(entry.info.status === 'connected' ? entry.session : null)) throw new Error('当前平台不支持移动会话');
+    this.moving.add(id);
+    // 暂停推送之后写进去的到不了服务器（后端只认会话现在所在的窗口），所以从这里起所有者敲的字先攒着、
+    // AI 的发命令和送输入先等着（core/ai-shell.ts 的 freeze）；搬成了一起带过去，没搬成在原处接着发
+    entry.held = '';
+    entry.ai?.freeze();
+    let gone = false;
+    try {
+      // 0. AI 标签页：正在装钩子的（最多几秒）先等装完，那一小会儿攒着的输出和按键带不过去。等的时候可能变了，再查一遍
+      if (entry.ai) {
+        await entry.ai.settled();
+        if (this.entries.get(id) !== entry) throw new Error('会话不存在或已关闭');
+        const again = this.moveBlock(id);
+        if (again) throw new Error(MOVE_BLOCK_TEXT[again]);
+      }
+      const live = entry.info.status === 'connected' ? entry.session : null;
+      if (unsupported(live)) throw new Error('当前平台不支持移动会话');
+      // 1. 连着的：暂停推送，等暂停前的输出都画进终端、回执发完
+      const paused = live ? await this.pause(entry, live) : null;
+      // 2. 打包
+      let pack: SshPack;
+      try {
+        pack = this.packEntry(entry, paused?.ref ?? null);
+      } catch (err) {
+        if (paused?.ref) await this.adoptInPlace(entry, paused.ref, paused);
+        throw err;
+      }
+      // 暂停期间敲的字：连着的带过去，接上以后再发；没连着的发不出去，不带
+      if (entry.held && pack.ref !== null) pack.input = entry.held;
+      // 3. 本窗口不再管它：连接不关
+      this.dropEntry(entry);
+      gone = true;
+      return pack;
+    } finally {
+      this.moving.delete(id);
+      if (!gone) this.thawInput(entry);
+    }
+  }
+
+  /** 没搬成：AI 的发命令、送输入接着走；暂停期间所有者敲的字在原处补发（已经断开的发不出去，丢掉） */
+  private thawInput(entry: Entry): void {
+    const held = entry.held;
+    entry.held = null;
+    entry.ai?.thaw();
+    if (held && entry.session && entry.info.status === 'connected') this.ownerWrite(entry, held);
+  }
+
+  /**
+   * 搬进：建标签、恢复界面状态、接上后端（不重连）。before 是插在哪个标签前面，null 或找不到放最后；选中新标签。
+   * 返回新标签的 id。接不上时标签照样留着，状态是出错，终端里写原因和重连提示。
+   * AI 标签页：终端内容写完后恢复状态机（包里没有状态机的新建一个，接上后重新装钩子）。
+   * opts.onTab：标签放进标签栏之前同步调用（会话总表 core/session-registry.ts 在这时把新编号记到稳定编号名下）
+   */
+  async importSession(pack: SessionPack, before: string | null = null, opts: { onTab?: (id: string) => void } = {}): Promise<string> {
+    if (pack.kind === 'rdp') return this.importRdp(pack, before, opts.onTab);
+    const id = `s${++this.seq}`;
+    const entry = this.createTerminal(
+      id,
+      pack.options,
+      () => ({ ...pack.info, id }),
+      () => null,
+    );
+    // 连接在别的窗口建好了，终端显示出来时不再连
+    entry.started = true;
+    entry.cwdFromOsc = pack.cwdFromOsc;
+    entry.shellHost = pack.shellHost;
+    entry.draft = pack.draft;
+    entry.passwordAsked = pack.passwordAsked;
+    entry.monitor.set(pack.monitor);
+    // 先按原来的大小写回内容（换行位置才对得上），写完再接后端，排着的输出接在后面
+    const { data, cols, rows } = pack.term;
+    entry.term.resize(cols, rows);
+    await new Promise<void>((resolve) => entry.term.write(data, resolve));
+    if (pack.info.ai) {
+      entry.ai = restoreAi(entry.term, pack.ai);
+      // 暂停期间连接已经结束、包里却是连着的（不该有）：别让等着的调用一直等
+      if (pack.ref === null && pack.ai?.phase === 'ready') entry.ai.detach('AI 标签页未连接');
+    }
+    opts.onTab?.(id);
+    this.insertTab(entry.info, before);
+    if (pack.ref !== null) await this.adoptInto(entry, pack.ref, pack.files, { cols, rows });
+    // 原窗口暂停期间所有者敲的字：接上以后照常发（接不上就发不出去）
+    if (pack.input && entry.session && this.entries.get(id) === entry) this.ownerWrite(entry, pack.input);
+    return id;
+  }
+
+  /** 正在搬出的会话：连着点两次时第二次不做 */
+  private readonly moving = new Set<string>();
+
+  /**
+   * 远程桌面搬出：控制器松开按键、暂停推送、交出状态（core/rdp/controller.ts 的 exportState），再把标签拿掉（它没有信息页）。
+   * 不能移、暂停没成功时什么都不动并抛错
+   */
+  private async exportRdp(id: string, holder: { info: SessionInfo; ctl: RdpController }): Promise<RdpPack> {
+    const block = this.moveBlock(id);
+    if (block) throw new Error(MOVE_BLOCK_TEXT[block]);
+    if (this.moving.has(id)) throw new Error('该会话正在移动');
+    this.moving.add(id);
+    try {
+      const { ref, options, state } = await holder.ctl.exportState();
+      const pack: RdpPack = { v: PACK_VERSION, kind: 'rdp', ref, info: { ...holder.info, rdp: state.tab }, options, rdp: state };
+      this.rdps.delete(id);
+      const closing = this.snapshot.tabs.find((t) => t.id === id) ?? { id, session: holder.info, info: null };
+      const tabs = this.removeTabs(closing, null);
+      if (tabs.length === 0) this.openNewTab();
+      return pack;
+    } finally {
+      this.moving.delete(id);
+    }
+  }
+
+  /**
+   * 远程桌面搬进：建标签和带着原状态的控制器，插在 before 前面并选中。视图挂上（start）时控制器才接上连接，不重新连；
+   * 包里没连着（ref 为 null）的只恢复界面
+   */
+  private importRdp(pack: RdpPack, before: string | null, onTab?: (id: string) => void): string {
+    const state = parseRdpMoveState(pack.rdp);
+    if (!state || (pack.ref !== null && state.facts === null)) throw new Error('会话数据已损坏');
+    const id = `s${++this.seq}`;
+    const info: SessionInfo = { ...pack.info, id, kind: 'rdp', rdp: state.tab };
+    const ctl = this.rdpController(id, pack.options, () => info, { ref: pack.ref, state });
+    this.rdps.set(id, { info, ctl });
+    onTab?.(id);
+    this.insertTab(info, before);
+    return id;
+  }
+
+  /**
+   * 搬出时暂停推送：停监控 → 后端 detach（兑现时暂停前的输出都已交给 onData）→ 等 xterm 写完 → 把攒着的回执发掉。
+   * 返回后端编号和后端那头终端的大小；暂停期间连接已经结束（结束提示已经写进终端）时 ref 为 null。暂停没成功时恢复监控再抛错。
+   * 调之前 exportSession 已经冻结了输入（entry.held、AiShell.freeze）
+   */
+  private async pause(entry: Entry, session: SshSession): Promise<{ ref: string | null; cols: number; rows: number }> {
+    // 信息页不跟过去：让后端别再顺带多取进程、网络。这两个请求和 detach 的到达顺序没有保证，桌面端的 Rust 在暂停时
+    // 自己也会停监控、复位详情（src-tauri/src/commands.rs 的 detach_session），这里照发是给别的平台
+    if (entry.detail.procs || entry.detail.sockets) session.setMonitorDetail({ procs: false, sockets: false });
+    entry.stopMonitor?.();
+    entry.stopMonitor = null;
+    try {
+      await session.detach!();
+    } catch (err) {
+      if (this.entries.get(entry.info.id) === entry && entry.session === session) this.startMonitor(entry, session);
+      throw err;
+    }
+    if (this.entries.get(entry.info.id) !== entry) throw new Error('会话不存在或已关闭');
+    // 之后这个会话对象不再有回调，敲的字、改的大小也不再发给它
+    for (const l of entry.inputListeners) l.dispose();
+    entry.inputListeners = [];
+    const { cols, rows } = entry.term;
+    await new Promise<void>((resolve) => entry.term.write('', resolve));
+    // 新窗口从零开始攒回执：这里攒着的不发掉，后端就永远少收这一截
+    entry.acks?.flushNow();
+    return { ref: entry.session === session ? session.ref! : null, cols, rows };
+  }
+
+  private packEntry(entry: Entry, ref: string | null): SshPack {
+    const serializer = new SerializeAddon();
+    entry.term.loadAddon(serializer);
+    let data: string;
+    try {
+      // 屏幕和整个回滚区，含颜色、光标位置、备用屏幕
+      data = serializer.serialize();
+    } finally {
+      serializer.dispose();
+    }
+    return {
+      v: PACK_VERSION,
+      kind: 'ssh',
+      ref,
+      info: entry.info,
+      options: entry.options,
+      term: { data, cols: entry.term.cols, rows: entry.term.rows },
+      cwdFromOsc: entry.cwdFromOsc,
+      shellHost: entry.shellHost,
+      draft: entry.draft,
+      passwordAsked: entry.passwordAsked,
+      files: ref === null ? null : (entry.files?.exportState() ?? null),
+      monitor: entry.monitor.get(),
+      // 放在最后：导出后状态机就作废了，前面任何一步出错都还能原样接回
+      ai: entry.ai?.exportState() ?? null,
+    };
+  }
+
+  /** 搬出的最后一步：标签连同它的信息页从本窗口拿掉，拿空了补一个新标签页。不调 session.close()，连接归新窗口 */
+  private dropEntry(entry: Entry): void {
+    const id = entry.info.id;
+    // 旧连接万一还有迟到的回调，一律丢掉
+    entry.attempt++;
+    this.teardown(entry);
+    // 状态机已导出（作废），新窗口里有恢复出来的那个
+    entry.ai = null;
+    entry.term.dispose();
+    entry.container.remove();
+    this.entries.delete(id);
+    const closing = this.snapshot.tabs.find((t) => t.id === id) ?? { id, session: entry.info, info: null };
+    const tabs = this.removeTabs(closing, id);
+    if (tabs.length === 0) this.openNewTab();
+  }
+
+  /** 搬出时暂停之后出了错：在原位接回同一条连接，标签、终端内容、编号都不变 */
+  private async adoptInPlace(entry: Entry, ref: string, remote: { cols: number; rows: number }): Promise<void> {
+    let files: FilesPack | null = null;
+    try {
+      files = entry.files?.exportState() ?? null;
+    } catch {
+      files = null;
+    }
+    // 文件区换成接在新会话对象上的
+    entry.files?.dispose();
+    entry.files = null;
+    entry.session = null;
+    entry.acks = null;
+    // AI 的状态机还往旧的会话对象写字：导出再恢复，接上后 resume 到新的会话对象上（不重新装钩子）。
+    // 导出不了（不该有）就当断开处理，接上后重新装钩子
+    const ai = entry.ai;
+    if (ai) {
+      try {
+        const state = ai.exportState();
+        entry.ai = state ? AiShell.restore(entry.term, state) : null;
+      } catch (err) {
+        if (err instanceof AiMoved) entry.ai = new AiShell(entry.term);
+        else ai.detach(AI_REINIT);
+      }
+    }
+    await this.adoptInto(entry, ref, files, remote);
+  }
+
+  /**
+   * 接上一条 detach 过的连接（从别的窗口搬来的，或本窗口搬出失败要接回的）：排着的输出按序补进终端，
+   * 再挂上输入、监控、文件区。remote 是后端那头终端的大小，和现在的不同就改过去。
+   * 接不上时状态改成出错，终端里写原因和重连提示；暂停期间连接已经结束的，补来的结束通知照常处理
+   */
+  private async adoptInto(entry: Entry, ref: string, files: FilesPack | null, remote: { cols: number; rows: number }): Promise<void> {
+    const id = entry.info.id;
+    const attempt = ++entry.attempt;
+    const current = () => this.entries.get(id) === entry && entry.attempt === attempt;
+    const acks = new AckBatcher();
+    const handlers = this.shellHandlers(entry, current, acks);
+    let ended = false;
+    try {
+      if (!this.backend.adopt) throw new Error('当前平台不支持移动会话');
+      // 排着的输出可能在兑现之前就补过来：回执先攒着，接上去处时一并发
+      const session = await this.backend.adopt(
+        ref,
+        { hostKeyFingerprint: entry.info.fingerprint },
+        {
+          onData: handlers.onData,
+          onExit: (code, reason) => {
+            ended = true;
+            handlers.onExit(code, reason);
+          },
+        },
+      );
+      if (!current()) {
+        // 接上之前标签已被关掉
+        session.close();
+        return;
+      }
+      if (ended) return;
+      entry.session = session;
+      entry.acks = acks;
+      acks.attach((n) => session.ack(n));
+      entry.inputListeners = this.listenInput(entry, session);
+      const { term } = entry;
+      if (term.cols !== remote.cols || term.rows !== remote.rows) session.resize(term.cols, term.rows);
+      this.startMonitor(entry, session);
+      entry.files = new FileBrowser(session, {
+        preload: () => preloadSubfolders.get(),
+        self: this.fileSelf(entry, session),
+        ...(files ? { restore: files } : {}),
+      });
+      void entry.files.init();
+      // AI 标签页：接着用原来的模式和口令，不重新装钩子（包里没有状态机的这时装）
+      entry.ai?.resume((text) => session.write(encoder.encode(text)));
+    } catch (err) {
+      if (!current()) return;
+      const message = errorMessage(err);
+      // 等着的 AI 调用马上得到原因
+      entry.ai?.detach(`连接已断开：${message}`);
+      this.update(id, { status: 'error', error: message });
+      // 等写进终端再返回：调用方（搬进的窗口）拿到的标签里已经有原因
+      await new Promise<void>((resolve) => entry.term.write(`\r\n\x1b[33m[连接已断开：${message}]\x1b[0m\r\n${RECONNECT_HINT}`, resolve));
+    }
+  }
+
+  /** 文件区在服务器之间复制时的身份（core/file-browser.ts 的 self）：连接名、认服务器用的主机键、现在的后端会话号 */
+  private fileSelf(entry: Entry, session: SshSession): { server: string; hostKey: string; ref: () => string | null } {
+    return { server: entry.info.name, hostKey: serverKey(entry.info.host, entry.info.port, entry.info.user), ref: () => session.ref ?? null };
+  }
+
+  /** 搬进来的标签：插在 before 前面（null 或找不到时放最后），并选中它 */
+  private insertTab(info: SessionInfo, before: string | null): void {
+    const tab: TabInfo = { id: info.id, session: info, info: null };
+    const tabs = [...this.snapshot.tabs];
+    const at = before === null ? -1 : tabs.findIndex((t) => t.id === before);
+    tabs.splice(at < 0 ? tabs.length : at, 0, tab);
+    this.snapshot = { ...this.snapshot, tabs, activeId: info.id };
+    this.emit();
   }
 
   // ---------- 内部 ----------
@@ -941,26 +1441,7 @@ export class SessionManager {
     entry.shellHost = null;
     entry.cwdFromOsc = false;
     try {
-      const session = await this.backend.connect(opts, {
-        onData: (data) => {
-          // 画完再回执，后端据此决定要不要继续读，大量输出时内存不涨、Ctrl-C 马上停。
-          // AI 标签页交给状态机：装钩子那一小会儿它攒着不画，但照样马上回执
-          if (!current()) return;
-          if (entry.ai) entry.ai.output(data, () => acks.done(data.length));
-          else term.write(data, () => acks.done(data.length));
-        },
-        onExit: (code, reason) => {
-          if (!current()) return;
-          entry.ai?.detach(reason ? `连接已断开：${reason}` : `会话已结束${code === null ? '' : `，退出码 ${code}`}`);
-          this.teardown(entry);
-          this.update(info.id, { status: 'closed', exitCode: code, error: reason });
-          term.write(
-            (reason
-              ? `\r\n\x1b[33m[连接已断开：${reason}]\x1b[0m\r\n`
-              : `\r\n\x1b[90m[会话已结束${code === null ? '' : `，退出码 ${code}`}]\x1b[0m\r\n`) + RECONNECT_HINT,
-          );
-        },
-      });
+      const session = await this.backend.connect(opts, this.shellHandlers(entry, current, acks));
       if (entry.connecting === connecting) entry.connecting = null;
       if (!current()) {
         // 等待握手期间标签已被关掉
@@ -968,20 +1449,16 @@ export class SessionManager {
         return;
       }
       entry.session = session;
+      entry.acks = acks;
       acks.attach((n) => session.ack(n));
-      entry.inputListeners = [
-        term.onData((text) => this.ownerWrite(entry, text)),
-        term.onBinary((text) => session.write(Uint8Array.from(text, (c) => c.charCodeAt(0)))),
-        term.onResize(({ cols, rows }) => session.resize(cols, rows)),
-      ];
+      entry.inputListeners = this.listenInput(entry, session);
       // 握手期间窗口可能变过
       if (term.cols !== opts.cols || term.rows !== opts.rows) session.resize(term.cols, term.rows);
       // 上次连接留下的监控数据、系统信息到这时才清（重连失败时还要给信息页看）；系统信息页开着的话会重取
       entry.monitor.reset();
       entry.sysInfo.set({ status: 'idle' });
-      entry.stopMonitor = session.watchMonitor((s) => entry.monitor.push(s), MONITOR_INTERVAL);
-      if (entry.detail.procs || entry.detail.sockets) session.setMonitorDetail(entry.detail);
-      entry.files = new FileBrowser(session, { preload: () => preloadSubfolders.get() });
+      this.startMonitor(entry, session);
+      entry.files = new FileBrowser(session, { preload: () => preloadSubfolders.get(), self: this.fileSelf(entry, session) });
       void entry.files.init();
       // AI 标签页：每次连上（含重连）都重新装钩子
       entry.ai?.attach((text) => session.write(encoder.encode(text)));
@@ -1018,6 +1495,47 @@ export class SessionManager {
     } finally {
       asking.abort();
     }
+  }
+
+  /** 后端推来的输出和结束通知。current() 为 false 的（换了一次连接、标签关了、搬去了别的窗口）丢掉 */
+  private shellHandlers(entry: Entry, current: () => boolean, acks: AckBatcher): ShellHandlers {
+    const { term } = entry;
+    return {
+      onData: (data) => {
+        // 画完再回执，后端据此决定要不要继续读，大量输出时内存不涨、Ctrl-C 马上停。
+        // AI 标签页交给状态机：装钩子那一小会儿它攒着不画，但照样马上回执
+        if (!current()) return;
+        if (entry.ai) entry.ai.output(data, () => acks.done(data.length));
+        else term.write(data, () => acks.done(data.length));
+      },
+      onExit: (code, reason) => {
+        if (!current()) return;
+        entry.ai?.detach(reason ? `连接已断开：${reason}` : `会话已结束${code === null ? '' : `，退出码 ${code}`}`);
+        this.teardown(entry);
+        this.update(entry.info.id, { status: 'closed', exitCode: code, error: reason });
+        term.write(
+          (reason
+            ? `\r\n\x1b[33m[连接已断开：${reason}]\x1b[0m\r\n`
+            : `\r\n\x1b[90m[会话已结束${code === null ? '' : `，退出码 ${code}`}]\x1b[0m\r\n`) + RECONNECT_HINT,
+        );
+      },
+    };
+  }
+
+  /** 连着时终端里敲的字、改的大小发给后端 */
+  private listenInput(entry: Entry, session: SshSession): IDisposable[] {
+    const { term } = entry;
+    return [
+      term.onData((text) => this.ownerWrite(entry, text)),
+      term.onBinary((text) => session.write(Uint8Array.from(text, (c) => c.charCodeAt(0)))),
+      term.onResize(({ cols, rows }) => session.resize(cols, rows)),
+    ];
+  }
+
+  /** 开始采监控；开着进程、网络页的，告诉后端顺带多取 */
+  private startMonitor(entry: Entry, session: SshSession): void {
+    entry.stopMonitor = session.watchMonitor((s) => entry.monitor.push(s), MONITOR_INTERVAL);
+    if (entry.detail.procs || entry.detail.sockets) session.setMonitorDetail(entry.detail);
   }
 
   /** 连接“高级”页里生效的设置。按会话的 serverId 去连接清单里取最新的；快速连接用默认值 */
@@ -1076,6 +1594,7 @@ export class SessionManager {
     entry.stopMonitor?.();
     entry.stopMonitor = null;
     entry.session = null;
+    entry.acks = null;
     // 连接断开：文件区的剪贴板只在这个连接里有效，跟着清掉
     entry.files?.dispose();
     entry.files = null;
@@ -1114,7 +1633,7 @@ export class SessionManager {
   }
 
   private update(id: string, patch: Partial<SessionInfo>): void {
-    const entry = this.entries.get(id);
+    const entry = this.entries.get(id) ?? this.rdps.get(id);
     if (!entry) return;
     // 状态一变，“取消”就作废，除非这次就是取消
     const cancelled = patch.status !== undefined ? (patch.cancelled ?? false) : entry.info.cancelled;
@@ -1137,6 +1656,8 @@ export class SessionManager {
    * 原会话已经关掉时 fresh 照样能开，放在最后
    */
   duplicateSession(sessionId: string, fresh?: OpenSessionOptions): string | null {
+    // 远程桌面没有复制会话：同一个 Windows 账号开第二个连接会把第一个挤掉
+    if (this.rdps.has(sessionId) || fresh?.proto === 'rdp') return null;
     const options = fresh ?? this.entries.get(sessionId)?.options;
     if (!options) return null;
     const id = this.openSession(options);
@@ -1229,6 +1750,18 @@ export function sameHost(a: string, b: string): boolean {
 }
 
 /** Tauri 的 invoke 失败时 reject 的是字符串，其他后端可能是 Error */
+/** 搬进来的 AI 标签页的状态机：包里有就恢复（版本不认识时当作没有），没有就新建一个，接上后重新装钩子 */
+function restoreAi(term: Terminal, state: AiShellState | null): AiShell {
+  if (state) {
+    try {
+      return AiShell.restore(term, state);
+    } catch {
+      // 落到下面：新建
+    }
+  }
+  return new AiShell(term);
+}
+
 function errorMessage(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err instanceof Error) return err.message;

@@ -266,6 +266,26 @@
   background: var(--danger);
 }
 
+/* 远程桌面标签前面的显示器图标，颜色和终端标签的圆点一样表示连接状态 */
+.tab__rdp {
+  flex: 0 0 auto;
+  margin: 0 -2px 0 -3px;
+}
+
+.tab__rdp--connected {
+  color: var(--ok);
+}
+
+.tab__rdp--connecting {
+  color: var(--warn);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.tab__rdp--closed,
+.tab__rdp--error {
+  color: var(--danger);
+}
+
 .tab__name {
   overflow: hidden;
   white-space: nowrap;

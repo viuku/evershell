@@ -1,0 +1,58 @@
+[package]
+name = "rdp-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# IronRDP 全是 0.x，一年好几批破坏性改动：版本钉死，升级当成一次单独的改动来做（docs/specs/remote-desktop.md「新依赖」）。
+# 下面这批是 2026-12-11/14 一起发的（connector 0.13 这一代），互相依赖的版本对得上；sspi 跟着 connector 走
+[dependencies]
+ironrdp-pdu = "=0.11.1"
+# 按着哪些键、哪些鼠标键的记录；松开全部、同步锁定键都靠它
+ironrdp-input = "=0.9.0"
+# 连接流程（协商、CredSSP、许可、能力交换）的状态机
+ironrdp-connector = "=0.13.0"
+# 连上之后的收发：解画面、指针、通道
+ironrdp-session = "=0.14.1"
+# 解码后的整幅画面和像素格式
+ironrdp-graphics = "=0.11.2"
+# 把上面的状态机接到任意字节流上（不绑 tokio，WASM 也能用）
+ironrdp-async = "=0.13.0"
+# 动态通道和其上的“调分辨率”通道
+ironrdp-dvc = "=0.10.1"
+ironrdp-displaycontrol = "=0.11.0"
+# 剪贴板通道（只用文字）
+ironrdp-cliprdr = "=0.9.1"
+# 声音通道；只用协议和 PCM / ADPCM 解码，不开播放（cpal）和 opus
+ironrdp-rdpsnd = "=0.11.1"
+# TLS 由宿主跑，这里只出配置。只开 ring：aws-lc-rs 编不出 WASM，也不想正式包里多一套 C 加密库。
+# 不用 ironrdp-tls：它“接受任何证书”的模式连握手签名都不校验，还会按 SSLKEYLOGFILE 写出会话密钥
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS 要知道当前时间；std 的时钟在浏览器里会 panic，这个在原生下就是 std
+web-time = "1"
+# 会话循环运行时无关：只用 futures 的 select / Stream，不调 tokio
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# 密码用完清零，和 ssh-core 一样
+zeroize = "1"
+# 解析证书用 ironrdp-pdu 本来就带进来的这个，不另拉 x509 解析库
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+# 证书指纹，和 vault 用的同一版
+sha2 = { version = "0.11", default-features = false }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+thiserror = { workspace = true }
+
+# IronRDP 和 rustls 间接依赖三代 getrandom，在浏览器里各要开一个开关才知道去哪取随机数
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+# rustls 的 ring 后端签名、生成密钥要系统随机数，ring 在浏览器里要开这个开关才有（不另加新包，rustls 本来就依赖它）
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+# rustls 里有几处直接取当前时间，浏览器里要开 web 才编得过（同样是 rustls 本来就依赖的包）
+rustls-pki-types = { version = "1", features = ["web"] }
+
+[dev-dependencies]
+# 测试里现生成证书。加密后端只能用 ring（aws-lc-rs 编不出 WASM，见 docs/handbook/pitfalls.md）
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+serde_json = "1"

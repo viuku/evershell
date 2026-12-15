@@ -27,7 +27,7 @@ const CHUNK: usize = 32 * 1024;
 /// 同时在途的读写请求数，避免每个报文都等一个往返
 const WINDOW: usize = 16;
 /// 上传时先写到同目录的 `<文件名>` + 这个后缀，传完再改名成目标名
-const PART_SUFFIX: &str = ".evershell-part";
+pub(crate) const PART_SUFFIX: &str = ".evershell-part";
 /// OpenSSH 扩展：按 POSIX rename(2) 改名，目标已存在时原子地覆盖
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
 /// 递归列目录（下载文件夹、递归改权限、递归删除）最多进多少层、最多碰多少项。
@@ -135,6 +135,11 @@ impl Sftp {
     /// 会话已经断了，要重新打开（[`crate::Connection::sftp`] 会做）
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// 服务器支持 posix-rename：上传最后一步的改名原子地盖过目标。不支持时是先删目标再改名
+    pub(crate) fn replaces_atomically(&self) -> bool {
+        self.posix_rename
     }
 
     /// 只给测试用：当作服务器不支持 posix-rename，好测上传时「先删目标再改名」那条退路

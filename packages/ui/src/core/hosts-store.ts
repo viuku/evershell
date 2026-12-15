@@ -41,22 +41,93 @@ export interface AdvancedOptions {
   termType: string;
 }
 
+/**
+ * 远程桌面连接独有的设置（docs/specs/remote-desktop.md「数据格式」）。
+ * 存在连接记录的可选字段 `rdp` 里，没升 evershell.hosts.v1 的版本
+ */
+export interface RdpOptions {
+  /** 域，选填；空字符串表示不填 */
+  domain: string;
+  /** 分辨率：跟随窗口大小，或固定 */
+  size: 'window' | 'fixed';
+  /** 固定分辨率时的宽高，200～8192 */
+  width: number;
+  height: number;
+  /** 和本机共享文字剪贴板 */
+  clipboard: boolean;
+  /** 声音：在本机播放 / 不播放 */
+  audio: 'local' | 'off';
+  /** ⌘ 键当作 Ctrl 键（只在 Mac 上有意义） */
+  cmdAsCtrl: boolean;
+}
+
+export const DEFAULT_RDP: RdpOptions = {
+  domain: '',
+  size: 'window',
+  width: 1920,
+  height: 1080,
+  clipboard: true,
+  audio: 'local',
+  cmdAsCtrl: true,
+};
+
+/** 远程桌面的默认端口 */
+export const DEFAULT_RDP_PORT = 3389;
+
+const RDP_MIN_SIZE = 200;
+const RDP_MAX_SIZE = 8192;
+const RDP_DOMAIN_MAX = 255;
+/** 控制字符和会改变显示方向、看不见的格式字符 */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+
+function rdpSize(v: unknown, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.min(RDP_MAX_SIZE, Math.max(RDP_MIN_SIZE, Math.round(v)));
+}
+
+/**
+ * 远程桌面设置逐项检查：类型不对的用默认值，宽高取整并限制在 200～8192，域去掉控制字符、最长 255 个字符。
+ * 只返回认识的 7 个字段（导入文件用它做白名单）；不是对象时整份用默认值
+ */
+export function normalizeRdp(raw: unknown): RdpOptions {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const d = DEFAULT_RDP;
+  return {
+    domain: typeof r.domain === 'string' ? Array.from(r.domain.replace(CONTROL_CHARS, '')).slice(0, RDP_DOMAIN_MAX).join('') : d.domain,
+    size: r.size === 'window' || r.size === 'fixed' ? r.size : d.size,
+    width: rdpSize(r.width, d.width),
+    height: rdpSize(r.height, d.height),
+    clipboard: typeof r.clipboard === 'boolean' ? r.clipboard : d.clipboard,
+    audio: r.audio === 'local' || r.audio === 'off' ? r.audio : d.audio,
+    cmdAsCtrl: typeof r.cmdAsCtrl === 'boolean' ? r.cmdAsCtrl : d.cmdAsCtrl,
+  };
+}
+
 export interface ServerRecord {
   id: string;
   parentId: string | null;
   name: string;
   host: string;
+  /** SSH 缺省 22，远程桌面缺省 3389 */
   port: number;
+  /** 登录用户名；远程桌面是 Windows 用户名 */
   user: string;
   note: string;
   proto: Protocol;
+  /** 远程桌面连接固定为 password */
   auth: AuthMethod;
   /** 认证方式是公钥时，用私钥库里的哪把（core/key-library.ts）；还没选为 null，连接时再问 */
   keyId: string | null;
   /** 原来用的私钥文件名，只用于提示（从别的软件导入、还没选私钥时）；搬进私钥库时用来起名 */
   keyLabel: string | null;
+  /** SSH 用；远程桌面连接不用，照旧存默认值 */
   advanced: AdvancedOptions;
   forwards: ForwardRule[];
+  /**
+   * 远程桌面设置。proto 为 rdp 的记录读进来时一定有（normalizeHosts 补默认值、逐项检查）；
+   * SSH 记录上出现时原样保留，不检查
+   */
+  rdp?: RdpOptions;
   createdAt: number;
   updatedAt: number;
   deletedAt: number | null;
@@ -123,21 +194,31 @@ export function normalizeHosts(raw: unknown, fallback: HostsData): HostsData {
     folders: r.folders.filter((f) => f && typeof f.id === 'string' && typeof f.name === 'string'),
     servers: r.servers
       .filter((s) => s && typeof s.id === 'string' && typeof s.host === 'string')
-      .map((s) => ({
-        ...s,
-        port: Number(s.port) || 22,
-        note: s.note ?? '',
-        proto: s.proto === 'rdp' ? 'rdp' : 'ssh',
-        // 以前有个没做完的「密钥库」(keychain)，现在公钥都从私钥库选，当成 key
-        auth: (s.auth as string) === 'key' || (s.auth as string) === 'keychain' ? 'key' : 'password',
-        keyId: typeof s.keyId === 'string' ? s.keyId : null,
-        keyLabel: s.keyLabel ?? null,
-        advanced: { ...DEFAULT_ADVANCED, ...(s.advanced ?? {}) },
-        forwards: Array.isArray(s.forwards) ? s.forwards : [],
-        deletedAt: s.deletedAt ?? null,
-        lastConnectedAt: s.lastConnectedAt ?? null,
-      })),
+      .map((s) => {
+        const rdp = s.proto === 'rdp';
+        return {
+          ...s,
+          port: Number(s.port) || (rdp ? DEFAULT_RDP_PORT : 22),
+          note: s.note ?? '',
+          proto: rdp ? 'rdp' : 'ssh',
+          // 以前有个没做完的「密钥库」(keychain)，现在公钥都从私钥库选，当成 key。远程桌面只用密码
+          auth: !rdp && ((s.auth as string) === 'key' || (s.auth as string) === 'keychain') ? 'key' : 'password',
+          keyId: typeof s.keyId === 'string' ? s.keyId : null,
+          keyLabel: s.keyLabel ?? null,
+          advanced: { ...DEFAULT_ADVANCED, ...(s.advanced ?? {}) },
+          forwards: Array.isArray(s.forwards) ? s.forwards : [],
+          ...(rdp ? { rdp: withRdpDefaults(s.rdp) } : {}),
+          deletedAt: s.deletedAt ?? null,
+          lastConnectedAt: s.lastConnectedAt ?? null,
+        };
+      }),
   };
+}
+
+/** 连接清单里的远程桌面设置：认识的字段逐项检查；以后版本加的字段原样留着，免得写回时丢掉 */
+function withRdpDefaults(raw: unknown): RdpOptions {
+  const extra = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return { ...extra, ...normalizeRdp(raw) };
 }
 
 export const hostsStore = new VersionedStore<HostsData>('evershell.hosts.v1', EMPTY, normalizeHosts, HOSTS_VERSION);
@@ -149,7 +230,7 @@ export const HOSTS_READ_ONLY_MESSAGE = '连接数据由更新版本的 EverShell
 /** 新建 / 编辑弹窗提交的字段 */
 export type ServerInput = Pick<
   ServerRecord,
-  'name' | 'parentId' | 'host' | 'port' | 'user' | 'note' | 'proto' | 'auth' | 'keyId' | 'keyLabel' | 'advanced' | 'forwards'
+  'name' | 'parentId' | 'host' | 'port' | 'user' | 'note' | 'proto' | 'auth' | 'keyId' | 'keyLabel' | 'advanced' | 'forwards' | 'rdp'
 >;
 
 /** 只读时新建抛错（界面先拦下，提示 HOSTS_READ_ONLY_MESSAGE）；其他修改直接不做 */

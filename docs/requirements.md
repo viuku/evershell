@@ -36,6 +36,8 @@
 - **端口转发 / 跳板机**：本地转发、远程转发、动态转发（SOCKS）；支持跳板机（ProxyJump）和 HTTP / SOCKS 代理。
 - **批量执行**：一条命令同时发到多台服务器，分别查看每台的输出。
 - **远程桌面**：RDP（Windows）和 VNC。
+  - **RDP 提前到 M1 做了**（原排 M4；所有者 2026-11-28 提出，2026-12-09 定现在做，2026-12-10 桌面版做完）：在标签页里连接 Windows 桌面，剪贴板文字双向共享、声音、断网后自动重连、全屏，证书照 SSH 的主机密钥首次确认、变了拦下。规格见 [docs/specs/remote-desktop.md](specs/remote-desktop.md)。
+  - **还没做**：VNC；网页版的远程桌面（随 M3 网页版做，见第 5 节）。
 
 ### 3.3 新增改进（P1–P2，FinalShell 没有的功能）
 
@@ -126,7 +128,7 @@
 - **中转必须鉴权**：登录后才能使用，避免被别人当成开放代理滥用。
 - **待验证的风险**（M0 阶段做验证）：
   - russh 能否编译成 WASM。如果不行，退路是让自建中转直接跑 SSH，但这样 Cloudflare 就当不了中转。
-  - IronRDP 网页端对中转服务有特殊要求（RDCleanPath）。
+  - IronRDP 网页端对中转服务有特殊要求（RDCleanPath）。2026-12-09 写远程桌面规格时查过：IronRDP 自带的网页端只支持 RDCleanPath，也就是由代理替浏览器和 Windows 做 TLS，代理能看到登录以后的全部画面和按键，和“中转不可信”冲突。规格定的做法是 TLS 也在浏览器里做，中转照旧只搬字节，现有中转不用改；M3 开工时实测 WASM 包的体积和速度，不行再讨论退回 RDCleanPath（[remote-desktop.md](specs/remote-desktop.md#网页版以后怎么接m3)）。
   - Cloudflare Workers 的 TCP 连接有限制：连不了 Cloudflare 自家的 IP，个别端口被封。
 
 ## 6. 界面
@@ -167,7 +169,7 @@
 | M1 macOS 能日常用 | SSH 终端、SFTP、监控、快捷命令、FinalShell 导入、本地加密存储 |
 | M2 云同步 | 同步服务（Docker 和 Cloudflare 两种部署）、端到端加密、多账号 |
 | M3 网页版 | 中转服务 + WASM 内核 |
-| M4 进阶功能 | 端口转发 / 跳板机、批量执行、RDP / VNC |
+| M4 进阶功能 | 端口转发 / 跳板机、批量执行、RDP / VNC（RDP 的桌面版已提前在 M1 做完，见第 3.2 节） |
 | M5 新增功能 | AI 助手、智能补全、会话日志、密钥管理 |
 | M6 Windows | Windows 客户端 |
 | 后续 | iOS、Android |

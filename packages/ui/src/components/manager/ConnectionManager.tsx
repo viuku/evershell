@@ -15,8 +15,10 @@ import {
   trashDaysLeft,
   visibleServerCount,
   type FolderRecord,
+  type Protocol,
   type ServerRecord,
 } from '../../core/hosts-store';
+import { newConnectionKinds } from '../../core/connection-form';
 import { exportConnections } from '../../core/importers/export';
 import { dragRegion, isDeleteSelectedKey, isImeKey, isSelectAllKey, isToggleSelect } from '../../core/platform';
 import {
@@ -36,6 +38,7 @@ import type { SshBackend } from '../../types';
 import { BackupDialog } from '../backup/BackupDialog';
 import { useDialogs } from '../common/Dialogs';
 import {
+  ChevronDownIcon,
   CollapseAllIcon,
   DisclosureIcon,
   EditIcon,
@@ -46,11 +49,12 @@ import {
   ImportIcon,
   NewConnectionIcon,
   NewFolderIcon,
+  RemoteDesktopIcon,
   ServerIcon,
   SortIcon,
   TrashIcon,
 } from '../common/Icons';
-import { ContextMenu, type ContextMenuState, type MenuItem } from '../common/Menu';
+import { ContextMenu, Dropdown, type ContextMenuState, type MenuItem } from '../common/Menu';
 import { Modal } from '../common/Modal';
 import { EditConnectionDialog, type EditTarget } from './EditConnectionDialog';
 import { ImportDialog } from './ImportDialog';
@@ -177,9 +181,13 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
     void dialogs.alert('无法修改连接', HOSTS_READ_ONLY_MESSAGE);
     return true;
   };
-  const newConnection = (parentId: string | null) => {
-    if (!blockedByReadOnly()) setEdit({ mode: 'new', parentId });
+  const newConnection = (parentId: string | null, proto: Protocol = 'ssh') => {
+    if (!blockedByReadOnly()) setEdit({ mode: 'new', parentId, proto });
   };
+  /** 「新建连接」能新建哪几种：平台有远程桌面时按钮带下拉（SSH 连接 / 远程桌面连接），没有时直接新建 SSH 连接 */
+  const kinds = newConnectionKinds(!!backend.rdp);
+  const newConnectionItems = (parentId: string | null): MenuItem[] =>
+    kinds.map((k) => ({ label: k.label, onSelect: () => newConnection(parentId, k.proto) }));
   const openImportDialog = () => {
     if (!blockedByReadOnly()) setImportOpen(true);
   };
@@ -254,7 +262,9 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
     }
     const f = row.folder;
     return [
-      { label: '在此新建连接…', onSelect: () => newConnection(f.id) },
+      kinds.length > 1
+        ? { type: 'submenu', label: '在此新建连接', items: newConnectionItems(f.id) }
+        : { label: '在此新建连接…', onSelect: () => newConnection(f.id) },
       { label: '重命名…', onSelect: () => void rename(f) },
       { type: 'separator' },
       f.deletedAt
@@ -330,9 +340,22 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   return (
     <Frame window={frame === 'window'} onClose={onClose}>
       <div className="mgr__toolbar">
-        <button type="button" className="tb" data-tip="新建连接" aria-label="新建连接" onClick={() => newConnection(selectedFolderId)}>
-          <NewConnectionIcon size={18} />
-        </button>
+        {kinds.length > 1 ? (
+          <Dropdown
+            ariaLabel="新建连接"
+            items={newConnectionItems(selectedFolderId)}
+            trigger={(p) => (
+              <button type="button" className="tb mgr__new" data-tip="新建连接" aria-label="新建连接" {...p}>
+                <NewConnectionIcon size={18} />
+                <ChevronDownIcon size={9} />
+              </button>
+            )}
+          />
+        ) : (
+          <button type="button" className="tb" data-tip="新建连接" aria-label="新建连接" onClick={() => newConnection(selectedFolderId)}>
+            <NewConnectionIcon size={18} />
+          </button>
+        )}
         <button type="button" className="tb" data-tip="新建文件夹" aria-label="新建文件夹" onClick={() => void newFolder()}>
           <NewFolderIcon size={18} />
         </button>
@@ -467,7 +490,13 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
                   <span className="mgr__name" style={{ paddingLeft: row.depth * 18 }}>
                     <span className="mgr__disclosure">{row.kind === 'folder' && <DisclosureIcon open={row.open} />}</span>
                     {/* 选中时图标保持原色，不跟着变白 */}
-                    {row.kind === 'folder' ? <FolderFillIcon size={16} /> : <ServerIcon size={16} fill="var(--server)" />}
+                    {row.kind === 'folder' ? (
+                      <FolderFillIcon size={16} />
+                    ) : row.server.proto === 'rdp' ? (
+                      <RemoteDesktopIcon size={16} fill="var(--server)" />
+                    ) : (
+                      <ServerIcon size={16} fill="var(--server)" />
+                    )}
                     <span className={`ellipsis${deleted ? ' mgr__strike' : ''}`}>
                       {row.kind === 'folder' ? row.folder.name : row.server.name}
                       {deleted && deletedNote(row.kind === 'folder' ? row.folder : row.server)}

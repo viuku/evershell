@@ -1,4 +1,4 @@
-import type { AdvancedOptions, AuthMethod, ForwardRule, Protocol } from '../hosts-store';
+import type { AdvancedOptions, AuthMethod, ForwardRule, Protocol, RdpOptions } from '../hosts-store';
 
 // 各来源解析器输出的统一中间结构：文件夹树 + 连接 + 可选密码 + 问题列表。
 // 解析器都是纯函数，不碰 store，方便单元测试。
@@ -32,6 +32,8 @@ export interface ImportedServer {
   password: string | null;
   advanced?: Partial<AdvancedOptions>;
   forwards?: ForwardRule[];
+  /** 远程桌面设置，已经过 normalizeRdp；proto 为 rdp 而没有这项时，合并时用默认值 */
+  rdp?: RdpOptions;
 }
 
 /** 一条解析失败、没有导入的记录 */

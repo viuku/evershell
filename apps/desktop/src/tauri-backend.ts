@@ -1,6 +1,7 @@
-import { HostKeyError } from '@evershell/ui';
+import { HostKeyError, isMac, RdpAuthError, RdpCertError } from '@evershell/ui';
 import type {
   AiWindowHost,
+  ClipboardPlatform,
   ConnectOptions,
   CopyItem,
   DownloadDirResult,
@@ -11,22 +12,53 @@ import type {
   KeyboardInteractiveRequest,
   LocalTextFile,
   ManagerWindowHost,
+  MenuPlatform,
   MonitorDetail,
   MonitorSnapshot,
   PermScope,
   PrivateKeyInfo,
+  RdpCertProblem,
+  RdpConnectOptions,
+  RdpExit,
+  RdpFacts,
+  RdpHandlers,
+  RdpInputEvent,
+  RdpPlatform,
+  RdpPointer,
+  RdpSession,
   SecretStore,
+  SessionWindowHost,
+  ShellHandlers,
   SshBackend,
   SshSession,
   StorageSync,
   SyncPlatform,
   SystemInfo,
   TransferProgress,
+  WindowsPlatform,
 } from '@evershell/ui';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { emit, emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+
+// 窗口的标签名和窗口间的事件名，和 src-tauri/src/windows.rs、session_windows.rs 对应
+const MAIN_LABEL = 'main';
+const EDITOR_LABEL = 'editor';
+const MANAGER_LABEL = 'manager';
+const AI_LABEL = 'ai';
+/** 会话小窗：标签名 session-<序号> */
+const SESSION_PREFIX = 'session-';
+const EDITOR_MSG = 'editor-msg';
+const MANAGER_MSG = 'manager-msg';
+const AI_MSG = 'ai-msg';
+// 主窗口和小窗之间的消息、放回请求、菜单栏单击不走事件，走 Rust 转发的收件箱（见下面「窗口间消息」，src-tauri/src/window_msg.rs）
+/** 给小窗：包到了，来取（不带内容） */
+const SESSION_PACK = 'session-pack';
+const STORE_SYNC = 'store-sync';
+
+/** 本页面是不是主窗口。窗口的标签名建窗口时就定了，不会变 */
+const IS_MAIN = getCurrentWebviewWindow().label === MAIN_LABEL;
 
 // 与 src-tauri/src/commands.rs 对应
 interface ConnectReply {
@@ -46,13 +78,20 @@ interface LocalConfigReply {
 const toLocalConfigs = (list: LocalConfigReply[]) =>
   list.map((c) => ({ ...c, files: c.files.map((f) => ({ path: f.path, bytes: Uint8Array.from(f.bytes) })) }));
 
+/**
+ * 「已暂停」标记（src-tauri/src/outlet.rs 的 detached_marker）：标签要移到别的窗口，session_detach 之后 Rust 经原 Channel
+ * 发的最后一条，之后这条 Channel 不再有东西，排着的推送等别的窗口 session_attach 接走（docs/specs/tab-windows.md）
+ */
+type Detached = { detached: true };
+
 /** 远端输出是原始字节（ArrayBuffer），退出事件是一条 JSON */
 type ShellEvent =
   | ArrayBuffer
   | Uint8Array
   | { exit: number | null; reason: string | null }
   /** 键盘交互认证（二次验证）要问用户，用 ssh_auth_answer 回答（docs/specs/keyboard-interactive.md） */
-  | { kbd: { id: number; request: KeyboardInteractiveRequest } };
+  | { kbd: { id: number; request: KeyboardInteractiveRequest } }
+  | Detached;
 
 /** 原始字节请求（write / 上传的一块）的元数据放在请求头里 */
 const SESSION_HEADER = 'x-session';
@@ -85,17 +124,21 @@ const TRANSFER_PREFIX = `t${Date.now().toString(36)}-`;
 let transferSeq = 0;
 
 /** 已经取消了：和 Rust 那边的报错一样（界面按 signal.aborted 认出是取消，不看文字） */
-function throwIfAborted(signal: AbortSignal | undefined, what: '上传' | '下载'): void {
+function throwIfAborted(signal: AbortSignal | undefined, what: '上传' | '下载' | '复制'): void {
   if (signal?.aborted) throw new Error(`${what}已取消`);
 }
 
 /**
- * 能取消的下载、下载文件夹、打包传输：给 Rust 一个编号，signal 中止时用 sftp_transfer_cancel 取消，
- * Rust 停下并删掉本机写了一半的东西。取消可能比下载请求先到 Rust，那边会记下（和 ssh_connect_cancel 一样）
+ * 能取消的下载、下载文件夹、打包传输、服务器间复制：给 Rust 一个编号，signal 中止时用 sftp_transfer_cancel 取消，
+ * Rust 停下并删掉写了一半的东西。取消可能比请求先到 Rust，那边会记下（和 ssh_connect_cancel 一样）
  */
-async function cancellable<T>(signal: AbortSignal | undefined, run: (transferId: string | null) => Promise<T>): Promise<T> {
+async function cancellable<T>(
+  signal: AbortSignal | undefined,
+  run: (transferId: string | null) => Promise<T>,
+  what: '下载' | '复制' = '下载',
+): Promise<T> {
   if (!signal) return run(null);
-  throwIfAborted(signal, '下载');
+  throwIfAborted(signal, what);
   const transferId = `${TRANSFER_PREFIX}${++transferSeq}`;
   const cancel = () => void invoke('sftp_transfer_cancel', { transferId }).catch(() => {});
   signal.addEventListener('abort', cancel, { once: true });
@@ -125,18 +168,120 @@ function connectError(err: unknown): never {
   rethrow(err);
 }
 
+function isDetached(msg: object): msg is Detached {
+  return 'detached' in msg;
+}
+
+/**
+ * 等原 Channel 上的「已暂停」标记。detach 要等两样：session_detach 的回复和这条标记，两者谁先到没有保证；
+ * 标记之前的推送都已交给界面，之后这条 Channel 再来什么一律丢弃
+ */
+class PauseGate {
+  private paused = false;
+  private wake: (() => void) | null = null;
+
+  get closed(): boolean {
+    return this.paused;
+  }
+
+  /** 收到了标记 */
+  close(): void {
+    this.paused = true;
+    this.wake?.();
+    this.wake = null;
+  }
+
+  /** 发 session_detach 之前调，标记可能比回复先到 */
+  untilClosed(): Promise<void> {
+    if (this.paused) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.wake = resolve;
+    });
+  }
+}
+
+/** 一条 SSH 会话的推送，ssh_connect 和 session_attach 的 Channel 共用 */
+class ShellPipe {
+  readonly gate = new PauseGate();
+  readonly channel = new Channel<ShellEvent>();
+
+  constructor(
+    private readonly handlers: ShellHandlers,
+    private readonly ask?: ConnectOptions['onKeyboardInteractive'],
+  ) {
+    this.channel.onmessage = (msg) => this.receive(msg);
+  }
+
+  private receive(msg: ShellEvent): void {
+    if (this.gate.closed) return;
+    if (msg instanceof ArrayBuffer) this.handlers.onData(new Uint8Array(msg));
+    else if (msg instanceof Uint8Array) this.handlers.onData(msg);
+    else if (isDetached(msg)) this.gate.close();
+    // 接过来的会话（session_attach）已经认证完，不会再问；万一问了，没有回调就当作取消
+    else if ('kbd' in msg) void answerQuestion(msg.kbd.id, msg.kbd.request, this.ask);
+    else this.handlers.onExit(msg.exit, msg.reason ?? null);
+  }
+}
+
+/** 服务器之间复制的界面做好前为 false（见 TauriSession.copyFrom） */
+const CROSS_SERVER_COPY = false;
+
 class TauriSession implements SshSession {
   // 每次 invoke 是一个独立的 fetch，到达顺序没有保证；串成一条链，上一条确认后再发下一条
   private chain: Promise<unknown> = Promise.resolve();
+  /** 已经暂停（标签移去别的窗口）：之后链上的操作不再发，发了 Rust 也当作旧窗口的操作拒掉 */
+  private detached = false;
 
+  /** pipe 为 null：只做文件操作的句柄（fileAccess），收不到推送，不能 detach */
   constructor(
     private readonly id: string,
     readonly hostKeyFingerprint: string | null,
+    private readonly pipe: ShellPipe | null,
   ) {}
 
   /** Rust 那头的会话编号（ssh_connect 回的）。「AI 接入」的文件工具放行时交还给 Rust（AiReply 的 grant.session） */
   get ref(): string {
     return this.id;
+  }
+
+  /**
+   * 暂停推送，标签要移到别的窗口（docs/specs/tab-windows.md）。请求排在链上已有的按键后面发：先敲的字先送到服务器。
+   * session_detach 的回复和原 Channel 上的「已暂停」标记都到了才兑现，这时标记之前的输出都已交给 onData
+   */
+  async detach(): Promise<void> {
+    const pipe = this.pipe;
+    if (!pipe) throw new Error('当前平台不支持移动会话');
+    const paused = pipe.gate.untilClosed();
+    const request = this.chain.then(() => invoke('session_detach', { id: this.id }));
+    this.chain = request.catch(() => {});
+    await request.catch(rethrow);
+    this.detached = true;
+    await paused;
+  }
+
+  /**
+   * 服务器之间复制（SshSession.copyFrom）。传输列表里的方向、同名提示这些界面的设计稿还没定（docs/specs/tab-windows.md
+   * 「在两台服务器之间复制文件」），先不给这个能力：文件区不会出现跨服务器粘贴，和以前一样。界面做好后把 CROSS_SERVER_COPY 改成 true
+   */
+  readonly copyFrom = CROSS_SERVER_COPY ? this.copyBetween.bind(this) : undefined;
+
+  /** 从另一条会话（source 是它的 ref）复制一项到本会话，两台服务器之间直接传（commands.rs 的 sftp_copy_between） */
+  private copyBetween(
+    source: string,
+    from: string,
+    to: string,
+    isDir: boolean,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const progress = new Channel<TransferProgress>();
+    progress.onmessage = (p) => onProgress?.(p);
+    return cancellable(
+      signal,
+      (transferId) =>
+        call('sftp_copy_between', { src: source, dst: this.id, from, to, isDir, transferId, onProgress: progress }),
+      '复制',
+    );
   }
 
   write(data: Uint8Array): void {
@@ -283,9 +428,11 @@ class TauriSession implements SshSession {
   }
 
   private enqueue(op: () => Promise<unknown>): void {
-    this.chain = this.chain.then(op).catch((err: unknown) => {
-      console.error(`[ssh ${this.id}]`, err);
-    });
+    this.chain = this.chain
+      .then(() => (this.detached ? undefined : op()))
+      .catch((err: unknown) => {
+        console.error(`[ssh ${this.id}]`, err);
+      });
   }
 }
 
@@ -303,7 +450,7 @@ const secrets: SecretStore = {
  * `tauri dev` 走 vite 开发服务器，DEV 一定为 true；scripts/mac-preview.sh 用的 `tauri build --debug`
  * 由 Tauri CLI 设 TAURI_ENV_DEBUG=true（正式的 `tauri build` 不设），要经 vite.config.ts 的 envPrefix 才进得来
  */
-const DEBUG_BUILD = import.meta.env.DEV || import.meta.env.TAURI_ENV_DEBUG === 'true';
+export const DEBUG_BUILD = import.meta.env.DEV || import.meta.env.TAURI_ENV_DEBUG === 'true';
 
 /**
  * 云同步的加解密，见 src-tauri/src/sync.rs。保险箱钥匙、同步密码派生出的包裹钥匙、机密原文都留在 Rust 里，
@@ -400,29 +547,524 @@ const aiChannel: AiChannelPlatform = {
   focusMain: () => void invoke('main_window_focus').catch(() => {}),
 };
 
-export const tauriBackend: SshBackend = {
-  async connect(options: ConnectOptions, handlers) {
-    const { signal, onKeyboardInteractive, ...opts } = options;
-    const onEvent = new Channel<ShellEvent>();
-    onEvent.onmessage = (msg) => {
-      if (msg instanceof ArrayBuffer) handlers.onData(new Uint8Array(msg));
-      else if (msg instanceof Uint8Array) handlers.onData(msg);
-      else if ('kbd' in msg) void answerQuestion(msg.kbd.id, msg.kbd.request, onKeyboardInteractive);
-      else handlers.onExit(msg.exit, msg.reason ?? null);
-    };
-    const connectId = signal ? `c${++connectSeq}` : null;
-    // 取消可能比连接请求先到 Rust，那边会记下
-    const cancel = () => void invoke('ssh_connect_cancel', { connectId }).catch(() => {});
-    const connecting = invoke<ConnectReply>('ssh_connect', { opts, connectId, onEvent });
+// ---------- 远程桌面（docs/specs/remote-desktop.md），和 src-tauri/src/rdp.rs 对应 ----------
+
+/** rdp_connect 的回复，见 rdp.rs 的 RdpConnectReply（camelCase） */
+interface RdpConnectReply {
+  id: string;
+  fingerprint: string;
+  subject: string;
+  notAfter: string | null;
+  tlsVersion: string;
+  nla: boolean;
+  width: number;
+  height: number;
+}
+
+/** Channel 上的 JSON 推送；服务器给的文字（剪贴板、断开原因）Rust 已清洗、限长 */
+type RdpJsonEvent =
+  | { resized: { width: number; height: number } }
+  | { pointer: { kind: 'default' } | { kind: 'hidden' } | { kind: 'bitmap'; w: number; h: number; hotX: number; hotY: number; rgba: string } }
+  | { clipboard: string }
+  | { typeTextError: 'tooLong' | 'empty' }
+  | { exit: { kind: RdpExit['kind']; message: string | null } };
+
+/** 画面和声音是原始字节（ArrayBuffer），按首字节区分；其余是一条 JSON；暂停时最后一条是「已暂停」标记 */
+type RdpEvent = ArrayBuffer | Uint8Array | RdpJsonEvent | Detached;
+
+/** 原始字节推送的首字节：1 画面 `[1][x][y][w][h][RGBA…]`（坐标、宽高都是 u16 小端）；2 声音 `[2][采样率 u32 小端][声道数 u8][PCM i16 小端…]` */
+const RDP_FRAME = 1;
+const RDP_AUDIO = 2;
+const RDP_FRAME_HEADER = 9;
+const RDP_AUDIO_HEADER = 6;
+const RDP_EXIT_KINDS: readonly RdpExit['kind'][] = ['closed', 'network', 'server', 'auth', 'protocol'];
+
+/** 连接编号带上页面加载的时刻：开发时页面重新加载，序号从头数，不会和 Rust 那边还没结束的旧连接撞上 */
+const RDP_CONNECT_PREFIX = `r${Date.now().toString(36)}-`;
+let rdpConnectSeq = 0;
+
+/** rdp_connect 的错误按 kind 分：cert 证书没通过、auth 用户名或密码不对、message 其他（见 rdp.rs 的 RdpConnectError） */
+function rdpConnectError(err: unknown): never {
+  if (err && typeof err === 'object' && 'kind' in err) {
+    const e = err as { kind: string; message?: unknown } & Partial<Record<keyof RdpCertProblem, unknown>>;
+    if (e.kind === 'cert' && (e.check === 'unknown' || e.check === 'changed') && typeof e.fingerprint === 'string') {
+      throw new RdpCertError({
+        check: e.check,
+        fingerprint: e.fingerprint,
+        subject: typeof e.subject === 'string' ? e.subject : '',
+        notAfter: typeof e.notAfter === 'string' ? e.notAfter : null,
+        recordedNotAfter: typeof e.recordedNotAfter === 'string' ? e.recordedNotAfter : null,
+      });
+    }
+    if (e.kind === 'auth') throw new RdpAuthError();
+    if (typeof e.message === 'string') throw new Error(e.message);
+  }
+  rethrow(err);
+}
+
+/** 字节视图换成独占 ArrayBuffer 的（Channel 给的本来就是，Uint8Array 的情况兜底） */
+function ownBytes(msg: ArrayBuffer | Uint8Array): Uint8Array<ArrayBuffer> {
+  if (msg instanceof ArrayBuffer) return new Uint8Array(msg);
+  return msg.buffer instanceof ArrayBuffer ? new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength) : msg.slice();
+}
+
+function base64Pixels(b64: string): Uint8ClampedArray<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8ClampedArray(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** 一条原始字节推送：画面或声音。长度不对的画面丢掉，但照样回执，免得 Rust 那边一直以为界面没画完 */
+function rdpRaw(msg: ArrayBuffer | Uint8Array, handlers: RdpHandlers, ack: (bytes: number) => void): void {
+  const bytes = ownBytes(msg);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes[0] === RDP_FRAME && bytes.length >= RDP_FRAME_HEADER) {
+    const [x, y, w, h] = [1, 3, 5, 7].map((at) => view.getUint16(at, true)) as [number, number, number, number];
+    const size = bytes.length - RDP_FRAME_HEADER;
+    if (size !== w * h * 4) return ack(size);
+    handlers.onFrame(x, y, w, h, new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + RDP_FRAME_HEADER, size));
+  } else if (bytes[0] === RDP_AUDIO && bytes.length >= RDP_AUDIO_HEADER) {
+    const rate = view.getUint32(1, true);
+    const channels = bytes[5] ?? 0;
+    const samples = (bytes.length - RDP_AUDIO_HEADER) >> 1;
+    if (!rate || !channels || !samples) return;
+    // Int16Array 要按 2 字节对齐，对不齐时复制一份；PCM 是小端，和能跑本应用的平台一致
+    const start = bytes.byteOffset + RDP_AUDIO_HEADER;
+    const pcm =
+      start % 2 === 0
+        ? new Int16Array(bytes.buffer, start, samples)
+        : new Int16Array(bytes.slice(RDP_AUDIO_HEADER, RDP_AUDIO_HEADER + samples * 2).buffer);
+    handlers.onAudio(pcm, rate, channels);
+  }
+}
+
+function rdpJson(msg: RdpJsonEvent, handlers: RdpHandlers): void {
+  if ('resized' in msg) handlers.onResized(msg.resized.width, msg.resized.height);
+  else if ('pointer' in msg) {
+    const p = msg.pointer;
+    const pointer: RdpPointer =
+      p.kind === 'bitmap'
+        ? { kind: 'bitmap', w: p.w, h: p.h, hotX: p.hotX, hotY: p.hotY, rgba: base64Pixels(p.rgba) }
+        : { kind: p.kind === 'hidden' ? 'hidden' : 'default' };
+    handlers.onPointer(pointer);
+  } else if ('clipboard' in msg) {
+    if (typeof msg.clipboard === 'string') handlers.onClipboard(msg.clipboard);
+  } else if ('typeTextError' in msg) {
+    handlers.onTypeTextError(msg.typeTextError === 'empty' ? 'empty' : 'tooLong');
+  } else if ('exit' in msg) {
+    const kind = RDP_EXIT_KINDS.includes(msg.exit.kind) ? msg.exit.kind : 'protocol';
+    handlers.onExit({ kind, message: typeof msg.exit.message === 'string' ? msg.exit.message : null });
+  }
+}
+
+/** 连续的鼠标移动只留最后一个（移动不带按键状态，丢掉中间的不影响点击和拖动） */
+function pushInput(batch: RdpInputEvent[], event: RdpInputEvent): void {
+  if (event.t === 'move' && batch[batch.length - 1]?.t === 'move') batch[batch.length - 1] = event;
+  else batch.push(event);
+}
+
+/**
+ * 一条远程桌面会话的推送，rdp_connect 和 session_attach 的 Channel 共用。会话对象建好（bind）之前到的先攒着
+ * （Rust 连上、接上以后马上开始推画面），bind 后的下一轮事件循环再送，界面那时已经拿到 session
+ */
+class RdpPipe {
+  readonly gate = new PauseGate();
+  readonly channel = new Channel<RdpEvent>();
+  private early: RdpEvent[] | null = [];
+  private session: TauriRdpSession | null = null;
+
+  constructor(private readonly handlers: RdpHandlers) {
+    this.channel.onmessage = (msg) => (this.early ? this.early.push(msg) : this.dispatch(msg));
+  }
+
+  bind(session: TauriRdpSession): void {
+    this.session = session;
+    setTimeout(() => {
+      const queued = this.early ?? [];
+      this.early = null;
+      for (const msg of queued) this.dispatch(msg);
+    }, 0);
+  }
+
+  private dispatch(msg: RdpEvent): void {
+    if (this.gate.closed) return;
+    if (msg instanceof ArrayBuffer || msg instanceof Uint8Array) {
+      rdpRaw(msg, this.handlers, (bytes) => this.session?.ack(bytes));
+    } else if (msg && typeof msg === 'object') {
+      if (isDetached(msg)) return this.gate.close();
+      if ('exit' in msg) this.session?.markEnded();
+      rdpJson(msg, this.handlers);
+    }
+  }
+}
+
+class TauriRdpSession implements RdpSession {
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly notAfter: string | null;
+  readonly tlsVersion: string;
+  readonly nla: boolean;
+  readonly width: number;
+  readonly height: number;
+  // 每次 invoke 是一个独立的 fetch，到达顺序没有保证；串成一条链，上一条确认后再发下一条（同 TauriSession）
+  private chain: Promise<unknown> = Promise.resolve();
+  /** 链上最后一个还没发出的输入批次：这期间来的输入并进去，一次发出，鼠标移动多时不至于越排越长 */
+  private batch: RdpInputEvent[] | null = null;
+  private ended = false;
+  private closing = false;
+  /** 已经暂停（标签移去别的窗口）：之后链上的操作不再发（同 TauriSession） */
+  private detached = false;
+
+  constructor(
+    private readonly id: string,
+    facts: RdpFacts,
+    private readonly pipe: RdpPipe,
+  ) {
+    this.fingerprint = facts.fingerprint;
+    this.subject = facts.subject;
+    this.notAfter = facts.notAfter ?? null;
+    this.tlsVersion = facts.tlsVersion;
+    this.nla = facts.nla;
+    this.width = facts.width;
+    this.height = facts.height;
+  }
+
+  /** Rust 那头的会话编号，别的窗口用 rdp.adopt 接上时用 */
+  get ref(): string {
+    return this.id;
+  }
+
+  /**
+   * 暂停推送，标签要移到别的窗口（同 TauriSession.detach）。请求排在链上已有的输入后面发：界面先发的「松开所有按键」先送到，
+   * 之后来的输入不再并进那一批，免得松开以后又按下。暂停期间 Rust 丢掉画面和声音，接上时补一整幅
+   */
+  async detach(): Promise<void> {
+    const paused = this.pipe.gate.untilClosed();
+    this.batch = null;
+    const request = this.chain.then(() => invoke('session_detach', { id: this.id }));
+    this.chain = request.catch(() => {});
+    await request.catch(rethrow);
+    this.detached = true;
+    await paused;
+  }
+
+  input(events: RdpInputEvent[]): void {
+    if (this.ended || events.length === 0) return;
+    if (this.batch) {
+      for (const e of events) pushInput(this.batch, e);
+      return;
+    }
+    const batch: RdpInputEvent[] = [];
+    for (const e of events) pushInput(batch, e);
+    this.enqueue(() => {
+      if (this.batch === batch) this.batch = null;
+      return invoke('rdp_input', { id: this.id, events: batch });
+    });
+    if (!this.detached) this.batch = batch;
+  }
+
+  typeText(text: string): void {
+    this.enqueue(() => invoke('rdp_type_text', { id: this.id, text }));
+  }
+
+  resize(width: number, height: number, scale: number): void {
+    this.enqueue(() => invoke('rdp_resize', { id: this.id, width, height, scale }));
+  }
+
+  setClipboard(text: string): void {
+    this.enqueue(() => invoke('rdp_clipboard', { id: this.id, text }));
+  }
+
+  // 回执不进 chain：画面积压时 Rust 那边可能正等着回执，排在输入后面会互等（同 TauriSession.ack）
+  ack(bytes: number): void {
+    if (!this.ended) invoke('rdp_ack', { id: this.id, bytes }).catch(() => {});
+  }
+
+  // 已经收到 exit 的也照样发一次，Rust 那边万一还留着这条会话就清掉；会话已经不在时的报错不用管。
+  // 已经移去别的窗口的不发：连接归那个窗口了（Rust 也会拒掉）
+  close(): void {
+    if (this.closing) return;
+    this.closing = true;
+    this.ended = true;
+    this.batch = null;
+    this.chain = this.chain
+      .then(() => (this.detached ? undefined : invoke('rdp_close', { id: this.id })))
+      .catch(() => {});
+  }
+
+  /** 连接已经结束（收到 exit）：之后的调用不再发给 Rust，免得控制台里一串「会话不存在」 */
+  markEnded(): void {
+    this.ended = true;
+  }
+
+  // 只打印报错，不打印参数：输入、剪贴板都是用户的数据
+  private enqueue(op: () => Promise<unknown>): void {
+    if (this.ended || this.detached) return;
+    this.batch = null;
+    this.chain = this.chain
+      .then(() => (this.detached ? undefined : op()))
+      .catch((err: unknown) => {
+        console.error(`[rdp ${this.id}]`, err);
+      });
+  }
+}
+
+const rdp: RdpPlatform = {
+  async connect(options: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession> {
+    const { signal, domain, trustOnce, ...rest } = options;
+    // 密码只在这份参数里，不打印
+    const opts = { ...rest, domain: domain || null, trustOnce: trustOnce || null };
+    // connect 兑现之前到的推送先攒着，兑现后的下一轮事件循环再送（RdpPipe）
+    const pipe = new RdpPipe(handlers);
+
+    const connectId = signal ? `${RDP_CONNECT_PREFIX}${++rdpConnectSeq}` : null;
+    // 取消可能比连接请求先到 Rust，那边会记下（同 ssh_connect_cancel）
+    const cancel = () => void invoke('rdp_connect_cancel', { connectId }).catch(() => {});
+    const connecting = invoke<RdpConnectReply>('rdp_connect', { opts, connectId, onEvent: pipe.channel });
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel, { once: true });
     try {
-      const reply = await connecting.catch(connectError);
-      return new TauriSession(reply.id, reply.fingerprint);
+      const reply = await connecting.catch(rdpConnectError);
+      const session = new TauriRdpSession(reply.id, reply, pipe);
+      // 取消晚了一步、连接已经建好：马上断开，不留一个占着 Windows 登录的会话
+      if (signal?.aborted) {
+        session.close();
+        throw new Error('连接已取消');
+      }
+      pipe.bind(session);
+      return session;
     } finally {
       signal?.removeEventListener('abort', cancel);
     }
   },
+  /**
+   * 接上别的窗口暂停过的会话（docs/specs/tab-windows.md）：Rust 先推当前大小，再推一整幅画面，然后照常推。
+   * 证书信息、分辨率由搬出的窗口带过来。接上之前到的推送同 connect 先攒着
+   */
+  async adopt(ref: string, facts: RdpFacts, handlers: RdpHandlers): Promise<RdpSession> {
+    const pipe = new RdpPipe(handlers);
+    await invoke<{ ended: boolean }>('session_attach', { id: ref, onEvent: pipe.channel }).catch(rethrow);
+    const session = new TauriRdpSession(ref, facts, pipe);
+    pipe.bind(session);
+    return session;
+  },
+};
+
+/**
+ * 本机剪贴板由 Rust 直接读写（src-tauri/src/clipboard.rs）：网页的 navigator.clipboard.readText() 在 WKWebView 中
+ * 会先弹「粘贴」按钮，不是用户操作引起的读取可能被拒绝，远程桌面每次回到画面都要读
+ */
+const clipboard: ClipboardPlatform = {
+  readText: () => call<string | null>('clipboard_read_text'),
+  writeText: (text) => call('clipboard_write_text', { text }),
+};
+
+// ---------- 窗口间消息（src-tauri/src/window_msg.rs） ----------
+// Tauri 的事件谁都能发，负载里的「我是谁」可以伪造。主窗口和小窗之间的消息（AI 的工具调用、确认框和答案）、菜单栏单击
+// 改走 Rust：每个窗口把一个 Channel 登记成自己的收件箱，发消息用 window_msg_send，由 Rust 填上调用方窗口的真实标签名。
+// Channel 只能送回登记它的网页，别的网页塞不进来，所以收到的 from 可信
+
+/** 收件箱里的一条（和 window_msg.rs 的 Mail 对应）。msg 的 from 由 Rust 填；gone、return、menu 只有 Rust 发得出 */
+type Mail =
+  | { kind: 'msg'; from: string; message: unknown }
+  /** 小窗没了（发给主窗口） */
+  | { kind: 'gone'; label: string }
+  /** 小窗要把会话放回来（发给主窗口）：from 是 Rust 记的发起窗口，凭 token 另取包（不带包） */
+  | { kind: 'return'; token: string; from: string; slot: number | null }
+  /** 菜单栏单击了我们的某一项（发给在前面的窗口） */
+  | { kind: 'menu'; id: string };
+
+const mailHandlers = new Set<(mail: Mail) => void>();
+/** 本窗口的收件箱登记好了没有；登记失败时清掉，下次用到再登记 */
+let inboxReady: Promise<void> | null = null;
+/** 本窗口发出的消息一条接一条发，到对方时保持发送顺序（window-rpc 的 state 要先于随后的调用结果到） */
+let mailChain: Promise<void> = Promise.resolve();
+
+function openInbox(): Promise<void> {
+  if (!inboxReady) {
+    const inbox = new Channel<Mail>();
+    // 一个处理出错不影响其他处理收到这一条（菜单、小窗消息共用这一个收件箱）
+    inbox.onmessage = (mail) => {
+      for (const h of [...mailHandlers]) {
+        try {
+          h(mail);
+        } catch (err) {
+          console.error('[window-msg]', err);
+        }
+      }
+    };
+    const ready = invoke<void>('window_msg_inbox', { inbox }).catch((err: unknown) => {
+      if (inboxReady === ready) inboxReady = null;
+      throw err;
+    });
+    inboxReady = ready;
+  }
+  return inboxReady;
+}
+
+/** 收本窗口收件箱里的每一条。返回取消函数 */
+function onMail(handler: (mail: Mail) => void): () => void {
+  mailHandlers.add(handler);
+  void openInbox().catch(() => {});
+  return () => void mailHandlers.delete(handler);
+}
+
+/**
+ * 发给另一个窗口（只许主窗口和小窗互发，Rust 核对）。先等本窗口的收件箱登记好，对方的回复才有地方收；
+ * 对方不在时 Rust 报错，这里丢掉，和事件没人收一样（window-rpc 靠「收到」回执的时限认出对方没响应）
+ */
+function sendMail(to: string, message: unknown): void {
+  mailChain = mailChain
+    .then(openInbox)
+    .then(() => invoke<void>('window_msg_send', { to, message }))
+    .catch(() => {});
+}
+
+// 主窗口和小窗一启动就登记收件箱：别的窗口可能在本窗口发出第一条消息之前就发来（备用小窗加载完就登记好）
+if (IS_MAIN || getCurrentWebviewWindow().label.startsWith(SESSION_PREFIX)) void openInbox().catch(() => {});
+
+// ---------- 标签移到独立窗口（小窗）、系统菜单栏（docs/specs/tab-windows.md） ----------
+// 和 src-tauri/src/session_windows.rs、menu.rs 对应。包里有连接参数（可能含密码、私钥）：只经 invoke 的请求和回复传，
+// 不放进事件、不打印。窗口间消息经上面的收件箱，内容由 core/window-rpc.ts 定，里面不放连接参数和文件内容
+
+/**
+ * 主窗口这一头。拖出标签、拖回标签栏（beginTearOff、setDropZone、onReturnHover）属于任务 16，Rust 那头还没有，
+ * 先报不支持；界面在任务 16 之前也不会调
+ */
+const sessionWindows: WindowsPlatform = {
+  // Rust 先用藏着的备用小窗（preloadSessionWindow 预先建的），没有再现建
+  open: (pack, opts) =>
+    call<string>('session_window_open', {
+      pack,
+      title: opts.title,
+      background: opts.background ?? null,
+      at: opts.at ?? null,
+    }),
+  // 包交给小窗之后它迟迟没报接上：Rust 删掉没取走的包、按出口定归属，小窗没接上就销毁它（session_windows.rs）
+  reclaim: (label, ref) => call<boolean>('session_window_reclaim', { label, id: ref }),
+  // 小窗要放回：收件箱里只有口令（Rust 发的，from 是 Rust 记的发起窗口，别的网页伪造不了），凭口令取包
+  // （null 表示已经作废，不用答复），接上没有都要答复，小窗在等
+  onReturn: (handler) =>
+    onMail((mail) => {
+      if (mail.kind !== 'return') return;
+      const { token, from, slot } = mail;
+      if (typeof token !== 'string' || typeof from !== 'string' || !from.startsWith(SESSION_PREFIX)) return;
+      void (async () => {
+        const pack = await invoke<string | null>('session_return_take', { token }).catch(() => null);
+        if (pack === null) return;
+        const ok = await Promise.resolve()
+          .then(() => handler(from, pack, typeof slot === 'number' ? slot : null))
+          .catch(() => false);
+        await invoke('session_return_done', { token, ok }).catch(() => {});
+      })();
+    }),
+  onReturnHover: () => () => {},
+  setDropZone: () => {},
+  beginTearOff: () => Promise.reject(new Error('无法拖出标签：当前版本不支持')),
+  stats: () => call<{ windows: number; sessions: number }>('session_stats'),
+  focus: (label) => void invoke('session_window_focus', { label }).catch(() => {}),
+  post: (label, message) => {
+    if (label.startsWith(SESSION_PREFIX)) sendMail(label, message);
+  },
+  // from 是 Rust 填的真实发送方，只收小窗的。{ type: 'gone' } 只认 Rust 发的那种：小窗自己发的同样内容丢掉，
+  // 免得一个小窗让主窗口以为它（或别的）没了
+  listen: (handler) =>
+    onMail((mail) => {
+      if (mail.kind === 'gone') {
+        if (typeof mail.label === 'string' && mail.label.startsWith(SESSION_PREFIX)) handler(mail.label, { type: 'gone' });
+        return;
+      }
+      if (mail.kind !== 'msg' || typeof mail.from !== 'string' || !mail.from.startsWith(SESSION_PREFIX)) return;
+      const m = mail.message;
+      if (typeof m === 'object' && m !== null && (m as { type?: unknown }).type === 'gone') return;
+      handler(mail.from, m);
+    }),
+};
+
+/**
+ * 系统菜单栏：各窗口报自己的状态，哪个窗口在前面菜单栏就用哪个的；单击我们的项时 Rust 只往在前面的窗口的收件箱送
+ * { kind: 'menu', id }（不用事件，网页伪造不了）。退出、更新日志、报告问题由 Rust 自己办，不发过来（src-tauri/src/menu.rs）
+ */
+const menu: MenuPlatform = {
+  setState: (patch) => void invoke('menu_state', { patch }).catch(() => {}),
+  onAction: (handler) =>
+    onMail((mail) => {
+      if (mail.kind === 'menu' && typeof mail.id === 'string') handler(mail.id);
+    }),
+};
+
+/**
+ * 全屏状态变了就告诉界面。Tauri 没有专门的全屏事件，窗口大小变了以后查一次；
+ * Mac 进出全屏有动画，大小会连着变好几次，停下 150 毫秒后再查
+ */
+function watchFullscreen(cb: (on: boolean) => void): () => void {
+  const win = getCurrentWindow();
+  let last: boolean | null = null;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  void win
+    .isFullscreen()
+    .then((on) => {
+      if (last === null) last = on;
+    })
+    .catch(() => {});
+  const check = () =>
+    void win
+      .isFullscreen()
+      .then((on) => {
+        if (stopped || on === last) return;
+        last = on;
+        cb(on);
+      })
+      .catch(() => {});
+  const off = win.onResized(() => {
+    clearTimeout(timer);
+    timer = setTimeout(check, 150);
+  });
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    void off.then((f) => f());
+  };
+}
+
+export const tauriBackend: SshBackend = {
+  rdp,
+  // 当前窗口全屏，Mac 上是系统的全屏（独占一个桌面空间）；要 capabilities 里的 core:window:allow-set-fullscreen
+  setFullscreen: (on) => getCurrentWindow().setFullscreen(on).catch(rethrow),
+  isFullscreen: () => getCurrentWindow().isFullscreen().catch(rethrow),
+  onFullscreenChange: watchFullscreen,
+  clipboard,
+  async connect(options: ConnectOptions, handlers) {
+    const { signal, onKeyboardInteractive, ...opts } = options;
+    const pipe = new ShellPipe(handlers, onKeyboardInteractive);
+    const connectId = signal ? `c${++connectSeq}` : null;
+    // 取消可能比连接请求先到 Rust，那边会记下
+    const cancel = () => void invoke('ssh_connect_cancel', { connectId }).catch(() => {});
+    const connecting = invoke<ConnectReply>('ssh_connect', { opts, connectId, onEvent: pipe.channel });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const reply = await connecting.catch(connectError);
+      return new TauriSession(reply.id, reply.fingerprint, pipe);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
+  // 接上别的窗口暂停过的会话（docs/specs/tab-windows.md）：排着的输出按序补过来，补发可能比这次 invoke 的回复先到；
+  // 暂停期间连接已经结束的（回复里 ended 为 true），退出也在补发里，界面照常收到 onExit
+  async adopt(ref, facts, handlers) {
+    const pipe = new ShellPipe(handlers);
+    await invoke<{ ended: boolean }>('session_attach', { id: ref, onEvent: pipe.channel }).catch(rethrow);
+    return new TauriSession(ref, facts.hostKeyFingerprint, pipe);
+  },
+  // SFTP 命令本来就不分窗口（commands.rs 不核对窗口），会话在小窗里时主窗口的编辑器拿它读写文件
+  fileAccess: (ref) => new TauriSession(ref, null, null),
+  // 小窗（主窗口这一头）只在主窗口里有；系统菜单栏只有 Mac 有（lib.rs 只在 Mac 上挂菜单），
+  // 别的平台的同一套项放进界面自己的「≡」菜单（docs/specs/tab-windows.md「菜单栏」）
+  ...(IS_MAIN ? { windows: sessionWindows } : {}),
+  ...(isMac ? { menu } : {}),
   secrets,
   sync,
   backup,
@@ -468,22 +1110,19 @@ export const tauriBackend: SshBackend = {
   },
 };
 
-// ---------- 独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md）、AI 接入 ----------
-// 和 src-tauri/src/windows.rs 对应。几个窗口加载同一个页面，按窗口标签决定显示哪个界面
+// ---------- 独立窗口：编辑器（docs/specs/remote-edit.md）、连接管理器（docs/specs/manager-window.md）、AI 接入、会话小窗 ----------
+// 和 src-tauri/src/windows.rs、session_windows.rs 对应。几个窗口加载同一个页面，按窗口标签决定显示哪个界面
+// （窗口标签名、事件名的常量在文件开头）
 
-const MAIN_LABEL = 'main';
-const EDITOR_LABEL = 'editor';
-const MANAGER_LABEL = 'manager';
-const AI_LABEL = 'ai';
-const EDITOR_MSG = 'editor-msg';
-const MANAGER_MSG = 'manager-msg';
-const AI_MSG = 'ai-msg';
-const STORE_SYNC = 'store-sync';
-
-export type WindowKind = 'main' | 'editor' | 'manager' | 'ai';
+export type WindowKind = 'main' | 'editor' | 'manager' | 'ai' | 'session' | 'lab' | 'lab-probe';
 
 export function windowKind(): WindowKind {
   const label = getCurrentWebviewWindow().label;
+  // 拖动实验的两种窗口只在调试版里有（src-tauri/src/lab.rs，用完删）；正式版里 DEBUG_BUILD 是常量 false，这两行打包时裁掉
+  if (DEBUG_BUILD && label === 'lab') return 'lab';
+  if (DEBUG_BUILD && label.startsWith('lab-probe-')) return 'lab-probe';
+  // 会话小窗（含藏着的备用小窗）：标签名 session-<序号>
+  if (label.startsWith(SESSION_PREFIX)) return 'session';
   return label === EDITOR_LABEL ? 'editor' : label === MANAGER_LABEL ? 'manager' : label === AI_LABEL ? 'ai' : 'main';
 }
 
@@ -526,6 +1165,65 @@ export const aiHost: AiWindowHost = {
   // 真的关掉，下次打开重新建（src-tauri/src/windows.rs）
   close: () => void getCurrentWindow().destroy(),
 };
+
+/** 小窗等「包到了」提醒的监听登记完了没有（onPack 调了以后才有；取包前等它） */
+let packListening: Promise<void> = Promise.resolve();
+
+/**
+ * 会话小窗这一头（docs/specs/tab-windows.md，src-tauri/src/session_windows.rs）。包只经 invoke 的回复拿：
+ * 现建的小窗加载好自己来取；备用小窗、拖出的小窗早就加载好了，等 session-pack 提醒再取。
+ * 拖到主窗口标签栏上松手（onDrop）属于任务 16，Rust 那头还没有，先不响应
+ */
+export const sessionWindowHost: SessionWindowHost = {
+  // 等提醒的监听登记好了再取：登记之前 Rust 存的包，这次取得到；之后存的，提醒收得到
+  take: () =>
+    packListening
+      .then(() => invoke<string | null>('session_window_take'))
+      .catch(() => null),
+  onPack: (handler) => {
+    const off = getCurrentWebviewWindow().listen(SESSION_PACK, () => handler());
+    packListening = off.then(
+      () => undefined,
+      () => undefined,
+    );
+    return () => void off.then((f) => f());
+  },
+  // 主窗口 10 秒没来取包时报「主窗口未响应」；还没答复时 Rust 按 id（后端会话号）查会话实际归谁
+  putBack: (pack, slot, ref) => call<boolean>('session_window_return', { pack, slot, id: ref }),
+  onDrop: () => () => {},
+  // Rust 不拦小窗的关闭（编辑器窗口同样），由这里问完再决定；要 capabilities/session.json 里的 allow-destroy
+  onCloseRequested: (handler) => {
+    const off = getCurrentWindow().onCloseRequested(async (e) => {
+      if (!(await handler())) e.preventDefault();
+    });
+    return () => void off.then((f) => f());
+  },
+  // 不再问：直接销毁。归本窗口的会话由 Rust 随窗口销毁关掉（commands.rs 的 close_owned）
+  close: () => void getCurrentWindow().destroy(),
+  setTitle: (title) => void getCurrentWindow().setTitle(title).catch(() => {}),
+  // 发送方由 Rust 填（本窗口的标签名），不用自己报
+  post: (message) => sendMail(MAIN_LABEL, message),
+  // 只收主窗口发来的（from 由 Rust 填，别的网页冒充不了）
+  listen: (handler) =>
+    onMail((mail) => {
+      if (mail.kind === 'msg' && mail.from === MAIN_LABEL) handler(mail.message);
+    }),
+};
+
+/**
+ * 主窗口启动后调：让 Rust 预先建一个藏着的备用小窗（session_windows.rs 的 session_window_preload），「移到新窗口」时
+ * 直接亮出来，不用等网页加载（现建实测卡约 0.2 秒）。底色用界面当前的，深色模式下不会先白一下；已经有了 Rust 就不建
+ */
+export function preloadSessionWindow(): void {
+  void invoke('session_window_preload', { background: contentColor() ?? null }).catch(() => {});
+}
+
+/** 界面现在的底色（同 packages/ui 的 App.tsx 里的 contentColor：读 .app 上的 --content） */
+function contentColor(): string | undefined {
+  const app = document.querySelector('.app');
+  const value = app ? getComputedStyle(app).getPropertyValue('--content').trim() : '';
+  return /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
+}
 
 /** 一个窗口写了本地数据，发给所有窗口；自己发的不处理（core/storage.ts） */
 export const storageSync: StorageSync = {

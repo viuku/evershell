@@ -193,6 +193,32 @@ export function terminalMenuLabels(mac: boolean = isMac): { copy: string; paste:
     : { copy: 'Ctrl+Shift+C', paste: 'Ctrl+Shift+V', find: shortcutLabel('f', false), clear: shortcutLabel('k', false) };
 }
 
+// 全屏（远程桌面工具栏、标签右键菜单的「全屏」）：Mac 照系统的「进入全屏幕」用 ⌃⌘F，其他系统照浏览器用 F11。
+// 全屏时 Esc 发给 Windows，不拿来退出全屏
+
+/** 按下的是不是全屏的快捷键：Mac ⌃⌘F，其他系统 F11；多按了别的修饰键不算。mac 参数给测试用 */
+export function isFullscreenKey(e: Mods & { key: string; code?: string }, mac: boolean = isMac): boolean {
+  if (mac) {
+    const f = e.code === 'KeyF' || e.key.toLowerCase() === 'f';
+    return f && e.metaKey && e.ctrlKey && !e.altKey && !e.shiftKey;
+  }
+  return e.key === 'F11' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+}
+
+/** 全屏快捷键的写法：⌃⌘F / F11。mac 参数给测试用 */
+export function fullscreenLabel(mac: boolean = isMac): string {
+  return mac ? '⌃⌘F' : 'F11';
+}
+
+/**
+ * 远程桌面连接设置里「键盘」一项的文字。只有 Mac 有 ⌘ 键可以换成 Ctrl 键，其他系统的 Windows 键原样发送，
+ * 没有这一项，返回 null。mac 参数给测试用
+ */
+export function rdpCmdKeyText(mac: boolean = isMac): { label: string; hint: string } | null {
+  if (!mac) return null;
+  return { label: '⌘ 键当作 Ctrl 键', hint: '勾选后 ⌘C、⌘V 对应 Windows 中的复制、粘贴；不勾选时 ⌘ 键用作 Windows 键' };
+}
+
 // 下载完成后在系统的文件管理器里选中这个文件（传输列表里的放大镜按钮）。各系统的文件管理器名字不同
 
 const isWindows = typeof navigator !== 'undefined' && /Win/.test(navigator.platform || navigator.userAgent);

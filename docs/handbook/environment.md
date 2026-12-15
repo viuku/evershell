@@ -36,8 +36,8 @@ Claude App 起的 shell 读 `~/.zshrc` 不读 `~/.zprofile`，而 rustup 把 PAT
 | 脚本 | 干什么 |
 |---|---|
 | `scripts/setup.sh` | 新文件夹初始化：查工具链、装依赖（含中转服务的）、编 WASM 包 |
-| `scripts/check.sh ui\|core\|desktop\|web\|sync\|docs\|deny\|all` | 按改动范围跑检查，选哪档见 [quality.md](quality.md#验证分级)；`deny` 要先装 cargo-deny、要联网，不在 `all` 里 |
-| `scripts/check-guards.sh` | 守则的自动检查（check.sh 会调用） |
+| `scripts/check.sh ui\|core\|desktop\|web\|sync\|docs\|deny\|all` | 按改动范围跑检查，选哪档见 [quality.md](quality.md#验证分级)，每档跑哪几步见脚本开头的注释；`core` 含远程桌面内核 `crates/rdp-core` 的测试、clippy 和 WASM 编译检查，`desktop` 含远程桌面的测试（自己起假服务器，不用 test-sshd）；`deny` 要先装 cargo-deny、要联网，不在 `all` 里 |
+| `scripts/check-guards.sh` | 守则的自动检查（check.sh 会调用）。查 aws-lc 那条要跑 `cargo tree`，所以 `check.sh ui`、`sync` 也会用到 cargo（脚本自己加载 `dev-env.sh`）；查了哪些见 [quality.md](quality.md#守则的自动检查) |
 | `scripts/check-docs.sh` | 规范体系里写的路径、链接、锚点是否对得上（check.sh docs 会调用） |
 | `scripts/check-deny.sh` | 用 cargo-deny 查 Rust 依赖的漏洞公告、协议和来源，`vendor/` 里打过补丁的包也查（check.sh deny 和 CI 会调用；先 `cargo install --locked cargo-deny`），见 [quality.md](quality.md#cargo-deny-报了问题) |
 | `scripts/compat-matrix.sh up\|test\|down\|all` | 兼容性实测：用 Docker 起各版本的 SSH 服务器容器（Docker 可以在别的机器上，设 `DOCKER_HOST`），跑连接、认证、终端、SFTP、监控的测试；`down --images` 连基础镜像一起删。用法和注意事项见 [compatibility.md](compatibility.md#实测矩阵怎么跑) |

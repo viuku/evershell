@@ -26,10 +26,12 @@ import {
   type TransferProgress,
 } from '../types';
 import { FakeShell, fakeShellFlavor } from './fake-shell';
-import { MockFs } from './mock-fs';
-import { basename, joinPath } from '../core/paths';
+import { MockFs, type MockNode } from './mock-fs';
+import { SOURCE_GONE } from '../core/file-drag';
+import { basename, joinPath, parentPath } from '../core/paths';
 import { createMockBackupPlatform } from './mock-backup';
 import { createMockSyncPlatform, createPreviewSyncFetch, type MockVault } from './mock-sync';
+import { createMockRdp, seedMockRdpServers } from './mock-rdp';
 import { browserDownload } from '../core/browser-download';
 import { encodeUtf8 } from '../core/importers/text';
 
@@ -46,9 +48,12 @@ import { encodeUtf8 } from '../core/importers/text';
 // 主机含 otp → 认证通过后要二次验证，验证码 123456（含 otp2 时一次问两项：账号随便填、验证码）；
 // 主机含 keypass 且用私钥登录 → 私钥之后还要密码（密码填 wrong 报密码不对）。
 // 两个可以和 nopass 一起用，比如 nopass-otp.local。
+// 每台服务器（按主机名）一个假文件系统，同一台服务器的各个会话共用；服务器之间直接复制（copyFrom）在两个假文件系统之间拷。
+// 标签移到别的窗口（detach / adopt）在本页内模拟：暂停期间的输出排队，接上时按顺序补上。没有独立窗口、菜单栏、跨窗口拖文件。
 // 导入窗口的一键导入：假装找到了 FinalShell 和 ~/.ssh/config，SecureCRT、PuTTY 没找到。
 // 云同步：内存里的假同步服务器，任何 https 地址都能注册；地址含 invite 要邀请码 evershell、含 closed 关闭注册、
 // 含 offline 连不上；预置账号 demo（同步密码 demo1234）里有数据，用来看登录时的合并。刷新页面后假服务器清空（mock-sync.ts）。
+// 远程桌面：一张假桌面，证书、断网、打字这些约定见 mock-rdp.ts。全屏只记状态、不真的让浏览器全屏（见 createMockFullscreen）。
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -317,8 +322,10 @@ function mockSystemInfo(supported: boolean, hostname: string): SystemInfo {
   };
 }
 
+type TransferWhat = '上传' | '下载' | '复制';
+
 /** 传输被取消时的报错，文字同桌面端（界面按 signal.aborted 认，不看文字） */
-function checkAborted(signal: AbortSignal | undefined, what: '上传' | '下载'): void {
+function checkAborted(signal: AbortSignal | undefined, what: TransferWhat): void {
   if (signal?.aborted) throw new Error(`${what}已取消`);
 }
 
@@ -331,7 +338,7 @@ async function simulateTransfer(
   onProgress?: (p: TransferProgress) => void,
   slow = false,
   signal?: AbortSignal,
-  what: '上传' | '下载' = '下载',
+  what: TransferWhat = '下载',
 ): Promise<void> {
   const size = Math.max(total, 1);
   const durationMs = slow
@@ -386,6 +393,28 @@ function mockDownloadPath(name: string): string {
 /** 假会话的平台编号（SshSession.ref）：每连一次换一个，和桌面端重连后是新的后端会话一样 */
 let mockSessionSeq = 0;
 
+/** 文件夹连同里面的内容复制一份（服务器之间复制用） */
+function cloneTree(node: MockNode): MockNode {
+  if (node.kind !== 'dir') return { ...node };
+  return { ...node, children: new Map([...node.children].map(([name, child]) => [name, cloneTree(child)])) };
+}
+
+/** 把 node 放到 fs 的 path：已存在的文件覆盖，文件夹合并（和 copyFrom 的约定一样） */
+function graft(fs: MockFs, path: string, node: MockNode): void {
+  const parent = fs.dirOf(parentPath(path) ?? '/');
+  const name = basename(path);
+  const old = parent.children.get(name);
+  if (node.kind === 'dir' && old?.kind === 'dir') {
+    for (const [child, sub] of node.children) graft(fs, joinPath(path, child), sub);
+  } else {
+    parent.children.set(name, cloneTree(node));
+  }
+  parent.mtime = Math.floor(Date.now() / 1000);
+}
+
+/** detach 期间排着的推送，adopt 时按顺序补上 */
+type Pending = { data: Uint8Array } | { code: number | null; reason: string | null };
+
 class MockSession implements SshSession {
   readonly hostKeyFingerprint: string;
   readonly ref = `mock-${++mockSessionSeq}`;
@@ -395,13 +424,20 @@ class MockSession implements SshSession {
   private readonly home: string;
   /** 正在采样时，立刻采一次 */
   private sampleNow: (() => void) | null = null;
+  /** 推送给谁；detach 之后为 null，推送排进 pending */
+  private handlers: ShellHandlers | null;
+  private pending: Pending[] = [];
 
   constructor(
     private readonly fs: MockFs,
     private readonly opts: ConnectOptions,
     handlers: ShellHandlers,
     hostKey: HostKeyInfo,
+    /** 本页所有还在的假会话，按 ref 找（adopt、copyFrom 用） */
+    private readonly registry: Map<string, MockSession>,
   ) {
+    this.handlers = handlers;
+    registry.set(this.ref, this);
     this.hostKeyFingerprint = hostKey.fingerprint;
     this.home = fs.ensureHome(opts.user);
     // IP 原样显示，域名只取第一段
@@ -411,11 +447,11 @@ class MockSession implements SshSession {
       opts.user,
       hostname,
       this.home,
-      handlers.onData,
+      (data) => this.push({ data }),
       (code) => {
         if (this.closed) return;
         this.closed = true;
-        handlers.onExit(code, null);
+        this.push({ code, reason: null });
       },
       fakeShellFlavor(opts.host),
     );
@@ -426,9 +462,68 @@ class MockSession implements SshSession {
         if (this.closed) return;
         this.closed = true;
         this.shell.close();
-        handlers.onExit(null, '约 1 分钟未收到服务器响应，可能是网络中断或电脑曾进入睡眠');
+        this.push({ code: null, reason: '约 1 分钟未收到服务器响应，可能是网络中断或电脑曾进入睡眠' });
       }, 8000);
     }
+  }
+
+  /** 推送输出或结束通知；暂停（detach）期间排队。结束通知送到后从 registry 拿掉 */
+  private push(item: Pending): void {
+    const h = this.handlers;
+    if (!h) {
+      this.pending.push(item);
+      return;
+    }
+    if ('data' in item) {
+      h.onData(item.data);
+      return;
+    }
+    this.registry.delete(this.ref);
+    this.handlers = null;
+    h.onExit(item.code, item.reason);
+  }
+
+  async detach(): Promise<void> {
+    // 假终端的输出都是同步推的，到这里暂停前的都已交给 onData
+    if (this.handlers) this.handlers = null;
+  }
+
+  /** 接上 detach 过的会话（backend.adopt）：排着的推送按顺序补上 */
+  reattach(handlers: ShellHandlers): SshSession {
+    if (this.handlers || !this.registry.has(this.ref)) throw new Error('会话不在移动中');
+    this.handlers = handlers;
+    const queued = this.pending;
+    this.pending = [];
+    for (const item of queued) this.push(item);
+    return this;
+  }
+
+  /**
+   * 从别的假会话复制一项过来：两台服务器各自的假文件系统之间拷，已存在的文件覆盖、文件夹合并。
+   * 文件夹和桌面端一样先统计（进度的 total 为 0），传输列表里能看到「正在统计文件夹…」
+   */
+  async copyFrom(
+    source: string,
+    from: string,
+    to: string,
+    isDir: boolean,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.alive();
+    const src = this.registry.get(source);
+    if (!src || src.closed) throw new Error(SOURCE_GONE);
+    const node = src.fs.resolve(from);
+    if (!node) throw new Error(`没有这个文件：${basename(from)}`);
+    if ((node.kind === 'dir') !== isDir) throw new Error(isDir ? `不是目录：${from}` : `是目录：${from}`);
+    if (isDir) {
+      onProgress?.({ done: 0, total: 0 });
+      await this.roundTrip(300);
+      checkAborted(signal, '复制');
+    }
+    await simulateTransfer(src.fs.treeSize(from), onProgress, this.slow || src.slow, signal, '复制');
+    this.alive();
+    graft(this.fs, to, node);
   }
 
   write(data: Uint8Array): void {
@@ -442,6 +537,9 @@ class MockSession implements SshSession {
 
   close(): void {
     this.closed = true;
+    this.handlers = null;
+    this.pending = [];
+    this.registry.delete(this.ref);
     this.shell.close();
   }
 
@@ -723,11 +821,44 @@ function createMockAiChannel(): AiChannelPlatform {
   };
 }
 
+/**
+ * 假的全屏：只记状态、通知界面，界面据此按全屏的样子排版。不调浏览器的全屏：
+ * 浏览器要求用户亲手操作才能进全屏，自动截图时进不去
+ */
+function createMockFullscreen(): Pick<SshBackend, 'setFullscreen' | 'isFullscreen' | 'onFullscreenChange'> {
+  let on = false;
+  const listeners = new Set<(on: boolean) => void>();
+  return {
+    async setFullscreen(next: boolean) {
+      if (next === on) return;
+      on = next;
+      for (const cb of listeners) cb(on);
+    },
+    isFullscreen: async () => on,
+    onFullscreenChange(cb) {
+      listeners.add(cb);
+      return () => void listeners.delete(cb);
+    },
+  };
+}
+
 export function createMockBackend(): SshBackend {
-  const fs = new MockFs();
+  // 每台服务器一个假文件系统（按主机名，不分大小写）
+  const filesystems = new Map<string, MockFs>();
+  const fsOf = (host: string) => {
+    const key = host.toLowerCase();
+    let fs = filesystems.get(key);
+    if (!fs) filesystems.set(key, (fs = new MockFs()));
+    return fs;
+  };
+  const sessions = new Map<string, MockSession>();
   const secrets = new MockSecrets();
+  // 连接清单里预置三台远程桌面（mock-rdp.ts 的 MOCK_RDP_SERVERS）
+  seedMockRdpServers(secrets);
   return {
     secrets,
+    rdp: createMockRdp(),
+    ...createMockFullscreen(),
     aiChannel: createMockAiChannel(),
     sync: createMockSyncPlatform(secrets, { fetch: createPreviewSyncFetch(), deriveDelayMs: 300 }),
     backup: createMockBackupPlatform(secrets),
@@ -766,7 +897,13 @@ export function createMockBackend(): SshBackend {
       }
       if (/otp/i.test(opts.host)) await mockVerify(opts, /otp2/i.test(opts.host));
       if (!opts.user) throw new Error('用户名不能为空');
-      return new MockSession(fs, opts, handlers, hostKey);
+      return new MockSession(fsOf(opts.host), opts, handlers, hostKey, sessions);
+    },
+    async adopt(ref: string, _facts: { hostKeyFingerprint: string | null }, handlers: ShellHandlers): Promise<SshSession> {
+      await delay(30);
+      const session = sessions.get(ref);
+      if (!session) throw new Error('会话不在移动中');
+      return session.reattach(handlers);
     },
   };
 }

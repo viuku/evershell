@@ -2,9 +2,13 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { secretKeys } from '../connect';
 import {
   DEFAULT_ADVANCED,
+  DEFAULT_RDP,
+  HOSTS_VERSION,
   hostsStore,
   isTrashExpired,
   migrateKeepAliveDefault,
+  normalizeHosts,
+  normalizeRdp,
   purgeExpiredTrash,
   serverSecretIds,
   setFolderDeleted,
@@ -259,5 +263,71 @@ describe('migrateKeepAliveDefault', () => {
     hostsStore.set((d) => ({ ...d, servers: [withKeepAlive('d', 30)] }));
     expect(migrateKeepAliveDefault(f)).toBe(0);
     expect(hostsStore.get().servers[0]!.advanced.keepAliveSecs).toBe(30);
+  });
+});
+
+describe('远程桌面设置 normalizeRdp', () => {
+  it('默认值；不是对象时整份用默认值', () => {
+    expect(DEFAULT_RDP).toEqual({ domain: '', size: 'window', width: 1920, height: 1080, clipboard: true, audio: 'local', cmdAsCtrl: true });
+    for (const raw of [undefined, null, 'x', 3, [], true]) expect(normalizeRdp(raw)).toEqual(DEFAULT_RDP);
+    // 返回新对象，改它不会改到默认值
+    expect(normalizeRdp(undefined)).not.toBe(DEFAULT_RDP);
+  });
+
+  it('合法的值原样保留，不认识的字段丢掉', () => {
+    const v = { domain: 'CORP', size: 'fixed', width: 2560, height: 1440, clipboard: false, audio: 'off', cmdAsCtrl: false };
+    expect(normalizeRdp({ ...v, gateway: 'gw.example', password: 'x' })).toEqual(v);
+  });
+
+  it('类型不对的逐项换成默认值', () => {
+    expect(normalizeRdp({ domain: 5, size: 'auto', width: '1920', height: null, clipboard: 'yes', audio: true, cmdAsCtrl: 1 })).toEqual(DEFAULT_RDP);
+    expect(normalizeRdp({ size: 'fixed', audio: 'remote' })).toEqual({ ...DEFAULT_RDP, size: 'fixed' });
+  });
+
+  it('宽高取整并限制在 200～8192；NaN、无穷大用默认值', () => {
+    expect(normalizeRdp({ width: 1366.6, height: 767.4 })).toMatchObject({ width: 1367, height: 767 });
+    expect(normalizeRdp({ width: 50, height: 100000 })).toMatchObject({ width: 200, height: 8192 });
+    expect(normalizeRdp({ width: -1, height: 0 })).toMatchObject({ width: 200, height: 200 });
+    expect(normalizeRdp({ width: NaN, height: Infinity })).toMatchObject({ width: 1920, height: 1080 });
+  });
+
+  it('域去掉控制字符，最长 255 个字符，不从一个字的中间截断', () => {
+    expect(normalizeRdp({ domain: 'CO\u0000R\nP\u007f\u009b\t' }).domain).toBe('CORP');
+    expect(normalizeRdp({ domain: 'a'.repeat(300) }).domain).toBe('a'.repeat(255));
+    expect(Array.from(normalizeRdp({ domain: '𝔸'.repeat(300) }).domain)).toHaveLength(255);
+  });
+});
+
+describe('normalizeHosts：远程桌面连接', () => {
+  const empty: HostsData = { version: 1, folders: [], servers: [] };
+  const load = (servers: unknown[]) => normalizeHosts({ version: 1, folders: [], servers }, empty);
+
+  it('不升连接清单的格式版本', () => {
+    expect(HOSTS_VERSION).toBe(1);
+    expect(load([{ id: 'r', host: 'win', proto: 'rdp' }]).version).toBe(1);
+  });
+
+  it('老格式（没有 rdp 字段）的远程桌面连接补默认值；认证方式固定为密码，端口缺省 3389', () => {
+    const [s] = load([{ id: 'r', host: 'win', proto: 'rdp', auth: 'key' }]).servers;
+    expect(s).toMatchObject({ proto: 'rdp', auth: 'password', port: 3389, rdp: DEFAULT_RDP });
+    // SSH 连接的端口缺省照旧是 22
+    expect(load([{ id: 's', host: 'h' }]).servers[0]!.port).toBe(22);
+  });
+
+  it('远程桌面设置逐项检查；以后版本加的字段原样留着，写回时不丢', () => {
+    const [s] = load([{ id: 'r', host: 'win', proto: 'rdp', port: 13389, rdp: { domain: 'CORP', size: 'fixed', width: 1e6, audio: 7, future: 'x' } }]).servers;
+    expect(s!.port).toBe(13389);
+    expect(s!.rdp).toEqual({ ...DEFAULT_RDP, domain: 'CORP', size: 'fixed', width: 8192, future: 'x' });
+  });
+
+  it('SSH 连接上出现的 rdp 原样保留，不报错；没有就不加', () => {
+    const rdp = { ...DEFAULT_RDP, domain: 'X', width: 'bad' };
+    const d = load([
+      { id: 's', host: 'h', proto: 'ssh', auth: 'key', rdp },
+      { id: 't', host: 'h2', proto: 'ssh' },
+    ]);
+    expect(d.servers[0]).toMatchObject({ proto: 'ssh', auth: 'key', rdp });
+    expect(d.servers[1]!.rdp).toBeUndefined();
+    expect(Object.keys(d.servers[1]!)).not.toContain('rdp');
   });
 });

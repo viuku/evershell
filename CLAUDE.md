@@ -52,7 +52,7 @@ FinalShell 风格的 SSH 客户端：终端、文件管理、服务器监控在�
 |---|---|---|
 | `packages/ui` 的组件、样式 | `scripts/check.sh ui`，再在网页版 `?mock` 里深色、浅色各看一遍（[quality.md A](docs/handbook/quality.md#a-网页版-mock界面改动的主力)） | 检查 3 秒 |
 | `packages/ui/src/core` 的逻辑、导入导出 | `scripts/check.sh ui`（有单元测试）；影响到界面再看 `?mock` | 3 秒 |
-| 内核 `crates/ssh-core`、`crates/vault` | `scripts/test-sshd.sh start`，再 `scripts/check.sh core desktop`（桌面端测试走的是真实连接路径）；改了连接、终端、SFTP、监控、计时、后台任务这类运行时行为，再加 `web` | 增量 1 分钟 |
+| 内核 `crates/ssh-core`、`crates/vault`、`crates/rdp-core` | `scripts/test-sshd.sh start`，再 `scripts/check.sh core desktop`（桌面端测试走的是真实连接路径）；改了连接、终端、SFTP、监控、计时、后台任务这类运行时行为，再加 `web` | 增量 1 分钟 |
 | 桌面端 Rust `apps/desktop/src-tauri/src` | `scripts/test-sshd.sh start`，再 `scripts/check.sh desktop` | 增量 30 秒 |
 | 窗口外观、`tauri*.conf.json`、`capabilities/` | `scripts/mac-preview.sh` 截图看（[quality.md B](docs/handbook/quality.md#b-原生窗口只截图不操作)）；交互请所有者试 | 20 秒 |
 | 网页端 `apps/web`、`crates/ssh-wasm`、`services/relay-*` | `scripts/test-sshd.sh start`，再 `scripts/check.sh web` | 20 秒 |

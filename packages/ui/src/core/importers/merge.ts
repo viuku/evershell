@@ -1,4 +1,4 @@
-import { DEFAULT_ADVANCED, type FolderRecord, type HostsData, type ServerRecord } from '../hosts-store';
+import { DEFAULT_ADVANCED, DEFAULT_RDP, type FolderRecord, type HostsData, type RdpOptions, type ServerRecord } from '../hosts-store';
 import { newId } from '../storage';
 import type { ImportedServer, ImportResult } from './types';
 
@@ -92,6 +92,15 @@ export function findDuplicates(data: HostsData, result: ImportResult, target: Im
   return out;
 }
 
+/**
+ * 导入后的远程桌面设置：导入的有就用导入的；没有时远程桌面连接沿用被覆盖记录原来的，再没有用默认值。
+ * 两边都没有的 SSH 连接不加这一项
+ */
+function importedRdp(s: ImportedServer, existing: RdpOptions | undefined): { rdp?: RdpOptions } {
+  const rdp = s.rdp ?? existing ?? (s.proto === 'rdp' ? { ...DEFAULT_RDP } : undefined);
+  return rdp ? { rdp } : {};
+}
+
 function toRecord(s: ImportedServer, parentId: string | null, now: number): ServerRecord {
   return {
     id: newId('srv'),
@@ -107,6 +116,7 @@ function toRecord(s: ImportedServer, parentId: string | null, now: number): Serv
     keyLabel: s.keyLabel,
     advanced: { ...DEFAULT_ADVANCED, ...(s.advanced ?? {}) },
     forwards: s.forwards ?? [],
+    ...importedRdp(s, undefined),
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
@@ -161,6 +171,7 @@ export function mergeImport(data: HostsData, result: ImportResult, opts: MergeOp
         keyLabel: s.keyLabel ?? dup.keyLabel,
         advanced: { ...dup.advanced, ...(s.advanced ?? {}) },
         forwards: s.forwards && s.forwards.length > 0 ? s.forwards : dup.forwards,
+        ...importedRdp(s, dup.rdp),
         updatedAt: now,
       };
       if (s.password !== null) passwords.push({ serverId: dup.id, password: s.password });

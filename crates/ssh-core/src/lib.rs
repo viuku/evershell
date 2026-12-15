@@ -13,6 +13,7 @@ pub mod keys;
 pub mod known_hosts;
 pub mod monitor;
 mod net;
+pub mod relay;
 pub mod remote_cmd;
 pub mod sftp;
 mod server_id;
@@ -780,6 +781,20 @@ pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(fut: F) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn spawn<F: Future<Output = ()> + 'static>(fut: F) {
     wasm_bindgen_futures::spawn_local(fut);
+}
+
+/// 在 Drop 里起收尾任务（删服务器上的临时文件这类）用。原生平台上当前线程不在 tokio 运行时里时
+/// （程序正在退出）不起：没有运行时时 tokio 起任务会 panic，Drop 里 panic 会让整个程序中止
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spawn_cleanup<F: Future<Output = ()> + Send + 'static>(fut: F) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn(fut));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn spawn_cleanup<F: Future<Output = ()> + 'static>(fut: F) {
+    spawn(fut);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

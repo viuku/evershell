@@ -349,6 +349,24 @@ export interface SshSession {
    * 打包时进度的 total 为 0。signal 中止时停下，删掉两头的临时包（服务器上还在打包的，打完再删）。网页端没有这项
    */
   packDownload?(dir: string, names: string[], onProgress?: (p: TransferProgress) => void, signal?: AbortSignal): Promise<string[]>;
+  /**
+   * 暂停推送：标签要移到别的窗口（docs/specs/tab-windows.md）。兑现时，暂停前的输出都已交给 onData；
+   * 之后本对象不再收到任何回调。连接不断，由别的窗口用 SshBackend.adopt 接上。没有独立窗口的平台不提供
+   */
+  detach?(): Promise<void>;
+  /**
+   * 从另一条会话复制一项到本会话：两台服务器之间直接传，不经本机磁盘。source 是对方会话的 ref，
+   * from 是对方服务器上的路径，to 是本服务器上复制出来的那一项自己的路径；已存在的文件覆盖，文件夹合并。
+   * signal 中止时停下，目标上不留写了一半的文件，同 upload 以失败结束。平台不支持时不提供
+   */
+  copyFrom?(
+    source: string,
+    from: string,
+    to: string,
+    isDir: boolean,
+    onProgress?: (p: TransferProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
 }
 
 /** 密码、私钥这类机密的保存位置。桌面端是加密的保险箱（钥匙在系统钥匙串里），网页端不支持。 */
@@ -500,8 +518,233 @@ export interface PrivateKeyInfo {
   encrypted: boolean;
 }
 
+// ---------- 远程桌面（RDP，docs/specs/remote-desktop.md） ----------
+// 桌面端实现在 apps/desktop/src/tauri-backend.ts（命令和推送格式与 src-tauri/src/rdp.rs 对应），假后端在 mock/mock-rdp.ts
+
+/** 连接参数，和桌面端 rdp.rs 的 RdpConnectOpts 对应 */
+export interface RdpConnectOptions {
+  host: string;
+  port: number;
+  /** Windows 用户名 */
+  user: string;
+  /** 只放在连接参数里交给后端，后端不打印、不写进报错 */
+  password: string;
+  /** 域；空字符串表示不填 */
+  domain: string;
+  /** 请求的远程分辨率（物理像素）。服务器可能调整，实际大小看 RdpSession.width、height 和 onResized */
+  width: number;
+  height: number;
+  /**
+   * 本机屏幕的缩放比例，百分比整数（devicePixelRatio × 100，Mac 的 Retina 屏是 200）。Windows 按它放大文字和界面，
+   * 不然按物理像素要的分辨率下字只有本机的一半大。不在 100～500 之间时后端按 100
+   */
+  scale: number;
+  /** 打开文字剪贴板通道（连接设置「与本机共享文字」） */
+  clipboard: boolean;
+  /** 打开声音通道，声音经 onAudio 交给界面播放 */
+  audio: boolean;
+  /**
+   * 证书记录（known_hosts 文本，和 SSH 的主机密钥在同一份里；远程桌面证书那种行见 core/known-hosts.ts 的 rdpCertLine）。
+   * 服务器证书对不上时 connect 在发送密码之前抛 RdpCertError
+   */
+  knownHosts: string;
+  /** 「仅本次接受」的证书：rdpCertLine 生成的一行，只在这次连接里当作已记录，不保存 */
+  trustOnce?: string;
+  /** 连接还没建好时标签被关掉，界面会 abort 它：后端放弃这次连接（同 ConnectOptions.signal） */
+  signal?: AbortSignal;
+}
+
+/** 远程的鼠标指针。bitmap 是服务器给的指针图形（RGBA，w × h），界面转成本机的 CSS 光标 */
+export type RdpPointer =
+  | { kind: 'default' }
+  | { kind: 'hidden' }
+  | { kind: 'bitmap'; w: number; h: number; hotX: number; hotY: number; rgba: Uint8ClampedArray<ArrayBuffer> };
+
+/** 连接结束 */
+export interface RdpExit {
+  /**
+   * closed：本机调了 close()；network：网络类断开（连接被重置、超时、读写出错），只有这一种自动重连；
+   * server：服务器断开（被别处的登录挤下线、Windows 注销、管理员断开）；auth：认证失败；protocol：协议或内部错误
+   */
+  kind: 'closed' | 'network' | 'server' | 'auth' | 'protocol';
+  /** 原因。服务器给的文字后端已清掉控制字符并限长，界面只当纯文本显示；没有时为 null */
+  message: string | null;
+}
+
+/**
+ * 界面发给远程的输入事件，和 crates/rdp-core 的 InputEvent 对应（JSON 形如 `{"t":"key","code":"KeyA","down":true}`）。
+ * 坐标是远程画面上的像素，界面负责取整、限在画面范围内
+ */
+export type RdpInputEvent =
+  /** 按键按下或松开，code 是 KeyboardEvent.code（按键的物理位置），内核认不出的丢掉 */
+  | { t: 'key'; code: string; down: boolean }
+  /** 鼠标移动，不带按键状态（xrdp 会把带按键状态的移动当成松开） */
+  | { t: 'move'; x: number; y: number }
+  /** 鼠标键：0 左、1 中、2 右（同 MouseEvent.button），3、4 是侧键（后退、前进） */
+  | { t: 'button'; button: 0 | 1 | 2 | 3 | 4; down: boolean; x: number; y: number }
+  /** 滚轮，方向同 WheelEvent（正数向右、向下），单位是 RDP 的滚轮刻度（一格 120），像素、行的换算由界面做 */
+  | { t: 'wheel'; dx: number; dy: number; x: number; y: number }
+  /** 把本机大小写、数字、滚动锁定的状态告诉 Windows（得到焦点时发） */
+  | { t: 'sync'; caps: boolean; num: boolean; scroll: boolean }
+  /** 松开所有按着的键和鼠标键（失去焦点、切标签、窗口失活时发） */
+  | { t: 'releaseAll' };
+
+/**
+ * 远程推给界面的东西。connect 兑现之后才开始调用（桌面端先攒着，兑现后的下一轮事件循环再送），
+ * 界面拿到 RdpSession 以后再处理画面、回执都来得及
+ */
+export interface RdpHandlers {
+  /** 一块画面更新（RGBA，w × h，画到远程画面的 x、y 处）。画完要调 session.ack(rgba.byteLength)，否则后端积压到上限就合并、暂停推送 */
+  onFrame(x: number, y: number, w: number, h: number, rgba: Uint8ClampedArray<ArrayBuffer>): void;
+  /** 远程分辨率变了（resize 之后，或服务器自己改的），之后的画面按新大小 */
+  onResized(width: number, height: number): void;
+  onPointer(pointer: RdpPointer): void;
+  /** Windows 那边复制了文字。后端已限长，界面只当纯文本写进本机剪贴板 */
+  onClipboard(text: string): void;
+  /** 声音：交错存放的 16 位 PCM，rate 是采样率，channels 是声道数 */
+  onAudio(pcm: Int16Array<ArrayBuffer>, rate: number, channels: number): void;
+  /** typeText 没有输入的原因：超过 1000 个字符、或者是空的 */
+  onTypeTextError(kind: 'tooLong' | 'empty'): void;
+  /** 连接结束，只调一次 */
+  onExit(exit: RdpExit): void;
+}
+
+export interface RdpSession {
+  /** 服务器证书的指纹（SHA256: 开头）、证书上的名字（已清洗）、到期日（YYYY-MM-DD，解析不了时为 null） */
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly notAfter: string | null;
+  /** 如 TLS 1.3 */
+  readonly tlsVersion: string;
+  /** 用了网络级别身份验证（NLA） */
+  readonly nla: boolean;
+  /** 连上时的远程分辨率；之后变了经 onResized 通知 */
+  readonly width: number;
+  readonly height: number;
+  /** 同步调用、不等待，实现必须保证按调用顺序发出 */
+  input(events: RdpInputEvent[]): void;
+  /** 以键盘方式输入一段文字（换行按 Enter、制表符按 Tab），超过 1000 个字符或为空时经 onTypeTextError 告知 */
+  typeText(text: string): void;
+  /**
+   * 请求改远程分辨率（「跟随窗口大小」），scale 同 RdpConnectOptions.scale（拖到另一块屏幕时会变）；
+   * 服务器不支持时没有反应，界面退回缩放
+   */
+  resize(width: number, height: number, scale: number): void;
+  /** 本机剪贴板的文字有变化，通知 Windows */
+  setClipboard(text: string): void;
+  /** 回执已经画完的画面字节数（onFrame 的 rgba.byteLength）。不用排队，可以随时调 */
+  ack(bytes: number): void;
+  /** 断开。之后会收到一次 kind 为 closed 的 onExit */
+  close(): void;
+  /**
+   * 暂停推送：标签要移到别的窗口（同 SshSession.detach）。暂停期间画面和声音丢掉，接上时先补一整幅画面。
+   * 没有独立窗口的平台不提供
+   */
+  detach?(): Promise<void>;
+  /** 平台后端里这条会话的编号，别的窗口用 RdpPlatform.adopt 接上时用；没有独立窗口的平台不提供 */
+  readonly ref?: string;
+}
+
+/** 接上一条搬过来的远程桌面会话时，RdpSession 上那几项只读信息（由搬出的窗口带过来） */
+export interface RdpFacts {
+  fingerprint: string;
+  subject: string;
+  notAfter: string | null;
+  tlsVersion: string;
+  nla: boolean;
+  width: number;
+  height: number;
+}
+
+export interface RdpPlatform {
+  /**
+   * 连接：TCP → TLS → 校验证书 → 认证（NLA）。证书没通过抛 RdpCertError，用户名或密码不对抛 RdpAuthError，
+   * 其他失败抛 Error（文案直接给用户看）
+   */
+  connect(opts: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession>;
+  /** 接上一条别的窗口 detach 过的会话（docs/specs/tab-windows.md）。没有独立窗口的平台不提供 */
+  adopt?(ref: string, facts: RdpFacts, handlers: RdpHandlers): Promise<RdpSession>;
+}
+
+/** 远程桌面证书没通过校验的情况，和桌面端 rdp.rs 的 RdpConnectError::Cert 对应 */
+export interface RdpCertProblem {
+  /** unknown：这台（主机和端口）没记过；changed：记过，但证书不一样 */
+  check: 'unknown' | 'changed';
+  /** 服务器这次出示的证书 */
+  fingerprint: string;
+  subject: string;
+  notAfter: string | null;
+  /** changed 时记录里原证书的到期日（YYYY-MM-DD，多行时取最晚的）；没记到期日或 unknown 时为 null */
+  recordedNotAfter: string | null;
+}
+
+const RDP_CERT_MESSAGE: Record<RdpCertProblem['check'], string> = {
+  unknown: '需要确认远程桌面证书',
+  changed: '远程桌面证书已改变，已取消连接',
+};
+
+/** 远程桌面证书没通过校验，连接在发送密码之前就停下了 */
+export class RdpCertError extends Error {
+  readonly check: RdpCertProblem['check'];
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly notAfter: string | null;
+  readonly recordedNotAfter: string | null;
+
+  constructor(problem: RdpCertProblem) {
+    super(RDP_CERT_MESSAGE[problem.check]);
+    this.name = 'RdpCertError';
+    this.check = problem.check;
+    this.fingerprint = problem.fingerprint;
+    this.subject = problem.subject;
+    this.notAfter = problem.notAfter;
+    this.recordedNotAfter = problem.recordedNotAfter;
+  }
+}
+
+/** 远程桌面的用户名或密码不对（NLA 认证没通过） */
+export class RdpAuthError extends Error {
+  constructor() {
+    super('认证失败：用户名或密码不正确');
+    this.name = 'RdpAuthError';
+  }
+}
+
 export interface SshBackend {
   connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession>;
+  /**
+   * 接上一条别的窗口 detach 过的会话（标签移到别的窗口，docs/specs/tab-windows.md）。排着的输出按序补给 handlers，
+   * 补发可能在兑现之前开始。没有独立窗口的平台不提供
+   */
+  adopt?(ref: string, facts: { hostKeyFingerprint: string | null }, handlers: ShellHandlers): Promise<SshSession>;
+  /**
+   * 只按后端会话号做文件操作的句柄：会话在别的窗口里时，主窗口的编辑器用它读写文件。
+   * 只许用文件类方法，不许 write、resize、close、watchMonitor。没有独立窗口的平台不提供
+   */
+  fileAccess?(ref: string): SshSession;
+  /** 独立的会话窗口（小窗），主窗口这一头。只在主窗口提供；网页端没有 */
+  readonly windows?: WindowsPlatform;
+  /** 系统菜单栏。网页端没有 */
+  readonly menu?: MenuPlatform;
+  /** 把文件拖到别的窗口的文件区（服务器之间复制）。网页端没有 */
+  readonly fileDrag?: FileDragPlatform;
+  /**
+   * 远程桌面（docs/specs/remote-desktop.md）。网页端 M3 才有：没有这项时界面不显示远程桌面的入口
+   */
+  readonly rdp?: RdpPlatform;
+  /**
+   * 当前窗口进入或退出全屏（远程桌面用）。桌面端是窗口全屏（Mac 上是系统的全屏，独占一个桌面空间）；
+   * 网页端以后用浏览器全屏。没有这几项的平台不显示全屏入口
+   */
+  setFullscreen?(on: boolean): Promise<void>;
+  isFullscreen?(): Promise<boolean>;
+  /** 当前窗口的全屏状态变了时调，包括用户用系统自己的方式进出全屏。返回取消函数 */
+  onFullscreenChange?(cb: (on: boolean) => void): () => void;
+  /**
+   * 本机剪贴板的文字（远程桌面和 Windows 共享剪贴板用，docs/specs/remote-desktop.md「剪贴板」）。
+   * 桌面端直接读写系统剪贴板，不经网页，不弹网页的「粘贴」按钮。没有这项的平台（网页端）用浏览器接口
+   */
+  readonly clipboard?: ClipboardPlatform;
   readonly secrets: SecretStore;
   /** 云同步要的平台能力（docs/specs/sync.md）。网页端没有：M2 不支持同步 */
   readonly sync?: SyncPlatform;
@@ -565,6 +808,14 @@ export interface SshBackend {
    * 没有这项的平台（网页端）「AI 接入」是主窗口里的弹窗
    */
   aiWindow?: WindowLink;
+}
+
+/** 本机剪贴板（SshBackend.clipboard）。桌面端实现在 apps/desktop/src/tauri-backend.ts，Rust 在 src-tauri/src/clipboard.rs */
+export interface ClipboardPlatform {
+  /** 剪贴板里的文字；没有文字（或超过 8 MiB、系统不允许读取）时为 null。读取失败时 reject */
+  readText(): Promise<string | null>;
+  /** 用这段文字替换剪贴板的内容。写入失败时 reject */
+  writeText(text: string): Promise<void>;
 }
 
 /** AI 发来的一次请求。闸门和业务都在 core/ai-channel.ts，平台只管收发 */
@@ -641,6 +892,127 @@ export interface StorageSync {
   publish(key: string, json: string): void;
   /** 收别的窗口写的；返回取消函数 */
   subscribe(handler: (key: string, json: string) => void): () => void;
+}
+
+// ---------- 标签移到独立窗口（小窗）、系统菜单栏、跨窗口拖文件（docs/specs/tab-windows.md） ----------
+// 会话的界面状态打成「包」（core/session-move.ts 的 encodePack），包里有连接参数，平台只在内存里转交，不进日志、不落盘
+
+export interface SessionWindowOptions {
+  /** 小窗标题，如「web-01（203.0.113.11）」 */
+  title: string;
+  /** 界面现在的底色（#rrggbb），小窗的网页画出来之前先露出这个颜色（同 WindowLink.open） */
+  background?: string;
+  /** 屏幕坐标：小窗标题栏中点放在这里；不给由平台定 */
+  at?: { x: number; y: number };
+}
+
+/** 主窗口标签栏能放下小窗的区域（窗口内坐标），拖回时平台据此判断指针在不在标签栏上 */
+export interface DropZone {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** 各插入位置的 x，从左到右，窗口内坐标；和 core/tab-list.ts 的 dropTargets 一一对应 */
+  slots: number[];
+}
+
+/** 拖出中的小窗：平台自己让它跟着指针走，松手就停 */
+export interface TearOff {
+  /** 小窗的名字，登记进会话总表用 */
+  readonly label: string;
+  /** 松手后：把包交给它 */
+  drop(pack: string): Promise<void>;
+  /** 不拖了：小窗收起来 */
+  cancel(): void;
+}
+
+/** 主窗口这一头：开小窗、接回小窗放回来的会话、和小窗收发消息 */
+export interface WindowsPlatform {
+  /** 开一个小窗并把包交给它，返回小窗的名字 */
+  open(pack: string, opts: SessionWindowOptions): Promise<string>;
+  /**
+   * 交给小窗后它迟迟没报接上（或报了没接上）：收回。ref 是包里的后端会话号（没连着为 null）。
+   * 小窗已经接上了兑现 false（会话留在小窗）；没接上就删掉小窗还没取走的包、关掉小窗，兑现 true，主窗口用自己留着的包原位接回
+   */
+  reclaim(label: string, ref: string | null): Promise<boolean>;
+  /**
+   * 小窗要把会话放回来；handler 兑现 true 表示已经接上（小窗随后关掉），false 表示没接上（会话留在小窗）。
+   * slot 是 DropZone.slots 的下标，null 放最后。返回取消函数
+   */
+  onReturn(handler: (from: string, pack: string, slot: number | null) => Promise<boolean>): () => void;
+  /** 小窗拖到标签栏上方时，指针对着的插入位置；离开时为 null。返回取消函数 */
+  onReturnHover(handler: (slot: number | null) => void): () => void;
+  /** 标签栏的位置变了就报；全屏的远程桌面、有模态窗时给 null（不接受拖回） */
+  setDropZone(zone: DropZone | null): void;
+  /** 开始拖出一个标签：平台亮出一个小窗跟着指针走 */
+  beginTearOff(opts: SessionWindowOptions): Promise<TearOff>;
+  /** 小窗有几个、小窗里连着的会话有几个（关主窗口前的确认用） */
+  stats(): Promise<{ windows: number; sessions: number }>;
+  /** 把某个小窗切到前面（AI 的确认框在小窗里弹时） */
+  focus(label: string): void;
+  /** 给某个小窗发消息（内容由 core/window-rpc.ts 定） */
+  post(label: string, message: unknown): void;
+  /** 收各小窗发来的消息；小窗没了时收到 { type: 'gone' }。返回取消函数 */
+  listen(handler: (label: string, message: unknown) => void): () => void;
+}
+
+/** 小窗这一头（由入口传给 SessionWindowApp） */
+export interface SessionWindowHost {
+  /** 取给本窗口的包，只能取到一次；还没有时为 null（等 onPack） */
+  take(): Promise<string | null>;
+  /** 包到了（拖出时窗口先建、包后给）。返回取消函数 */
+  onPack(handler: () => void): () => void;
+  /**
+   * 把会话放回主窗口；兑现 true 表示主窗口已经接上。slot 同 WindowsPlatform.onReturn；ref 是包里的后端会话号
+   * （没连着为 null），主窗口没答复时平台按它查会话实际归谁，免得两边都接上
+   */
+  putBack(pack: string, slot: number | null, ref: string | null): Promise<boolean>;
+  /** 小窗拖到主窗口标签栏上松了手，slot 是插入位置。返回取消函数 */
+  onDrop(handler: (slot: number) => void): () => void;
+  /** 点了小窗的关闭按钮。handler 返回 false 就不关。返回取消函数 */
+  onCloseRequested(handler: () => Promise<boolean>): () => void;
+  /** 关掉小窗（不再问） */
+  close(): void;
+  setTitle(title: string): void;
+  /** 给主窗口发消息（内容由 core/window-rpc.ts 定） */
+  post(message: unknown): void;
+  /** 收主窗口发来的消息。返回取消函数 */
+  listen(handler: (message: unknown) => void): () => void;
+}
+
+/** 系统菜单栏（桌面端）。各项的 id 和可用状态由 core/app-menu.ts 算 */
+export interface MenuPlatform {
+  /** 报本窗口这些项的状态；哪个窗口在前面，菜单栏就用哪个窗口报的 */
+  setState(patch: Record<string, { enabled?: boolean; checked?: boolean; label?: string }>): void;
+  /** 单击了菜单项（只发给有焦点的窗口）。返回取消函数 */
+  onAction(handler: (id: string) => void): () => void;
+}
+
+/** 跨窗口拖的文件：从哪条会话、哪个目录拖出来的哪几项 */
+export interface FileDragPayload {
+  /** 来源会话的后端编号（SshSession.ref） */
+  ref: string;
+  /** 显示用的连接名 */
+  server: string;
+  /** host:port:user，判断是不是同一台 */
+  hostKey: string;
+  dir: string;
+  entries: FileEntry[];
+}
+
+/** 拖出本窗口的文件：平台自己跟踪指针、认出指针下面的窗口、得知松手 */
+export interface FileDrag {
+  /** 指针回到本窗口、按了 Esc：不放了 */
+  cancel(): void;
+}
+
+export interface FileDragPlatform {
+  /** 指针拖出本窗口时开始。onEnd：在窗口外松了手（dropped 表示有窗口接了） */
+  begin(payload: FileDragPayload, label: string, onEnd: (dropped: boolean) => void): FileDrag;
+  /** 别的窗口拖着文件经过本窗口：x、y 是本窗口内的坐标，label 是指针旁显示的文字；离开时为 null。返回取消函数 */
+  onOver(handler: (over: { x: number; y: number; label: string } | null) => void): () => void;
+  /** 别的窗口拖来的文件在本窗口松了手。返回取消函数 */
+  onDrop(handler: (payload: FileDragPayload, at: { x: number; y: number }) => void): () => void;
 }
 
 /** 编辑窗口这一头，只在有独立编辑窗口的平台上有 */

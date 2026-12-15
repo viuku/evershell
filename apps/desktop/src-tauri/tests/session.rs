@@ -765,3 +765,478 @@ async fn relay_and_app_talk_to_each_other() {
     std::fs::remove_dir_all(&local).unwrap();
     manager.close(&id).unwrap();
 }
+
+// ---------- 标签换窗口：出口、暂停、接上（docs/specs/tab-windows.md，src/outlet.rs） ----------
+
+use evershell_desktop_lib::commands;
+use evershell_desktop_lib::outlet::{self, Body, MoveError, Outlets, Sink};
+
+/// 一个窗口的 Channel：推送进一条通道
+fn window() -> (Sink<Body>, UnboundedReceiver<Body>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        Box::new(move |body| {
+            let _ = tx.send(body);
+        }),
+        rx,
+    )
+}
+
+/// 刷屏、大文件这几条测试一次只跑一条，免得同时跑的、对时间敏感的测试（Ctrl-C 后 1 秒内停）被拖慢
+static HEAVY: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// 照 ssh_connect 的做法连接：推送经出口送到 `owner` 窗口
+async fn connect_in(
+    manager: &SessionManager,
+    outlets: &Outlets<Body>,
+    owner: &str,
+    params: ConnectParams,
+) -> (String, UnboundedReceiver<Body>) {
+    let (sink, rx) = window();
+    let outlet = outlet::ssh_outlet(owner, sink);
+    let id = manager.connect(params, outlet::ssh_events(outlet.clone())).await.unwrap().id;
+    outlets.insert(&id, outlet);
+    (id, rx)
+}
+
+/// 一个窗口里的终端：像界面那样收输出、攒够一批回执一次（packages/ui/src/core/output-ack.ts）
+struct Term {
+    id: String,
+    rx: UnboundedReceiver<Body>,
+    got: Vec<u8>,
+    unacked: usize,
+}
+
+enum Got {
+    Data,
+    Json(serde_json::Value),
+    Idle,
+}
+
+impl Term {
+    fn new(id: &str, rx: UnboundedReceiver<Body>) -> Self {
+        Self { id: id.to_string(), rx, got: Vec::new(), unacked: 0 }
+    }
+
+    /// 收一条，最多等 `wait`
+    async fn step(&mut self, manager: &SessionManager, wait: Duration) -> Got {
+        match tokio::time::timeout(wait, self.rx.recv()).await {
+            Ok(Some(Body::Raw(bytes))) => {
+                self.unacked += bytes.len();
+                self.got.extend_from_slice(&bytes);
+                if self.unacked >= OUTPUT_ACK_BATCH {
+                    let _ = manager.ack(&self.id, self.unacked);
+                    self.unacked = 0;
+                }
+                Got::Data
+            }
+            Ok(Some(Body::Json(text))) => Got::Json(serde_json::from_str(&text).unwrap()),
+            Ok(None) | Err(_) => Got::Idle,
+        }
+    }
+
+    /// 搬走前把攒着不足一批的回执发掉（AckBatcher.flushNow）。这时会话已经不归本窗口，回执照样要算
+    fn flush(&mut self, manager: &SessionManager) {
+        if self.unacked > 0 {
+            manager.ack(&self.id, self.unacked).unwrap();
+            self.unacked = 0;
+        }
+    }
+
+    /// 一直收到暂停标记为止（标记之前的输出照常记下、回执）
+    async fn until_marker(&mut self, manager: &SessionManager) {
+        loop {
+            match self.step(manager, Duration::from_secs(5)).await {
+                Got::Data => {}
+                Got::Json(v) if v == serde_json::json!({ "detached": true }) => return,
+                Got::Json(v) => panic!("标记之前收到别的消息：{v}"),
+                Got::Idle => panic!("没等到暂停标记"),
+            }
+        }
+    }
+
+    /// 一直收，直到这之后的输出里出现 `needle`
+    async fn until_text(&mut self, manager: &SessionManager, needle: &str, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut checked = self.got.len();
+        while Instant::now() < deadline {
+            self.step(manager, Duration::from_millis(200)).await;
+            let from = checked.saturating_sub(needle.len());
+            if self.got[from..].windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                return true;
+            }
+            checked = self.got.len();
+        }
+        false
+    }
+
+    fn tail(&self, n: usize) -> String {
+        String::from_utf8_lossy(&self.got[self.got.len().saturating_sub(n)..]).into_owned()
+    }
+
+    /// 收够 `bytes` 字节新输出，最多等 `limit`
+    async fn receive(&mut self, manager: &SessionManager, bytes: usize, limit: Duration) -> bool {
+        let target = self.got.len() + bytes;
+        let deadline = Instant::now() + limit;
+        while self.got.len() < target && Instant::now() < deadline {
+            self.step(manager, Duration::from_millis(200)).await;
+        }
+        self.got.len() >= target
+    }
+}
+
+/// 审查重点 1：旧窗口在暂停标记之前收到的，接上新窗口收到的，逐字节就是完整的输出。
+/// 暂停时 seq 还远没输出完（甲才回执了 64 KB，没回执的到 256 KB 内核就停读），暂停期间的那段排在 Rust 里
+#[tokio::test(flavor = "multi_thread")]
+async fn detach_attach_keeps_output_in_order() {
+    let _heavy = HEAVY.lock().await;
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut a = Term::new(&id, rx);
+    manager.write(&id, b"seq 1 60000; echo SEQ_$((6*7))_END\r".to_vec()).unwrap();
+
+    assert!(a.receive(&manager, 64 * 1024, Duration::from_secs(10)).await, "甲没收到输出");
+    outlets.detach(&id, "main", outlet::detached_marker(), outlet::DETACH_TIMEOUT, || {}).unwrap();
+    a.until_marker(&manager).await;
+    a.flush(&manager);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(outlets.get(&id).unwrap().queued() > 0, "暂停期间的输出应排着");
+
+    let (sink, rx) = window();
+    assert_eq!(outlets.get(&id).unwrap().attach("session-1", sink), Ok(false));
+    let mut b = Term::new(&id, rx);
+    assert!(b.until_text(&manager, "SEQ_42_END", Duration::from_secs(20)).await, "乙没收完：{}", b.tail(200));
+    assert!(a.rx.try_recv().is_err(), "暂停标记之后旧窗口不该再收到东西");
+
+    let before = String::from_utf8_lossy(&a.got).into_owned();
+    assert!(before.contains("\r\n1000\r\n") && !before.contains("\r\n60000\r\n"), "暂停时 seq 应输出到一半");
+    let joined = String::from_utf8_lossy(&[a.got, b.got].concat()).into_owned();
+    let expected: String = (1..=60000).map(|n| format!("{n}\r\n")).collect();
+    assert!(joined.contains(&expected), "拼起来的输出缺字、重复或乱序");
+    manager.close(&id).unwrap();
+}
+
+/// 审查重点 4：暂停期间 SSH 靠现有的回压限住内存，排着的不再长；接上并回执后接着输出
+#[tokio::test(flavor = "multi_thread")]
+async fn backpressure_holds_while_detached() {
+    let _heavy = HEAVY.lock().await;
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut a = Term::new(&id, rx);
+    manager.write(&id, b"yes\r".to_vec()).unwrap();
+    assert!(a.receive(&manager, 512 * 1024, Duration::from_secs(10)).await, "甲没收到输出");
+
+    outlets.detach(&id, "main", outlet::detached_marker(), outlet::DETACH_TIMEOUT, || {}).unwrap();
+    a.until_marker(&manager).await;
+    a.flush(&manager);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let outlet = outlets.get(&id).unwrap();
+    let first = outlet.queued();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(first > 0, "暂停期间应排着一些输出");
+    assert_eq!(outlet.queued(), first, "没人回执时内核应停读，排着的不再增加");
+
+    let (sink, rx) = window();
+    assert_eq!(outlet.attach("session-1", sink), Ok(false));
+    let mut b = Term::new(&id, rx);
+    assert!(
+        b.receive(&manager, 2 * OUTPUT_HIGH_WATER, Duration::from_secs(10)).await,
+        "接上并回执后应接着输出，只收到 {} 字节",
+        b.got.len()
+    );
+    manager.write(&id, b"\x03".to_vec()).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 审查重点 2：每次搬家，旧窗口把攒着不足一批的回执发掉，回执不核对窗口。连搬 16 次输出照常；
+/// 漏一次少算最多 32 KB，漏多了没回执的字节到 256 KB，终端就永久卡住
+#[tokio::test(flavor = "multi_thread")]
+async fn output_keeps_flowing_after_many_moves() {
+    let _heavy = HEAVY.lock().await;
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut term = Term::new(&id, rx);
+    manager.write(&id, b"yes\r".to_vec()).unwrap();
+    let mut owner = "main".to_string();
+    for round in 0..16 {
+        assert!(term.receive(&manager, 40 * 1024, Duration::from_secs(10)).await, "第 {round} 次搬之前没有输出");
+        outlets.detach(&id, &owner, outlet::detached_marker(), outlet::DETACH_TIMEOUT, || {}).unwrap();
+        term.until_marker(&manager).await;
+        term.flush(&manager);
+        owner = format!("session-{round}");
+        let (sink, rx) = window();
+        outlets.get(&id).unwrap().attach(&owner, sink).unwrap();
+        term = Term { rx, got: std::mem::take(&mut term.got), unacked: 0, id: term.id };
+    }
+    assert!(term.receive(&manager, 1024 * 1024, Duration::from_secs(10)).await, "搬了 16 次以后输出停了");
+    manager.write(&id, b"\x03".to_vec()).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 暂停期间服务器那头退出了：退出排在出口里，接上的新窗口收到，attach 报已结束；送到以后表里清掉
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_while_detached_reaches_new_owner() {
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut a = Term::new(&id, rx);
+    manager.write(&id, b"sleep 0.5; exit 3\r".to_vec()).unwrap();
+    outlets.detach(&id, "main", outlet::detached_marker(), outlet::DETACH_TIMEOUT, || {}).unwrap();
+    a.until_marker(&manager).await;
+    a.flush(&manager);
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while manager.connection(&id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "服务器那头应已退出");
+    let outlet = outlets.get(&id).unwrap();
+    let (sink, rx) = window();
+    assert_eq!(outlet.attach("session-1", sink), Ok(true));
+    let mut b = Term::new(&id, rx);
+    let exit = loop {
+        match b.step(&manager, Duration::from_secs(5)).await {
+            Got::Data => {}
+            Got::Json(v) => break v,
+            Got::Idle => panic!("新窗口没收到退出"),
+        }
+    };
+    assert_eq!(exit, serde_json::json!({ "exit": 3, "reason": null }));
+    assert!(a.rx.try_recv().is_err());
+
+    let (sink, _) = window();
+    outlets.insert("s-other", outlet::ssh_outlet("main", sink));
+    assert_eq!(outlets.get(&id).err(), Some(MoveError::NotFound), "结束且送到了的应在下次登记时清掉");
+}
+
+/// 审查重点 5：暂停超时没人接，关掉会话、从表里删掉；暂停后接上了的，计时到了也不关
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_session_is_closed_after_timeout() {
+    let Some(params) = e2e_params().await else { return };
+    let manager = std::sync::Arc::new(SessionManager::new());
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut a = Term::new(&id, rx);
+    // 同 session_detach 交给计时任务的：关掉这条会话
+    let close = || {
+        let (manager, id) = (manager.clone(), id.clone());
+        move || {
+            let _ = manager.close(&id);
+        }
+    };
+
+    // 搬到一半目标没接，源窗口在原位接回去：计时到了也不关
+    outlets.detach(&id, "main", outlet::detached_marker(), Duration::from_millis(300), close()).unwrap();
+    a.until_marker(&manager).await;
+    a.flush(&manager);
+    let (sink, rx) = window();
+    assert_eq!(outlets.get(&id).unwrap().attach("main", sink), Ok(false));
+    let mut a = Term::new(&id, rx);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    manager.write(&id, b"echo ALIVE_$((1+1))\r".to_vec()).unwrap();
+    assert!(a.until_text(&manager, "ALIVE_2", Duration::from_secs(5)).await, "接回去的会话应还在");
+
+    // 再暂停、没人接：200 毫秒后关掉
+    outlets.detach(&id, "main", outlet::detached_marker(), Duration::from_millis(200), close()).unwrap();
+    let outlet = outlets.get(&id).unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.connection(&id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "暂停超时后会话应被关掉");
+    assert_eq!(outlets.get(&id).err(), Some(MoveError::NotFound));
+    let (sink, _) = window();
+    assert_eq!(outlet.attach("session-1", sink), Err(MoveError::NotFound), "超时以后接不上");
+}
+
+/// 审查重点 3、10：搬走以后旧窗口的写入、关闭不认（命令里先核对归属），新窗口照常；
+/// 文件操作按会话号走、不分窗口：主窗口的编辑器、AI 的文件工具在会话移动中、搬走以后照常能用
+#[tokio::test(flavor = "multi_thread")]
+async fn old_window_is_ignored_and_files_still_work_after_move() {
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut a = Term::new(&id, rx);
+    let (dir, d) = remote_tmp("moved");
+    std::fs::write(dir.join("f.txt"), "移动后也能读").unwrap();
+    let read = async |id: &str| {
+        let sftp = manager.connection(id).unwrap().sftp().await.unwrap();
+        let args = evershell_desktop_lib::ai_files::ReadArgs { path: format!("{d}/f.txt"), offset: 0, max_bytes: 100 };
+        evershell_desktop_lib::ai_files::read_file(&sftp, &args).await.unwrap()
+    };
+
+    outlets.detach(&id, "main", outlet::detached_marker(), outlet::DETACH_TIMEOUT, || {}).unwrap();
+    a.until_marker(&manager).await;
+    assert_eq!(read(&id).await, "移动后也能读", "移动中也能按会话号读写文件");
+    // 移动中：谁的写入、关闭都不认
+    assert_eq!(outlets.as_owner(&id, "main", || manager.close(&id)), Err("会话已移到其他窗口".to_string()));
+
+    let (sink, rx) = window();
+    outlets.get(&id).unwrap().attach("session-1", sink).unwrap();
+    let mut b = Term::new(&id, rx);
+    // 旧窗口晚到的写入、关闭
+    let old_write = outlets.as_owner(&id, "main", || manager.write(&id, b"echo OLD_$((1+1))\r".to_vec()));
+    assert_eq!(old_write, Err("会话已移到其他窗口".to_string()));
+    assert_eq!(outlets.as_owner(&id, "main", || manager.close(&id)), Err("会话已移到其他窗口".to_string()));
+    // 新窗口照常
+    outlets.as_owner(&id, "session-1", || manager.write(&id, b"echo NEW_$((1+1))\r".to_vec())).unwrap();
+    assert!(b.until_text(&manager, "NEW_2", Duration::from_secs(5)).await);
+    assert!(!String::from_utf8_lossy(&b.got).contains("OLD_2"), "旧窗口的写入不该送到服务器");
+    assert_eq!(read(&id).await, "移动后也能读");
+    outlets.as_owner(&id, "session-1", || manager.close(&id)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 评审第 6 条：暂停（session_detach）时由 Rust 停掉监控、详情复位，不靠旧窗口另发的两个请求（它们可能晚于暂停到达、
+/// 被当成旧窗口的操作拒掉）。新窗口接上后开监控，按默认详情采（不顺带取全部进程、连接）
+#[tokio::test(flavor = "multi_thread")]
+async fn detach_stops_monitor_and_resets_detail() {
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let outlets = Outlets::default();
+    let (id, rx) = connect_in(&manager, &outlets, "main", params).await;
+    let mut a = Term::new(&id, rx);
+    manager.set_monitor_detail(&id, MonitorDetail { procs: true, sockets: true }).unwrap();
+    manager.start_monitor(&id, Duration::from_secs(60), |_| {}).await.unwrap();
+    assert_eq!(manager.monitor_status(&id).unwrap(), (true, MonitorDetail { procs: true, sockets: true }));
+
+    commands::detach_session(&manager, &outlets, &id, "main", outlet::DETACH_TIMEOUT, || {}).unwrap();
+    a.until_marker(&manager).await;
+    // 旧窗口晚到的关详情、停监控被拒（不是归属窗口），状态也已经复位
+    let late = outlets.as_owner(&id, "main", || manager.set_monitor_detail(&id, MonitorDetail::default()));
+    assert_eq!(late, Err("会话已移到其他窗口".to_string()));
+    assert_eq!(manager.monitor_status(&id).unwrap(), (false, MonitorDetail::default()));
+
+    // 不归它的会话暂停不了，监控也不动
+    let (sink, _rx) = window();
+    outlets.get(&id).unwrap().attach("session-1", sink).unwrap();
+    manager.set_monitor_detail(&id, MonitorDetail { procs: true, sockets: false }).unwrap();
+    let denied = commands::detach_session(&manager, &outlets, &id, "main", outlet::DETACH_TIMEOUT, || {});
+    assert_eq!(denied, Err(MoveError::NotOwner));
+    assert_eq!(manager.monitor_status(&id).unwrap(), (false, MonitorDetail { procs: true, sockets: false }));
+    // 远程桌面的会话号不在 SessionManager 里：暂停照常，不报错
+    let (sink, _rdp_rx) = window();
+    outlets.insert("r1", outlet::rdp_outlet("main", sink));
+    commands::detach_session(&manager, &outlets, "r1", "main", outlet::DETACH_TIMEOUT, || {}).unwrap();
+    manager.close(&id).unwrap();
+}
+
+/// 两条会话之间复制（服务器到服务器，不落本机磁盘）：文件、文件夹内容一致；源会话不在时报「源服务器的连接已断开」；
+/// 复制 50 MiB 中途取消（同 sftp_transfer_cancel）：报「复制已取消」，目标处不留写了一半的文件
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_between_two_sessions_and_cancel() {
+    let _heavy = HEAVY.lock().await;
+    use evershell_desktop_lib::commands::copy_between;
+    use evershell_desktop_lib::transfer::{CancelToken, Cancels};
+
+    let Some(params) = e2e_params().await else { return };
+    let manager = SessionManager::new();
+    let src = manager.connect(params, |_| {}).await.unwrap().id;
+    let Some(params) = e2e_params().await else { return };
+    let dst = manager.connect(params, |_| {}).await.unwrap().id;
+    let (from_dir, from) = remote_tmp("copy-from");
+    let (to_dir, to) = remote_tmp("copy-to");
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    };
+
+    // 一个文件
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 7u32).map(|i| (i.wrapping_mul(7) % 251) as u8).collect();
+    std::fs::write(from_dir.join("a.bin"), &data).unwrap();
+    let mut last = None;
+    let token = CancelToken::default();
+    let (a_from, a_to) = (format!("{from}/a.bin"), format!("{to}/a.bin"));
+    let n = copy_between(&manager, &token, &src, &dst, &a_from, &a_to, false, |p| last = Some(p)).await.unwrap();
+    assert_eq!(n, data.len() as u64);
+    assert_eq!(std::fs::read(to_dir.join("a.bin")).unwrap(), data);
+    assert_eq!(last.map(|p| p.done), Some(n));
+
+    // 一个文件夹
+    std::fs::create_dir_all(from_dir.join("dir/子 目录")).unwrap();
+    std::fs::write(from_dir.join("dir/x.txt"), "x").unwrap();
+    std::fs::write(from_dir.join("dir/子 目录/y.txt"), "yy").unwrap();
+    let (dir_from, dir_to) = (format!("{from}/dir"), format!("{to}/dir"));
+    copy_between(&manager, &token, &src, &dst, &dir_from, &dir_to, true, |_| {}).await.unwrap();
+    assert_eq!(std::fs::read_to_string(to_dir.join("dir/x.txt")).unwrap(), "x");
+    assert_eq!(std::fs::read_to_string(to_dir.join("dir/子 目录/y.txt")).unwrap(), "yy");
+
+    // 源会话、目标会话不在了。界面按「源服务器的连接已断开」这句一字不差地认（file-drag.ts 的 SOURCE_GONE）
+    assert_eq!(evershell_desktop_lib::commands::SOURCE_GONE, "源服务器的连接已断开");
+    let b_to = format!("{to}/b.bin");
+    let err = copy_between(&manager, &token, "s999", &dst, &a_from, &b_to, false, |_| {}).await;
+    assert_eq!(err, Err("源服务器的连接已断开".to_string()));
+    let err = copy_between(&manager, &token, &src, "s999", &a_from, &b_to, false, |_| {}).await;
+    assert_eq!(err, Err("会话不存在或已关闭".to_string()));
+
+    // 50 MiB，复制到 4 MiB 时取消
+    let big = (0..1024 * 1024u32).map(|i| (i % 253) as u8).collect::<Vec<u8>>().repeat(50);
+    std::fs::write(from_dir.join("big.bin"), &big).unwrap();
+    let cancels = Cancels::default();
+    let started = Instant::now();
+    let (big_from, big_to) = (format!("{from}/big.bin"), format!("{to}/big.bin"));
+    let copied = {
+        let cancel = cancels.register(Some("t1"));
+        copy_between(&manager, &cancel.token, &src, &dst, &big_from, &big_to, false, |p| {
+            if p.done >= 4 * 1024 * 1024 {
+                cancels.cancel("t1");
+            }
+        })
+        .await
+    };
+    assert_eq!(copied, Err("复制已取消".to_string()));
+    assert!(started.elapsed() < Duration::from_secs(10), "取消后应很快停下，用了 {:?}", started.elapsed());
+    let clean = tokio::time::timeout(Duration::from_secs(5), async {
+        while names(&to_dir).iter().any(|n| n.starts_with("big.bin")) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(clean.is_ok(), "目标处不该留下写了一半的文件：{:?}", names(&to_dir));
+    assert_eq!(names(&to_dir), ["a.bin", "dir"]);
+
+    // 取消比复制先到（sftp_transfer_cancel 先到）：马上报取消
+    cancels.cancel("t2");
+    let cancel = cancels.register(Some("t2"));
+    let c_to = format!("{to}/c.bin");
+    let err = copy_between(&manager, &cancel.token, &src, &dst, &a_from, &c_to, false, |_| {}).await;
+    assert_eq!(err, Err("复制已取消".to_string()));
+    drop(cancel);
+    assert!(!to_dir.join("c.bin").exists());
+
+    // 复制到一半源会话被关掉（断开）：报「源服务器的连接已断开」，目标处不留半个文件
+    let copied = copy_between(&manager, &token, &src, &dst, &big_from, &big_to, false, |p| {
+        if p.done >= 4 * 1024 * 1024 {
+            let _ = manager.close(&src);
+        }
+    })
+    .await;
+    assert_eq!(copied, Err("源服务器的连接已断开".to_string()));
+    let clean = tokio::time::timeout(Duration::from_secs(5), async {
+        while names(&to_dir).iter().any(|n| n.starts_with("big.bin")) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(clean.is_ok(), "目标处不该留下写了一半的文件：{:?}", names(&to_dir));
+    // 源会话已经关掉以后再复制
+    let err = copy_between(&manager, &token, &src, &dst, &a_from, &c_to, false, |_| {}).await;
+    assert_eq!(err, Err("源服务器的连接已断开".to_string()));
+
+    std::fs::remove_dir_all(&from_dir).unwrap();
+    std::fs::remove_dir_all(&to_dir).unwrap();
+    manager.close(&dst).unwrap();
+}

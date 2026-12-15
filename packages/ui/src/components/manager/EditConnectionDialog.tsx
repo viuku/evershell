@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { connectSettings, describeTarget, ENCODINGS, isBlankPassword, needsPassword, secretKeys, TERM_TYPES } from '../../core/connect';
+import { PORT_ERROR, sshServerInput, targetProto, type ConnectionTarget } from '../../core/connection-form';
 import { cleanRequest } from '../../core/keyboard-interactive';
 import { describeKey, findKey, KeyLibrary, keysStore } from '../../core/key-library';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce } from '../../core/known-hosts';
@@ -13,8 +14,6 @@ import {
   type AdvancedOptions,
   type AuthMethod,
   type ForwardRule,
-  type ServerInput,
-  type ServerRecord,
 } from '../../core/hosts-store';
 import { newId } from '../../core/storage';
 import { useStore } from '../../core/store';
@@ -23,8 +22,10 @@ import { KeyPicker, useDialogs } from '../common/Dialogs';
 import { Modal } from '../common/Modal';
 import { Segmented } from '../common/Segmented';
 import { KeyLibraryDialog } from './KeyLibraryDialog';
+import { RdpConnectionDialog } from './RdpConnectionDialog';
 
-export type EditTarget = { mode: 'new'; parentId: string | null } | { mode: 'edit'; server: ServerRecord };
+/** 弹窗编辑的对象：新建时带协议（「新建连接 ▾」选的那种），编辑时看记录本身（core/connection-form.ts） */
+export type EditTarget = ConnectionTarget;
 
 type Page = 'general' | 'advanced' | 'forward';
 
@@ -97,8 +98,13 @@ interface Props {
   onSaved(id: string): void;
 }
 
-/** 新建 / 编辑连接：常规、高级、端口转发三页。高级页的跳板机、代理和端口转发只保存，暂未生效 */
-export function EditConnectionDialog({ backend, target, onClose, onSaved }: Props) {
+/** 新建 / 编辑连接：远程桌面连接用 RdpConnectionDialog，其余是 SSH 的弹窗 */
+export function EditConnectionDialog(props: Props) {
+  return targetProto(props.target) === 'rdp' ? <RdpConnectionDialog {...props} /> : <SshConnectionDialog {...props} />;
+}
+
+/** SSH 连接：常规、高级、端口转发三页。高级页的跳板机、代理和端口转发只保存，暂未生效 */
+function SshConnectionDialog({ backend, target, onClose, onSaved }: Props) {
   const data = useStore(hostsStore);
   const [page, setPage] = useState<Page>('general');
   const [form, setForm] = useState<Form>(() => formFor(target));
@@ -138,7 +144,7 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
 
   const validate = (): string | null => {
     if (!form.host.trim()) return '请填写主机';
-    if (!portValid) return '端口必须为 1–65535 之间的整数';
+    if (!portValid) return PORT_ERROR;
     if (!form.user.trim()) return '请填写用户名';
     return null;
   };
@@ -251,21 +257,8 @@ export function EditConnectionDialog({ backend, target, onClose, onSaved }: Prop
       setError(err);
       return;
     }
-    const input: ServerInput = {
-      name: form.name.trim() || form.host.trim(),
-      parentId: form.parentId || null,
-      host: form.host.trim(),
-      port: portNumber,
-      user: form.user.trim(),
-      note: form.note.trim(),
-      proto: 'ssh',
-      auth: form.auth,
-      // 选的私钥可能刚在「选择私钥」里删掉了
-      keyId: form.auth === 'key' ? (findKey(keysStore.get(), form.keyId)?.id ?? null) : null,
-      keyLabel: form.auth === 'password' ? null : form.keyLabel,
-      advanced: form.advanced,
-      forwards: form.forwards,
-    };
+    // 选的私钥可能刚在「选择私钥」里删掉了
+    const input = sshServerInput({ ...form, port: portNumber, keyId: findKey(keysStore.get(), form.keyId)?.id ?? null });
     let id: string;
     if (editing) {
       updateServer(editing.id, input);

@@ -1,6 +1,8 @@
 import type { MonitorStore, SessionInfo, SessionStatus } from '../core/session-manager';
 import { useMaybeStore } from '../core/store';
 import { AiBadge } from './ai/AiBadge';
+import { RdpLockPopover } from './rdp/RdpLockPopover';
+import { rdpFooter } from './rdp/rdp-text';
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
   connecting: '正在连接…',
@@ -36,6 +38,8 @@ export function StatusBar({
     );
   }
 
+  if (session.kind === 'rdp') return <RdpStatus session={session} />;
+
   const where = `${session.user}@${session.host}${session.port === 22 ? '' : `:${session.port}`}`;
   // 用户取消的连接（主机密钥、密码框点了取消）写“未连接”，不是“连接已断开”；圆点照样是断开的红色
   const label = session.cancelled ? '未连接' : STATUS_TEXT[session.status];
@@ -69,6 +73,25 @@ export function StatusBar({
       </span>
       <span className="footer__right" title={session.fingerprint ? `服务器指纹 ${session.fingerprint}` : undefined}>
         {latency != null ? `延迟 ${Math.round(latency)} ms` : ''}
+      </span>
+    </footer>
+  );
+}
+
+/**
+ * 远程桌面标签的状态条（设计稿「状态栏」）：锁 · 圆点 · 已连接 · 用户名@主机 · 分辨率 · 剪贴板已共享。
+ * 单击锁或将指针悬停在锁上显示连接安全信息；自动重连等待时只写「正在等待重新连接…」
+ */
+function RdpStatus({ session }: { session: SessionInfo }) {
+  const f = rdpFooter(session);
+  const rdp = session.rdp;
+  return (
+    <footer className="footer">
+      <span className="footer__status">
+        {f.secure && rdp?.fingerprint && <RdpLockPopover fingerprint={rdp.fingerprint} tlsVersion={rdp.tlsVersion} nla={rdp.nla} />}
+        <span className={`footer__dot footer__dot--${f.dot}`} />
+        {f.parts.join(' · ')}
+        {f.detail && <span className="muted ellipsis footer__detail" data-tip={f.detail}>{` · ${f.detail}`}</span>}
       </span>
     </footer>
   );

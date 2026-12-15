@@ -698,9 +698,18 @@ fn tauri_sessions(app: AppHandle) -> Sessions {
     Arc::new(move |id: &str| app.state::<crate::session::SessionManager>().connection(id).ok())
 }
 
+/// 只认主窗口：AI 的控制器、确认框的答复都在主窗口（会话小窗里的确认经主窗口转回来，docs/specs/tab-windows.md），
+/// 别的窗口（会话小窗、编辑器、连接管理器、AI 接入窗口）调这些命令一律拒绝。应用自己的命令不受 capabilities 的限制，只能在这里查
+fn from_main(window: &tauri::WebviewWindow) -> bool {
+    window.label() == crate::windows::MAIN
+}
+
 /// 开或关本机监听。重复开、重复关都算成功
 #[tauri::command]
-pub async fn ai_channel_set_enabled(app: AppHandle, state: State<'_, AiChannel>, enabled: bool) -> Result<(), String> {
+pub async fn ai_channel_set_enabled(window: tauri::WebviewWindow, app: AppHandle, state: State<'_, AiChannel>, enabled: bool) -> Result<(), String> {
+    if !from_main(&window) {
+        return Err("无法更改 AI 接入设置：只能在主窗口中操作".into());
+    }
     #[cfg(not(unix))]
     {
         let _ = (app, state);
@@ -733,9 +742,13 @@ pub async fn ai_channel_set_enabled(app: AppHandle, state: State<'_, AiChannel>,
     }
 }
 
-/// 前端的答复。编号不认识（已超时、连接已断）就忽略
+/// 前端的答复。编号不认识（已超时、连接已断）就忽略；不是主窗口发来的也忽略
 #[tauri::command]
-pub fn ai_reply(state: State<'_, AiChannel>, id: String, reply: AiReply) {
+pub fn ai_reply(window: tauri::WebviewWindow, state: State<'_, AiChannel>, id: String, reply: AiReply) {
+    if !from_main(&window) {
+        log::warn!("忽略了非主窗口发来的 AI 答复");
+        return;
+    }
     state.pending.resolve(&id, reply);
 }
 

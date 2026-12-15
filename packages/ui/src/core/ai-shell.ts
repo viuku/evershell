@@ -9,6 +9,10 @@ import type { IBuffer, IDisposable, IMarker, Terminal } from '@xterm/xterm';
 //
 // 输出文字从 xterm 的缓冲区取，不自己解析转义序列：行编辑器、进度条这类重画只有终端模拟器算得对。
 // 一个会话一个，跟着终端走；每次连上（attach）重新装钩子，断开（detach）时等着的请求马上得到答复。
+//
+// 会话移到另一个窗口（docs/specs/tab-windows.md）时状态机跟着搬：exportState 导出（缓冲区里的位置换算成
+// 距最后一行几行），新窗口把终端内容写回后 restore，接上连接后 resume。钩子还在服务器的 shell 里，不重新装；
+// 正在执行的命令也带过去，调用方按执行编号到新位置接着 runWait。
 
 export const AI_OSC = 7797;
 
@@ -43,6 +47,13 @@ export const realClock: AiClock = {
 /** 交给 AI 的错误：message 原样作为答复 */
 export class AiError extends Error {}
 
+/** 这个状态机已经搬去别的窗口（exportState 之后）：等着的调用以它结束，调用方到新位置重来 */
+export class AiMoved extends AiError {
+  constructor() {
+    super('会话已移到其他窗口');
+  }
+}
+
 export type BusyReason = '上一条命令仍在运行' | '终端中有命令正在执行' | '终端中有尚未发送的输入';
 
 /**
@@ -53,6 +64,90 @@ export type RunOutcome =
   | { kind: 'busy'; reason: BusyReason; recent: string[] }
   | { kind: 'done'; exitCode: number | null; output: string[]; scrolledOut: boolean; earlier?: CommandInfo[] }
   | { kind: 'running'; output: string[]; scrolledOut: boolean; earlier?: CommandInfo[] };
+
+/** runStart 的结果：忙，或者已经发出（run 是这次执行的编号，runWait 用；earlier 同 RunOutcome） */
+export type RunStart = { kind: 'busy'; reason: BusyReason; recent: string[] } | { kind: 'started'; run: number; earlier?: CommandInfo[] };
+
+/** runWait 的结果：结束了，或者到时限还在跑（到目前为止的输出） */
+export type RunResult =
+  | { kind: 'done'; exitCode: number | null; output: string[]; scrolledOut: boolean }
+  | { kind: 'running'; output: string[]; scrolledOut: boolean };
+
+// ---------- 搬到另一个窗口时导出的状态 ----------
+
+/**
+ * 缓冲区里的一个位置。
+ * - `{ up, col }`：普通缓冲区里的（有 marker），up 是距普通缓冲区最后一行往上数几行。以最后一行为基准：
+ *   终端内容序列化再写回时，开头的行数可能不同（新终端的回滚区小，最上面的行就丢了）
+ * - `{ row, col }`：备用屏幕上记的（备用屏幕上不建 marker，见 anchorAt），行号原样
+ * - `'gone'`：已滚出缓冲区（或被清空），恢复后按现有的「滚出缓冲区」处理
+ *
+ * 字段为 null 表示没有这个位置（和 'gone' 不同：比如命令还没结束，就没有终点）
+ */
+export type AiPos = { up: number; col: number } | { row: number; col: number } | 'gone';
+
+/** 命令记录里的一条 */
+export interface AiLoggedState {
+  id: number;
+  by: CommandBy;
+  text: string | null;
+  resolved: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  exitCode: number | null;
+  state: CommandState;
+  line: AiPos | null;
+  promptFrom: AiPos | null;
+  exec: AiPos | null;
+  end: AiPos | null;
+  stripMark: boolean;
+  echo: number;
+}
+
+/** 正在执行的那条 AI 命令。已收到的输出不单独带：它在终端缓冲区里，随序列化过去，靠 start、exec 取 */
+export interface AiRunningState {
+  run: number;
+  start: AiPos;
+  exec: AiPos | null;
+  echo: number;
+  prompt: string;
+  /** 命令记录里那一条的 id（钩子模式为 null） */
+  log: number | null;
+}
+
+/** 一次执行的结果 */
+export interface AiRunDone {
+  run: number;
+  exitCode: number | null;
+  output: string[];
+  scrolledOut: boolean;
+}
+
+export interface AiShellState {
+  v: 1;
+  token: string;
+  /** 导出时连着（ready）还是断开（off）。断开的恢复后不 resume，所有者重连时照常 attach、重新装钩子 */
+  phase: 'ready' | 'off';
+  mode: AiShellMode | null;
+  statusVar: StatusVar;
+  shellPath: string | null;
+  atPrompt: boolean;
+  draft: boolean;
+  nextId: number;
+  noticed: number;
+  promptText: string;
+  log: AiLoggedState[];
+  /** 还没结束的那条的 id */
+  open: number | null;
+  promptMark: AiPos | null;
+  lineStart: AiPos | null;
+  seen: AiPos | null;
+  extra: { by: CommandBy; left: number } | null;
+  nextRun: number;
+  running: AiRunningState | null;
+  /** 最近结束的一次执行：搬家途中结束的，后来的 runWait 按编号取 */
+  lastDone: AiRunDone | null;
+}
 
 // ---------- 命令记录 ----------
 
@@ -323,12 +418,19 @@ function deferred<T>(): Deferred<T> {
 
 interface Anchor {
   marker: IMarker | undefined;
-  /** 没有 marker（备用屏幕）时用这个 */
+  /** 没有 marker（备用屏幕）时用这个；-1 表示已滚出缓冲区 */
   row: number;
   col: number;
+  /**
+   * 恢复时新终端开着备用屏幕，普通缓冲区里的位置建不了 marker：先记行号（普通缓冲区里的），
+   * 回到普通屏幕时再标上
+   */
+  pending?: boolean;
 }
 
 interface Running {
+  /** 执行编号（runWait 用），本标签页里从 1 起，搬家后接着排 */
+  run: number;
   start: Anchor;
   /** 命令开始执行时（C 标记）的位置；没有 C 为 null */
   exec: Anchor | null;
@@ -421,6 +523,24 @@ export class AiShell {
   /** 告诉过 AI 的命令记录编号到几（run_command 末尾提醒所有者执行过的命令） */
   private noticed = 0;
 
+  // 执行编号、搬家
+  private nextRun = 1;
+  /** 最近结束的一次执行（不管有没有人在等），runWait 晚到时从这里取 */
+  private lastDone: AiRunDone | null = null;
+  /** 已导出（搬去别的窗口），本对象作废 */
+  private moved = false;
+  /**
+   * 要搬走了（freeze 之后）：发命令、送输入先等着，不往连接里写。搬走了（exportState）以 AiMoved 结束，
+   * 没搬成（thaw）接着写；没冻结为 null
+   */
+  private frozen: Deferred<void> | null = null;
+  /** 带等待的读取：导出时叫醒，马上结束 */
+  private readonly leaveWaiters = new Set<() => void>();
+  /** 恢复出来、等 resume 的连着的会话：resume 之前到的输出（排在后端里的）里的标记照样认 */
+  private adopting = false;
+  private pendingAnchors: Anchor[] = [];
+  private bufferWatch: IDisposable | null = null;
+
   constructor(
     private readonly term: Terminal,
     opts: { token?: string; clock?: AiClock; now?: () => number } = {},
@@ -457,8 +577,9 @@ export class AiShell {
 
   /** 连上了：send 是往这次连接写字的函数。等登录后的输出安静下来再装钩子 */
   attach(send: (text: string) => void): void {
-    if (this.disposed) return;
+    if (this.disposed || this.moved) return;
     this.clearTimers();
+    this.adopting = false;
     this.send = send;
     this.phaseValue = 'settling';
     this.modeValue = null;
@@ -472,8 +593,12 @@ export class AiShell {
 
   /** 连接结束（断开、失败）：攒着的输出补写进终端，等着的请求马上得到 reason */
   detach(reason: string): void {
+    if (this.moved) return;
+    // 冻结着等的发命令、送输入接着走，在 whenReady 拿到断开的原因
+    this.thaw();
     this.clearTimers();
     this.releaseHeld();
+    this.adopting = false;
     this.send = null;
     this.queuedInput = '';
     this.sawOutput = false;
@@ -488,7 +613,7 @@ export class AiShell {
    * 已经装进 shell 的钩子还会发标记，xterm 不显示也不处理
    */
   dispose(reason: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.moved) return;
     const send = this.send;
     const queued = this.queuedInput;
     this.detach(reason);
@@ -496,10 +621,17 @@ export class AiShell {
     this.disposed = reason;
     this.osc?.dispose();
     this.osc = null;
+    this.bufferWatch?.dispose();
+    this.bufferWatch = null;
   }
 
   /** 一块远端输出。“不显示”窗口里先攒着、马上回执（不回执的话后端停读，两边互等）；其他时候照常写进终端 */
   output(data: Uint8Array, ack: () => void): void {
+    if (this.moved) {
+      // 搬走以后不该再有输出（后端已经暂停）；万一有，回执掉，不卡住流控
+      ack();
+      return;
+    }
     if (this.phaseValue === 'probing' || this.phaseValue === 'installing') {
       this.held.push(data);
       ack();
@@ -515,7 +647,7 @@ export class AiShell {
 
   /** 所有者在终端里敲的字（含命令栏、快捷命令发来的）。窗口没结束时先攒着 */
   ownerInput(text: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.moved) return;
     if (this.holdingInput) {
       this.queuedInput += text;
       return;
@@ -524,12 +656,127 @@ export class AiShell {
     this.send?.(text);
   }
 
+  // ---------- 搬到另一个窗口（session-manager 的 exportSession / importSession 调用） ----------
+
+  /**
+   * 要搬走了，暂停推送之前调：之后的发命令（runStart）、送输入（input）先等着，不往连接里写。暂停推送以后写进去的字节
+   * 到不了服务器（后端已经不认这个窗口），却会被记成已发出。导出（exportState）时等着的以 AiMoved 结束，
+   * 会话总表到新位置重来；没搬成就 thaw，接着在这里写
+   */
+  freeze(): void {
+    if (this.disposed || this.moved) return;
+    this.frozen ??= deferred<void>();
+  }
+
+  /** 没搬成：解冻，等着的接着写 */
+  thaw(): void {
+    const f = this.frozen;
+    this.frozen = null;
+    f?.resolve();
+  }
+
+  /** 装钩子的那一小会儿（等安静、探测、安装）过去后兑现，装上没装上、中途断开都算；不在这几个阶段时立即兑现 */
+  settled(): Promise<void> {
+    if (!this.holdingInput) return Promise.resolve();
+    return this.readyWait.promise.then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+
+  /**
+   * 导出状态，正在执行的命令一并导出。调用前先 settled()，并等 xterm 把收到的输出写完（位置按当时的缓冲区算）。
+   * 导出后本对象作废：等着的 runWait、带等待的读取以 AiMoved 结束，之后的调用也抛 AiMoved；终端里不写任何提示。
+   * 已停止 AI 使用（dispose）的返回 null
+   */
+  exportState(): AiShellState | null {
+    if (this.moved) throw new AiMoved();
+    if (this.disposed) return null;
+    // 装钩子那一小会儿攒着的字节和按键带不过去
+    if (this.holdingInput) throw new Error('AI 标签页正在初始化，请稍后重试');
+    const pos = (a: Anchor | null) => this.posState(a);
+    const r = this.running;
+    const state: AiShellState = {
+      v: 1,
+      token: this.token,
+      phase: this.phaseValue === 'ready' || this.adopting ? 'ready' : 'off',
+      mode: this.modeValue,
+      statusVar: this.statusVar,
+      shellPath: this.shellPath,
+      atPrompt: this.atPrompt,
+      draft: this.draft,
+      nextId: this.nextId,
+      noticed: this.noticed,
+      promptText: this.promptText,
+      log: this.log.map((e) => ({
+        id: e.id,
+        by: e.by,
+        text: e.text,
+        resolved: e.resolved,
+        startedAt: e.startedAt,
+        endedAt: e.endedAt,
+        exitCode: e.exitCode,
+        state: e.state,
+        line: pos(e.line),
+        promptFrom: pos(e.promptFrom),
+        exec: pos(e.exec),
+        end: pos(e.end),
+        stripMark: e.stripMark,
+        echo: e.echo,
+      })),
+      open: this.open?.id ?? null,
+      promptMark: pos(this.promptMark),
+      lineStart: pos(this.lineStart),
+      seen: pos(this.seen),
+      extra: this.extra ? { ...this.extra } : null,
+      nextRun: this.nextRun,
+      running: r ? { run: r.run, start: pos(r.start) ?? 'gone', exec: pos(r.exec), echo: r.echo, prompt: r.prompt, log: r.log?.id ?? null } : null,
+      lastDone: this.lastDone ? { ...this.lastDone, output: [...this.lastDone.output] } : null,
+    };
+    this.leave();
+    return state;
+  }
+
+  /**
+   * 在新窗口里恢复。term 里已经写好了序列化的终端内容（大小和原来一样，之后再改大小）。
+   * 恢复出来的阶段是 off：连着的等 resume；断开的不用管，所有者重连时照常 attach。
+   * 终端内容里开着备用屏幕时，普通缓冲区里的位置等程序退出备用屏幕时才标上，这之间改了列数（折行变了）位置可能偏；
+   * 要完全准，就先只写普通缓冲区那部分、调 restore，再写备用屏幕那部分
+   */
+  static restore(term: Terminal, state: AiShellState, opts: { clock?: AiClock; now?: () => number } = {}): AiShell {
+    if (state.v !== 1) throw new Error('无法恢复 AI 标签页：状态版本不受支持');
+    const shell = new AiShell(term, { ...opts, token: state.token });
+    shell.load(state);
+    return shell;
+  }
+
+  /**
+   * 接上搬过来的连接：直接进 ready，用原来的模式和口令，不探测、不装钩子；有正在执行的命令时接着等
+   * （按安静判断的重新起计时）。断开时导出的照 attach 处理（新连接上没有钩子，要重新装）；已经连着的不做什么
+   */
+  resume(send: (text: string) => void): void {
+    if (this.disposed || this.moved) return;
+    if (!this.adopting) {
+      if (this.phaseValue === 'off') this.attach(send);
+      return;
+    }
+    this.adopting = false;
+    this.send = send;
+    this.phaseValue = 'ready';
+    this.sawOutput = true;
+    const wait = this.readyWait;
+    this.readyWait = deferred<void>();
+    wait.resolve();
+    const r = this.running;
+    if (r && this.modeValue === 'quiet') this.armQuiet(r);
+  }
+
   // ---------- 控制器调用 ----------
 
-  /** 等钩子装完（不论装没装上）；没连着或中途断开时抛 AiError */
+  /** 等钩子装完（不论装没装上）；没连着或中途断开时抛 AiError；搬走了抛 AiMoved */
   async whenReady(): Promise<void> {
     this.ensureLive();
-    if (this.phaseValue === 'off') throw new AiError(this.offReason);
+    if (this.phaseValue === 'off' && !this.adopting) throw new AiError(this.offReason);
     if (this.phaseValue !== 'ready') await this.readyWait.promise;
   }
 
@@ -548,12 +795,18 @@ export class AiShell {
 
   /**
    * 执行一条命令，等它结束或到 timeoutMs。到时限时这条命令继续算在跑，之后结束标记到了再清。
-   * onSent 在真正写进终端时调用（忙的时候不调），控制器在这里记操作记录
+   * onSent 在真正写进终端时调用（忙的时候不调），控制器在这里记操作记录。就是 runStart + runWait
    */
   async run(command: string, timeoutMs: number, onSent?: () => void): Promise<RunOutcome> {
-    await this.whenReady();
-    await this.flush();
-    this.ensureLive();
+    const start = await this.runStart(command, onSent);
+    if (start.kind === 'busy') return start;
+    const result = await this.runWait(start.run, timeoutMs);
+    return start.earlier ? { ...result, earlier: start.earlier } : result;
+  }
+
+  /** 发出一条命令，不等结果（忙就返回 busy）。onSent 同 run */
+  async runStart(command: string, onSent?: () => void): Promise<RunStart> {
+    await this.writable(true);
     const send = this.send;
     if (!send || this.phaseValue !== 'ready') throw new AiError(this.offReason);
     const busy = this.busyReason();
@@ -568,7 +821,8 @@ export class AiShell {
     const multi = mode === 'marker' ? tailOnOwnLine(cmd) : cmd.includes('\n');
     const typed = input.replace(/\r$/, '');
     const echo = multi ? 0 : echoRows(start.col, typed, this.term.cols);
-    const running: Running = { start, exec: null, echo, prompt, done: deferred(), quietTimer: null, log: null };
+    const run = this.nextRun++;
+    const running: Running = { run, start, exec: null, echo, prompt, done: deferred(), quietTimer: null, log: null };
     const earlier = this.unseenOwnerCommands();
     const enters = input.split('\r').length - 1;
     // 命令记录：钩子模式由提示符标记记（一次敲进去的几条命令也分得开），另两档在这里记、结束时一起收
@@ -579,27 +833,39 @@ export class AiShell {
     send(input);
     onSent?.();
     if (mode === 'quiet') this.armQuiet(running);
-    const extra = earlier.length > 0 ? { earlier } : {};
+    return earlier.length > 0 ? { kind: 'started', run, earlier } : { kind: 'started', run };
+  }
 
-    let timer: unknown = null;
-    const timeout = new Promise<'timeout'>((r) => {
-      timer = this.clock.setTimeout(() => r('timeout'), timeoutMs);
-    });
-    try {
-      const result = await Promise.race([running.done.promise, timeout]);
-      if (result !== 'timeout') {
-        this.markSeen();
-        return { kind: 'done', ...result, ...extra };
+  /**
+   * 等编号为 run 的那次执行结束，或到 timeoutMs（不大于 0 时不等）。可以重复调，也可以在恢复出来的状态机上接着调：
+   * 还在跑就等；已经结束、是最近一次的就直接给结果；编号对不上抛 AiError。
+   * 到时限返回 running（到目前为止的输出），命令继续算在跑
+   */
+  async runWait(run: number, timeoutMs: number): Promise<RunResult> {
+    this.ensureLive();
+    const r = this.running;
+    if (!r || r.run !== run) return this.finished(run);
+    if (timeoutMs > 0) {
+      let timer: unknown = null;
+      const timeout = new Promise<'timeout'>((res) => {
+        timer = this.clock.setTimeout(() => res('timeout'), timeoutMs);
+      });
+      try {
+        const result = await Promise.race([r.done.promise, timeout]);
+        if (result !== 'timeout') {
+          this.markSeen();
+          return { kind: 'done', ...result };
+        }
+      } finally {
+        this.clock.clearTimeout(timer);
       }
-    } finally {
-      this.clock.clearTimeout(timer);
     }
     await this.flush();
     this.ensureLive();
-    const { from, scrolledOut } = this.outputStart(running);
+    const { from, scrolledOut } = this.outputStart(r);
     const end = this.cursor();
     this.markSeen();
-    return { kind: 'running', output: extractLines(this.term.buffer.active, from, end), scrolledOut, ...extra };
+    return { kind: 'running', output: extractLines(this.term.buffer.active, from, end), scrolledOut };
   }
 
   /** 最后 lines 行。waitMs > 0 时先等这么久（AI 命令提前结束就不再等） */
@@ -634,8 +900,7 @@ export class AiShell {
 
   /** AI 送一段文字或按键。和所有者敲字一样算进“有未发送的输入”；在提示符后面按的回车，这条命令记成 AI 执行的 */
   async input(bytes: string): Promise<void> {
-    await this.whenReady();
-    this.ensureLive();
+    await this.writable(false);
     const send = this.send;
     if (!send) throw new AiError(this.offReason);
     this.track(bytes, 'ai');
@@ -662,21 +927,54 @@ export class AiShell {
   // ---------- 内部 ----------
 
   private ensureLive(): void {
+    if (this.moved) throw new AiMoved();
     if (this.disposed) throw new AiError(this.disposed);
   }
 
-  /** read_terminal 的 wait_seconds：等这么久，AI 命令提前结束就不再等 */
+  /**
+   * 写之前：等钩子装好（flush 为 true 时再等 xterm 把收到的输出解析完），冻结着就等解冻再来一遍。
+   * 兑现之后到写入之间不能再 await，免得中途又冻结
+   */
+  private async writable(flush: boolean): Promise<void> {
+    for (;;) {
+      await this.whenReady();
+      if (flush) await this.flush();
+      const f = this.frozen;
+      if (!f) break;
+      await f.promise;
+    }
+    this.ensureLive();
+  }
+
+  /** read_terminal 的 wait_seconds：等这么久，AI 命令提前结束、搬走了就不再等 */
   private async waitOutput(waitMs: number): Promise<void> {
     if (waitMs <= 0) return;
     const r = this.running;
     let timer: unknown = null;
+    let wake!: () => void;
+    const left = new Promise<void>((res) => (wake = res));
+    this.leaveWaiters.add(wake);
     await Promise.race([
       new Promise<void>((res) => {
         timer = this.clock.setTimeout(res, waitMs);
       }),
       r ? r.done.promise.then(() => {}, () => {}) : new Promise<void>(() => {}),
+      left,
     ]);
     this.clock.clearTimeout(timer);
+    this.leaveWaiters.delete(wake);
+  }
+
+  /** runWait 要的那次执行已经不在跑了：是最近结束的那次就给结果 */
+  private finished(run: number): RunResult {
+    const d = this.lastDone;
+    if (d && d.run === run) {
+      this.markSeen();
+      return { kind: 'done', exitCode: d.exitCode, output: [...d.output], scrolledOut: d.scrolledOut };
+    }
+    // 断开时等着的请求拿断开的原因当答复，晚到的也一样
+    if (this.phaseValue === 'off' && !this.adopting) throw new AiError(this.offReason);
+    throw new AiError('无法获取该命令的执行结果');
   }
 
   /** AI 看过终端了：since 从这里算起，之前的命令记录不再提醒 */
@@ -688,7 +986,8 @@ export class AiShell {
 
   /** 等 xterm 把已经收到的输出都解析完，光标位置、缓冲区才是最新的 */
   private flush(): Promise<void> {
-    if (this.disposed) return Promise.resolve();
+    // 搬走以后原来的终端随时会被销毁，销毁了的终端不再回调
+    if (this.disposed || this.moved) return Promise.resolve();
     return new Promise((r) => this.term.write('', r));
   }
 
@@ -704,7 +1003,8 @@ export class AiShell {
   /** 缓冲区里某个位置的锚点（marker 按和光标所在行的距离建） */
   private anchorAt(pos: BufferPos): Anchor {
     const buf = this.term.buffer.active;
-    // 备用屏幕上建不了 marker（xterm 返回 undefined），就记行号
+    // 备用屏幕上不建 marker，只记行号：xterm 6 会把 marker 建在备用缓冲区上，程序一退出备用屏幕就随缓冲区清掉
+    //（2026-12-10 实测）
     const marker = buf.type === 'normal' ? this.term.registerMarker(pos.row - (buf.baseY + buf.cursorY)) : undefined;
     return { marker, ...pos };
   }
@@ -732,7 +1032,7 @@ export class AiShell {
   }
 
   private onMarker(m: AiMarker): void {
-    if (this.phaseValue !== 'ready') return;
+    if (this.phaseValue !== 'ready' && !this.adopting) return;
     if (m.event === 'P') {
       // 后来才装上的钩子（安装超时后迟到的 P）也认：从这时起按钩子判断
       this.modeValue = 'hook';
@@ -774,9 +1074,11 @@ export class AiShell {
 
   private finish(r: Running, result: { exitCode: number | null; output: string[]; scrolledOut: boolean }): void {
     this.clock.clearTimeout(r.quietTimer);
-    r.start.marker?.dispose();
-    r.exec?.marker?.dispose();
+    disposeAnchor(r.start);
+    disposeAnchor(r.exec);
     if (this.running === r) this.running = null;
+    // 不管有没有人在等都留着：搬家途中结束的，调用方到新位置再来取
+    this.lastDone = { run: r.run, exitCode: result.exitCode, output: [...result.output], scrolledOut: result.scrolledOut };
     r.done.resolve(result);
   }
 
@@ -1092,8 +1394,8 @@ export class AiShell {
     const r = this.running;
     if (r) {
       this.clock.clearTimeout(r.quietTimer);
-      r.start.marker?.dispose();
-      r.exec?.marker?.dispose();
+      disposeAnchor(r.start);
+      disposeAnchor(r.exec);
       this.running = null;
       r.done.reject(new AiError(reason));
     }
@@ -1105,10 +1407,129 @@ export class AiShell {
     this.clock.clearTimeout(this.windowTimer);
     this.settleTimer = this.settleMaxTimer = this.windowTimer = null;
   }
+
+  // ---------- 导出、恢复 ----------
+
+  /** 导出一个位置（说明见 AiPos） */
+  private posState(a: Anchor | null): AiPos | null {
+    if (!a) return null;
+    const last = this.term.buffer.normal.length - 1;
+    if (a.marker) return a.marker.isDisposed ? 'gone' : { up: last - a.marker.line, col: a.col };
+    if (a.pending) return { up: last - a.row, col: a.col };
+    return a.row < 0 ? 'gone' : { row: a.row, col: a.col };
+  }
+
+  /** 在新终端里重新标上一个位置 */
+  private anchorFrom(p: AiPos | null): Anchor | null {
+    if (p === null) return null;
+    if (p === 'gone') return { marker: undefined, row: -1, col: 0 };
+    if (!('up' in p)) return { marker: undefined, row: p.row, col: p.col };
+    const normal = this.term.buffer.normal;
+    const row = normal.length - 1 - p.up;
+    if (row < 0) return { marker: undefined, row: -1, col: p.col };
+    if (this.term.buffer.active.type === 'normal') {
+      return { marker: this.term.registerMarker(row - (normal.baseY + normal.cursorY)), row, col: p.col };
+    }
+    const a: Anchor = { marker: undefined, row, col: p.col, pending: true };
+    this.pendingAnchors.push(a);
+    return a;
+  }
+
+  private load(s: AiShellState): void {
+    this.adopting = s.phase === 'ready';
+    this.modeValue = s.mode;
+    this.statusVar = s.statusVar;
+    this.shellPath = s.shellPath;
+    this.atPrompt = s.atPrompt;
+    this.draft = s.draft;
+    this.nextId = s.nextId;
+    this.noticed = s.noticed;
+    this.promptText = s.promptText;
+    this.extra = s.extra ? { ...s.extra } : null;
+    this.log = s.log.map((e) => ({
+      id: e.id,
+      by: e.by,
+      text: e.text,
+      resolved: e.resolved,
+      startedAt: e.startedAt,
+      endedAt: e.endedAt,
+      exitCode: e.exitCode,
+      state: e.state,
+      line: this.anchorFrom(e.line),
+      promptFrom: this.anchorFrom(e.promptFrom),
+      exec: this.anchorFrom(e.exec),
+      end: this.anchorFrom(e.end),
+      stripMark: e.stripMark,
+      echo: e.echo,
+    }));
+    const entry = (id: number | null) => (id === null ? null : (this.log.find((e) => e.id === id) ?? null));
+    this.open = entry(s.open);
+    this.promptMark = this.anchorFrom(s.promptMark);
+    this.lineStart = this.anchorFrom(s.lineStart);
+    this.seen = this.anchorFrom(s.seen);
+    this.nextRun = s.nextRun;
+    this.lastDone = s.lastDone ? { ...s.lastDone, output: [...s.lastDone.output] } : null;
+    const r = s.running;
+    if (r) {
+      this.running = {
+        run: r.run,
+        start: this.anchorFrom(r.start) ?? { marker: undefined, row: -1, col: 0 },
+        exec: this.anchorFrom(r.exec),
+        echo: r.echo,
+        prompt: r.prompt,
+        done: deferred(),
+        quietTimer: null,
+        log: entry(r.log),
+      };
+    }
+    if (this.pendingAnchors.length > 0) {
+      // 程序退出备用屏幕的那一刻（解析到一半，后面的输出还没写）把普通缓冲区里的位置标上
+      this.bufferWatch = this.term.buffer.onBufferChange((buf) => {
+        if (buf.type !== 'normal') return;
+        const base = buf.baseY + buf.cursorY;
+        for (const a of this.pendingAnchors) {
+          if (!a.pending) continue;
+          a.marker = this.term.registerMarker(a.row - base);
+          a.pending = false;
+        }
+        this.pendingAnchors = [];
+        this.bufferWatch?.dispose();
+        this.bufferWatch = null;
+      });
+    }
+  }
+
+  /** 导出之后：本对象作废，等着的以 AiMoved 结束 */
+  private leave(): void {
+    this.moved = true;
+    const frozen = this.frozen;
+    this.frozen = null;
+    frozen?.reject(new AiMoved());
+    this.adopting = false;
+    this.clearTimers();
+    this.send = null;
+    this.osc?.dispose();
+    this.osc = null;
+    this.bufferWatch?.dispose();
+    this.bufferWatch = null;
+    const r = this.running;
+    this.running = null;
+    if (r) {
+      this.clock.clearTimeout(r.quietTimer);
+      r.done.reject(new AiMoved());
+    }
+    const wait = this.readyWait;
+    this.readyWait = deferred<void>();
+    wait.reject(new AiMoved());
+    for (const wake of this.leaveWaiters) wake();
+    this.leaveWaiters.clear();
+  }
 }
 
 function disposeAnchor(a: Anchor | null): void {
   a?.marker?.dispose();
+  // 还没标上的不再标
+  if (a?.pending) a.pending = false;
 }
 
 function disposeEntry(e: Logged): void {

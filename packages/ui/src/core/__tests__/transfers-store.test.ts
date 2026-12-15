@@ -7,6 +7,7 @@ import {
   clearFinishedTransfers,
   isTransferCancelled,
   queueTransfers,
+  recordUntransferred,
   RENAMED_TIP_MAX,
   renamedNote,
   savedTip,
@@ -174,5 +175,24 @@ describe('下载完的位置', () => {
     expect(revealLabel(true, false)).toBe('在访达中显示');
     expect(revealLabel(false, true)).toBe('在资源管理器中显示');
     expect(revealLabel(false, false)).toBe('在文件管理器中显示');
+  });
+});
+
+describe('服务器之间复制（docs/specs/tab-windows.md）', () => {
+  it('方向记成 copy：排队、跟踪、会话断开后合成的记录都一样', async () => {
+    const route = 'web-01:/var/log → db-02:/backup';
+    const [job] = queueTransfers('copy', [{ name: 'logs', route, total: 0, waiting: '正在统计文件夹…' }]);
+    expect(transfersStore.get()[0]).toMatchObject({ dir: 'copy', route, status: 'queued', waiting: '正在统计文件夹…', cancellable: true });
+    await job!.run(async (onProgress) => {
+      onProgress({ done: 0, total: 0 });
+      onProgress({ done: 5, total: 10 });
+    });
+    expect(transfersStore.get()[0]).toMatchObject({ dir: 'copy', status: 'done', done: 10, total: 10 });
+
+    await trackTransfer('copy', 'a.txt', route, 3, async () => undefined);
+    expect(transfersStore.get()[0]).toMatchObject({ dir: 'copy', name: 'a.txt', status: 'done' });
+
+    recordUntransferred('copy', 4, route, 40);
+    expect(transfersStore.get()[0]).toMatchObject({ dir: 'copy', name: '其余 4 项', route, status: 'error', error: '会话已断开，未传输' });
   });
 });

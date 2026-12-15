@@ -470,6 +470,11 @@ export interface AiChannelDeps {
   now?: () => number;
   /** AI 执行的命令记进命令栏「历史 ▾」（带 AI 标记）；默认写 core/history-store.ts */
   addHistory?: (command: string, target: string) => void;
+  /**
+   * 要弹确认框时把哪个窗口切到前面（会话总表的 focusFor：这台服务器的 AI 会话在小窗里就切小窗）。
+   * 不给时照旧切主窗口（platform.focusMain）
+   */
+  focusFor?: (serverId: string) => void;
 }
 
 /** 等人处理（确认框、连接时的弹框）最多这么久，之后先回「请稍后重试」，弹框留着 */
@@ -503,6 +508,7 @@ export class AiChannel {
   private readonly connectStatus: Store<ConnectStatusData>;
   private readonly now: () => number;
   private readonly addHistory: (command: string, target: string) => void;
+  private readonly focusFor: ((serverId: string) => void) | null;
 
   private confirmPrompt: AiConfirmPrompt = async () => false;
   /** 本次运行里同意过的服务器；不落盘，退出就忘 */
@@ -526,6 +532,7 @@ export class AiChannel {
     this.connectStatus = deps.connectStatus ?? connectStatusStore;
     this.now = deps.now ?? Date.now;
     this.addHistory = deps.addHistory ?? ((command, target) => pushHistory(command, target, 'ai'));
+    this.focusFor = deps.focusFor ?? null;
   }
 
   /** 挂上请求处理；设置里开着就开始监听。返回停止函数（React 的 useEffect 直接返回它） */
@@ -822,7 +829,8 @@ export class AiChannel {
       this.patch({ queuedConfirms: Math.max(0, this.state.get().queuedConfirms - 1) });
       if (abort.signal.aborted) return false;
       this.patch({ confirming: request });
-      this.platform.focusMain();
+      if (this.focusFor) this.focusFor(server.id);
+      else this.platform.focusMain();
       try {
         const aborted = new Promise<boolean>((r) => abort.signal.addEventListener('abort', () => r(false), { once: true }));
         return await Promise.race([this.confirmPrompt(request, abort.signal).catch(() => false), aborted]);
@@ -973,11 +981,15 @@ export class AiChannel {
   }
 }
 
-/** 平台支持 AI 接入（桌面端）才建控制器；网页端返回 null，界面不显示入口 */
+/**
+ * 平台支持 AI 接入（桌面端）才建控制器；网页端返回 null，界面不显示入口。
+ * 有小窗的平台：manager 给会话总表（core/session-registry.ts），extra.focusFor 给 registry.focusFor
+ */
 export function createAiChannel(
   backend: Pick<SshBackend, 'aiChannel'>,
   manager: AiSessionHost,
   authFor: AiChannelDeps['authFor'],
+  extra: Pick<AiChannelDeps, 'focusFor'> = {},
 ): AiChannel | null {
-  return backend.aiChannel ? new AiChannel({ platform: backend.aiChannel, manager, authFor }) : null;
+  return backend.aiChannel ? new AiChannel({ platform: backend.aiChannel, manager, authFor, ...extra }) : null;
 }
