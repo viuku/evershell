@@ -57,6 +57,7 @@ EverShell 保管的是能登录别人服务器的东西，安全排在所有原�
 5. **不自己发明加密**，只用成熟库（RustCrypto、ring），方案按下面“加密选型”。
 6. **Tauri 权限最小化**：capabilities 只开用到的；不加“执行任意命令”“读任意文件”这类通用命令（一键导入的 `import_find_local`、`import_find_local_commands` 只读 Rust 里写死的几个配置位置，不收路径；FinalShell 的 `config.json` 只交出快捷命令那一块，它存的密码和私钥不出后端）；以后注册 `ssh://`、`evershell://` 链接时，参数要白名单，绝不接受命令类字段。「AI 接入」是有意开的口子（让外部 AI 在服务器上执行命令），它的闸门在 [ai-channel.md](../specs/ai-channel.md#安全)：AI 的请求只从本机套接字进来，Tauri 命令里只有开关监听、交还答复、取可执行文件路径三项，没有“替 AI 执行”的命令，读写文件的处理也只挂在套接字这条路上；AI 不能替人接受主机密钥、回答二次验证。
 7. **不放宽主机密钥校验**：密钥变了只给「取消」和「已核实，更新密钥」，没有“仅本次接受”，更没有“继续”的大按钮。内核的 `HostKeyCheck::AcceptAny` 只给连本机测试服务器的测试用，正式连接一律走 `KnownHosts`。远程桌面的证书同样：变了只给「取消」和「已核实，更新证书」，默认按钮是「取消」；TLS 的握手签名一律要验，不能为了省事换回 `ironrdp-tls`（原因见下面“已知缺口”）。
+8. **旧加密算法只能按服务器打开，用到了要标出来**（2026-12-16 所有者定，[legacy-algorithms.md](../specs/legacy-algorithms.md)）：SHA-1 密钥交换和 hmac-sha1、CBC、3DES、DSA 主机密钥只在这台服务器勾了「允许旧加密算法」、或这个标签点了「仅本次允许」时才提，而且追加在默认列表后面，服务器支持新算法时照旧用新算法；没勾的服务器协商列表和 russh 默认的一字不差。允许由人在弹框里点，默认按钮是「取消」，AI 接入不能替人允许。连上后实际用到旧算法（ECDH 不算）时状态栏一直标着「旧算法」。不加全局开关，不把旧算法放进默认列表。
 
 ## 加密选型
 
@@ -71,7 +72,7 @@ Argon2id 参数参考 RFC 9106 和 OWASP（附录 C 1.3 列了 Bitwarden、Stand
 
 ## 依赖和 russh
 
-- **russh 跟进**：russh 2026 年发了约 20 条安全公告（2026-10 调研时的数），好几条是恶意服务器能打客户端。现在用的版本看根 `Cargo.lock` 里的 `russh`（2026-12-09 是打了补丁的 0.66.1）。订阅它的安全公告，出安全版本后一周内重打补丁升级（升级步骤见 [vendor/README.md](../../vendor/README.md)）。0.66 起各类算法是单独的特性开关，根 `Cargo.toml` 只开了默认协商列表用到的，旧算法没编进去（[compatibility.md](compatibility.md#ssh-算法)）。远程桌面的 IronRDP 0.12 那一批曾把 rsa 钉在预发布的 `=0.10.0-rc.18`（在 RUSTSEC-2023-0071 的影响范围内，当时所有者同意暂时跳过）；2026-12-16 升到 0.13 这一代后用的是 rsa 0.10.0 正式版，和 russh 一致，`deny.toml` 不再跳过这条。把两处补丁提给上游、早日去掉 vendor，是降低维护成本最有效的一步。
+- **russh 跟进**：russh 2026 年发了约 20 条安全公告（2026-10 调研时的数），好几条是恶意服务器能打客户端。现在用的版本看根 `Cargo.lock` 里的 `russh`（2026-12-09 是打了补丁的 0.66.1）。订阅它的安全公告，出安全版本后一周内重打补丁升级（升级步骤见 [vendor/README.md](../../vendor/README.md)）。0.66 起各类算法是单独的特性开关，根 `Cargo.toml` 开了默认协商列表用到的，加上旧算法五类（2026-12-16，只按服务器打开，见上面红线第 8 条和 [compatibility.md](compatibility.md#ssh-算法)）。远程桌面的 IronRDP 0.12 那一批曾把 rsa 钉在预发布的 `=0.10.0-rc.18`（在 RUSTSEC-2023-0071 的影响范围内，当时所有者同意暂时跳过）；2026-12-16 升到 0.13 这一代后用的是 rsa 0.10.0 正式版，和 russh 一致，`deny.toml` 不再跳过这条。把两处补丁提给上游、早日去掉 vendor，是降低维护成本最有效的一步。
 - **IronRDP 跟进**（2026-12-10）：远程桌面的协议解析全靠 IronRDP 和它带进来的 `sspi`、`picky`，Windows 那头发来的数据都经过它们。在 GitHub 上关注 Devolutions/IronRDP 的安全公告（Watch → Custom → Security alerts），RustSec 的公告由 CI 每周的 cargo-deny 查；出了安全版本尽快升，步骤见 [architecture.md](architecture.md#升级-ironrdp远程桌面)（版本是钉死的，要一批一起升）。
 - **Tauri 跟进**：同样订阅安全公告，出安全版本后跟进。
 - **其他依赖**：加之前过 [architecture.md](architecture.md#加依赖的门槛) 的门槛。CI 里有 cargo-deny（Rust 依赖的漏洞 + 协议）和 Dependabot（2026-12-09，见 [quality.md](quality.md#cigithub-actions)）。npm 依赖没有单独的漏洞检查，靠 GitHub 的 Dependabot 安全提醒，这个要在仓库设置里打开（所有者定）。

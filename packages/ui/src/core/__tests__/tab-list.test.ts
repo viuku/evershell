@@ -24,6 +24,7 @@ function session(id: string, name = id): SessionInfo {
     altScreen: false,
     kind: 'ssh',
     rdp: null,
+    legacy: [],
   };
 }
 

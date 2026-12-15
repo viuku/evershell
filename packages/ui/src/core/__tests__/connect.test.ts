@@ -183,15 +183,16 @@ describe('认出要再问一次密码的两种情况', () => {
 
 describe('“高级”页的设置', () => {
   it('快速连接用默认值', () => {
-    expect(connectSettings(null)).toEqual({ keepAliveSecs: 15, termType: 'xterm-256color', encoding: 'UTF-8' });
+    expect(connectSettings(null)).toEqual({ keepAliveSecs: 15, termType: 'xterm-256color', encoding: 'UTF-8', legacyAlgorithms: false });
     expect(connectSettings(undefined)).toEqual(connectSettings({ ...DEFAULT_ADVANCED }));
   });
 
   it('保存的值照用，0 表示不发心跳', () => {
-    expect(connectSettings({ ...DEFAULT_ADVANCED, keepAliveSecs: 0, termType: 'vt100', encoding: 'GBK' })).toEqual({
+    expect(connectSettings({ ...DEFAULT_ADVANCED, keepAliveSecs: 0, termType: 'vt100', encoding: 'GBK', legacyAlgorithms: true })).toEqual({
       keepAliveSecs: 0,
       termType: 'vt100',
       encoding: 'GBK',
+      legacyAlgorithms: true,
     });
     // 大小写不同的编码名按下拉框里的写法
     expect(connectSettings({ encoding: 'big5' }).encoding).toBe('Big5');
@@ -201,5 +202,14 @@ describe('“高级”页的设置', () => {
     expect(connectSettings({ keepAliveSecs: -5, termType: 'xterm\r\nevil', encoding: 'GB18030' })).toEqual(connectSettings(null));
     expect(connectSettings({ keepAliveSecs: 1.5 }).keepAliveSecs).toBe(15);
     expect(connectSettings({ keepAliveSecs: Number.NaN }).keepAliveSecs).toBe(15);
+  });
+
+  it('允许旧加密算法只认 true，别的值（别的版本写坏的、没有这一项的旧数据）都是不允许', () => {
+    expect(connectSettings({ legacyAlgorithms: true }).legacyAlgorithms).toBe(true);
+    expect(connectSettings({ legacyAlgorithms: false }).legacyAlgorithms).toBe(false);
+    for (const bad of ['true', 1, null, {}]) {
+      expect(connectSettings({ legacyAlgorithms: bad } as unknown as Partial<typeof DEFAULT_ADVANCED>).legacyAlgorithms).toBe(false);
+    }
+    expect(connectSettings({ keepAliveSecs: 30 }).legacyAlgorithms).toBe(false);
   });
 });

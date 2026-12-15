@@ -4,6 +4,7 @@ import { PORT_ERROR, sshServerInput, targetProto, type ConnectionTarget } from '
 import { cleanRequest } from '../../core/keyboard-interactive';
 import { describeKey, findKey, KeyLibrary, keysStore } from '../../core/key-library';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce } from '../../core/known-hosts';
+import { LEGACY_TEST_HINT } from '../../core/legacy-algorithms';
 import {
   addServer,
   DEFAULT_ADVANCED,
@@ -17,7 +18,7 @@ import {
 } from '../../core/hosts-store';
 import { newId } from '../../core/storage';
 import { useStore } from '../../core/store';
-import { HostKeyError, type AuthConfig, type SshBackend } from '../../types';
+import { HostKeyError, LegacyAlgorithmsError, type AuthConfig, type SshBackend } from '../../types';
 import { KeyPicker, useDialogs } from '../common/Dialogs';
 import { Modal } from '../common/Modal';
 import { Segmented } from '../common/Segmented';
@@ -27,7 +28,8 @@ import { RdpConnectionDialog } from './RdpConnectionDialog';
 /** 弹窗编辑的对象：新建时带协议（「新建连接 ▾」选的那种），编辑时看记录本身（core/connection-form.ts） */
 export type EditTarget = ConnectionTarget;
 
-type Page = 'general' | 'advanced' | 'forward';
+export type EditPage = 'general' | 'advanced' | 'forward';
+type Page = EditPage;
 
 interface Form {
   name: string;
@@ -98,15 +100,15 @@ interface Props {
   onSaved(id: string): void;
 }
 
-/** 新建 / 编辑连接：远程桌面连接用 RdpConnectionDialog，其余是 SSH 的弹窗 */
-export function EditConnectionDialog(props: Props) {
-  return targetProto(props.target) === 'rdp' ? <RdpConnectionDialog {...props} /> : <SshConnectionDialog {...props} />;
+/** 新建 / 编辑连接：远程桌面连接用 RdpConnectionDialog，其余是 SSH 的弹窗。initialPage：SSH 弹窗打开时先显示哪一页 */
+export function EditConnectionDialog({ initialPage, ...props }: Props & { initialPage?: EditPage }) {
+  return targetProto(props.target) === 'rdp' ? <RdpConnectionDialog {...props} /> : <SshConnectionDialog {...props} initialPage={initialPage} />;
 }
 
 /** SSH 连接：常规、高级、端口转发三页。高级页的跳板机、代理和端口转发只保存，暂未生效 */
-function SshConnectionDialog({ backend, target, onClose, onSaved }: Props) {
+function SshConnectionDialog({ backend, target, onClose, onSaved, initialPage }: Props & { initialPage?: EditPage }) {
   const data = useStore(hostsStore);
-  const [page, setPage] = useState<Page>('general');
+  const [page, setPage] = useState<Page>(initialPage ?? 'general');
   const [form, setForm] = useState<Form>(() => formFor(target));
   const [test, setTest] = useState<TestState>({ kind: 'idle' });
   const [error, setError] = useState<string | null>(null);
@@ -236,6 +238,11 @@ function SshConnectionDialog({ backend, target, onClose, onSaved }: Props) {
             continue;
           }
           setTest({ kind: 'fail', message: e.problem.kind === 'unknown' ? '已取消：未接受主机密钥' : e.message });
+          return;
+        }
+        // 服务器只支持旧算法、表单里又没勾（docs/specs/legacy-algorithms.md）：提示去勾，不弹框
+        if (e instanceof LegacyAlgorithmsError && !form.advanced.legacyAlgorithms) {
+          setTest({ kind: 'fail', message: LEGACY_TEST_HINT });
           return;
         }
         const message = e instanceof Error ? e.message : String(e);
@@ -516,6 +523,23 @@ function SshConnectionDialog({ backend, target, onClose, onSaved }: Props) {
                 <option key={t}>{t}</option>
               ))}
             </select>
+            <span className="edit__rule" />
+            {/* 旧加密算法（docs/specs/legacy-algorithms.md）：只有 SSH 连接有，远程桌面用 RdpConnectionDialog */}
+            <span className="lbl">加密算法</span>
+            <div className="edit__stack">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={form.advanced.legacyAlgorithms === true}
+                  aria-describedby="e-legacy-hint"
+                  onChange={(e) => patch({ advanced: { ...form.advanced, legacyAlgorithms: e.target.checked } })}
+                />
+                允许旧加密算法
+              </label>
+              <span id="e-legacy-hint" className="muted edit__hint">
+                适用于不支持新算法的旧设备，如交换机、路由器。连接时仍优先使用新算法；实际使用旧算法时，状态栏将标黄提示。
+              </span>
+            </div>
           </div>
         </div>
 

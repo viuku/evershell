@@ -64,8 +64,10 @@ rule "services/sync/src 里在 limit.ts、node.ts 以外读了 CF-Connecting-IP 
 # 坑：aws-lc-rs 编不出 WASM，加密后端只用 ring。查的是实际编译的依赖图（所有平台，不含测试专用的依赖），
 # 不查 Cargo.lock：sspi 默认开着 rustls?/aws-lc-rs 这种弱依赖特性，Cargo.lock 里会出现 aws-lc-rs，但并不编译它
 # （pitfalls.md「Cargo.lock 里有 aws-lc-rs，实际并不编译」）。cargo tree 跑不起来时把报错当成违反打印出来，不悄悄放过
+# 先跑一遍只看成没成、顺便把依赖下载好，第二遍只取正常输出：下载时的「Downloaded aws-lc-rs」打在报错输出里，
+# 混进来会误报（2026-12-16 GitHub 上换了依赖、没有缓存时遇到）
 rule "实际编译的依赖里出现了 aws-lc（只能用 ring，见 pitfalls.md；用 cargo tree -e normal,build --target all -i aws-lc-rs 找是谁拉进来的）" \
-  sh -c 'out=$(cargo tree -e normal,build --target all --prefix none 2>&1) || { printf "cargo tree 运行失败：%s\n" "$out" | head -5; exit 0; }; printf "%s\n" "$out" | grep -i "aws-lc" | sed "s/ (\*)\$//" | sort -u'
+  sh -c 'tree() { cargo tree -e normal,build --target all --prefix none; }; err=$(tree 2>&1 >/dev/null) || { printf "cargo tree 运行失败：%s\n" "$err" | head -5; exit 0; }; tree 2>/dev/null | grep -i "aws-lc" | sed "s/ (\*)\$//" | sort -u'
 
 if [ $failed = 0 ]; then
   echo "守则检查全部通过"

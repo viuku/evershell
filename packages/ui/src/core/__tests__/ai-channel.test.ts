@@ -310,6 +310,7 @@ class FakeManager implements AiSessionHost {
       altScreen: false,
       kind: 'ssh',
       rdp: null,
+      legacy: [],
     };
     const tab: TabInfo = { id, session: info, info: null };
     const tabs = replace ? this.snapshot.tabs.map((t) => (t.id === replace ? tab : t)) : [...this.snapshot.tabs, tab];

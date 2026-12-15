@@ -369,6 +369,100 @@
   font-family: var(--mono);
 }
 
+/* 用了旧加密算法（docs/specs/legacy-algorithms.md）：地址后面的黄色小标签，大小同「AI」徽标（styles/ai.css）。
+   字色用 --group-3-fg：--group-3 和 --warn 深浅色下都是同一个颜色，这组前景色就是给它配的（浅色白字、深色深字） */
+.legacy-badge {
+  position: relative;
+  display: inline-flex;
+}
+
+.legacy-badge__btn {
+  display: inline-grid;
+  place-items: center;
+  height: 14px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--warn);
+  color: var(--group-3-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.2px;
+}
+
+.legacy-badge__btn:hover,
+.legacy-badge__btn[aria-expanded='true'] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 30%, transparent);
+}
+
+.legacy-badge__btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 单击标签弹出的说明框，样式同远程桌面状态条上锁的弹出框（styles/rdp.css 的 .rdp-lock__pop） */
+.legacy-pop {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: -4px;
+  z-index: 45;
+  /* 底部一句说明和「连接设置…」按钮排得下一行（设计稿第 3 块） */
+  width: 310px;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bar);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 11.5px;
+  white-space: normal;
+  user-select: text;
+}
+
+.legacy-pop__title {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.legacy-pop__list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 10px;
+  margin: 0;
+}
+
+.legacy-pop__list dt,
+.legacy-pop__list dd {
+  margin: 0;
+}
+
+.legacy-pop__list dd {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.legacy-pop__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.legacy-pop__foot .muted {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.legacy-pop__foot .btn {
+  flex: 0 0 auto;
+}
+
 /* ---------- 下拉菜单 / 右键菜单 ---------- */
 
 .dropdown {

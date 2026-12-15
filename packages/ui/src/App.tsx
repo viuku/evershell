@@ -20,7 +20,7 @@ import { RemoteEditContext, type RemoteEditApi } from './components/editor/remot
 import { ConnectionManager } from './components/manager/ConnectionManager';
 import { InfoTabView } from './components/monitor/InfoTabView';
 import { RdpView } from './components/rdp/RdpView';
-import { EditConnectionDialog } from './components/manager/EditConnectionDialog';
+import { EditConnectionDialog, type EditPage } from './components/manager/EditConnectionDialog';
 import { NewTabPage } from './components/newtab/NewTabPage';
 import type { BottomTab } from './components/panels/BottomPanels';
 import { SessionView } from './components/SessionView';
@@ -228,6 +228,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   /** 搜索框开在哪个标签上；seq 每按一次快捷键加一，用来重新选中输入框 */
   const [find, setFind] = useState<{ id: string; seq: number } | null>(null);
   const [editing, setEditing] = useState<ServerRecord | null>(null);
+  /** 连接设置先显示哪一页：状态栏旧算法说明框里的「连接设置…」直接到「高级」页 */
+  const [editPage, setEditPage] = useState<EditPage | undefined>();
   const [aiOpen, setAiOpen] = useState(false);
   const hosts = useStore(hostsStore);
   const savedServer = getServer(hosts, session?.serverId);
@@ -808,7 +810,21 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           ) : (
             <NewTabPage onConnect={(s) => void connectServer(s)} onOpenManager={() => openManager()} />
           )}
-          {!immersive && <StatusBar session={session} monitor={monitor} onStopAi={stopAi} />}
+          {!immersive && (
+            <StatusBar
+              session={session}
+              monitor={monitor}
+              onStopAi={stopAi}
+              onEditConnection={
+                editableServer
+                  ? () => {
+                      setEditPage('advanced');
+                      setEditing(editableServer);
+                    }
+                  : null
+              }
+            />
+          )}
         </div>
         {managerOpen && (
           <ConnectionManager
@@ -822,7 +838,16 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           />
         )}
         {editing && (
-          <EditConnectionDialog backend={backend} target={{ mode: 'edit', server: editing }} onClose={() => setEditing(null)} onSaved={() => {}} />
+          <EditConnectionDialog
+            backend={backend}
+            target={{ mode: 'edit', server: editing }}
+            initialPage={editPage}
+            onClose={() => {
+              setEditing(null);
+              setEditPage(undefined);
+            }}
+            onSaved={() => {}}
+          />
         )}
         {syncOpen && <SyncDialog onClose={() => setSyncOpen(false)} />}
         {backupOpen && backend.backup && (

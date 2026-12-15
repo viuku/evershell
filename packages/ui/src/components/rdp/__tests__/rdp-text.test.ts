@@ -42,6 +42,7 @@ function session(patch: Partial<SessionInfo> = {}, rdp: Partial<RdpTabState> = {
     altScreen: false,
     kind: 'rdp',
     rdp: rdpState(rdp),
+    legacy: [],
     ...patch,
   };
 }

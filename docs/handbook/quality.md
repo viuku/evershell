@@ -28,6 +28,7 @@
    - 主机含 `keypass`、认证方式选「公钥」（私钥库里导入一段随便的 `-----BEGIN OPENSSH PRIVATE KEY-----` 文字，名称要填）：私钥之后弹密码框要密码，填 `wrong` 报密码不对，勾「记住密码」后重连不再问。和 `otp` 一起用（如 `keypass-otp.local`）看私钥 + 密码 + 验证码三步。
    - 密码留空时只有主机含 `nopass` 能直接连上（模拟不要密码的服务器）；其他主机先报认证失败，再弹框要密码。
    - 远程桌面（2026-12-10）：连接列表里预置了三台假的远程桌面（win-test、win-changed、win-drop，密码已存好），也可以在「新建连接」按钮的下拉里选「远程桌面连接」新建。第一次连照样先弹证书确认；主机含 `changed` 看「证书已改变」，含 `drop` 连上 5 秒后像断网一样断开，看自动重连；含 `fail` 连不上；密码填 `wrong` 认证失败。完整约定在 `packages/ui/src/mock/mock-rdp.ts` 开头的注释。
+   - 旧加密算法（2026-12-16）：连接列表里预置了「老交换机」（192.168.1.1，密码已存好），主机含 `legacy` 的也算：只支持旧算法，先弹「仅支持旧加密算法」的安全警告，允许后连上，状态栏地址后面出现黄色「旧算法」标签，单击看说明框；快速连接填 `legacy-nopass.lan` 时弹框里没有「允许并保存」。在 `?mock` 里点过「允许并保存」后再连不弹框，要先到「高级」页取消勾选。小窗里看用 `?mock&view=session-window&kind=legacy`。完整约定在 `packages/ui/src/mock/mock-legacy.ts` 开头的注释。
    - 云同步（左上角「同步状态」）：假同步服务器只在内存里，刷新页面就没了（之后状态是「需重新登录」，点「退出同步」重来）。每个地址都预置了账号 `demo`、同步密码 `demo1234`，登录能看到合并结果；地址含 `invite` 时注册要邀请码 `evershell`，含 `closed` 时不开放注册，含 `offline` 时连不上。
 
    连接列表存在浏览器里，下次还在（5173 和 5174 各存各的）。
@@ -100,6 +101,7 @@
 | 远程桌面的协议数据（证书指纹和记录行、按键表、画面矩形、剪贴板、声音解码） | 单元测试 | `crates/rdp-core/src` 各文件里 |
 | 远程桌面的连接路径（证书在凭据之前、冒充者过不了 TLS、认证失败、取消） | 进程内的假 RDP 服务器 | `apps/desktop/src-tauri/tests/rdp.rs` |
 | 网页链路 | `scripts/e2e-web-ssh.mjs` | |
+| 桌面端命令交给界面的结构化返回、错误（新加或改字段时） | 单元测试把它序列化成 JSON，逐个核对界面读的字段名（serde 的 `rename_all` 写在带标签的枚举上只改变体名，不改变体里的字段名，要另加 `rename_all_fields`；2026-12-16 旧算法的错误漏了它，桌面端只报错、不弹询问框，`?mock` 和内核测试都看不出来）。照 `commands.rs` 的 `connect_error_fields_match_the_frontend` 写 | 和命令放一起，如 `apps/desktop/src-tauri/src/commands.rs` |
 | 修 bug | 能写就先写一个会失败的测试 | 跟着被测代码 |
 
 界面目前没有自动化测试，靠网页版 `?mock` 看。终端显示的手测清单在 [compatibility.md](compatibility.md#终端显示)。
