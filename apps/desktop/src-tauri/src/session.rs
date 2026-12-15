@@ -57,11 +57,15 @@ pub struct SessionOptions {
     pub charset: Charset,
     /// None 时服务器要人回答的提问会报错（内核没有 prompter）
     pub on_question: Option<OnQuestion>,
+    /// 允许旧加密算法（docs/specs/legacy-algorithms.md）
+    pub legacy_algorithms: bool,
 }
 
 pub struct Connected {
     pub id: SessionId,
     pub fingerprint: Option<String>,
+    /// 这次连接用到的旧算法，没用到为空
+    pub legacy: Vec<ssh_core::LegacyAlgorithm>,
 }
 
 enum Op {
@@ -157,6 +161,7 @@ impl SessionManager {
         if let Some(secs) = options.keepalive_secs {
             cfg.set_keepalive_secs(secs);
         }
+        cfg.legacy_algorithms = options.legacy_algorithms;
         if let Some(ask) = options.on_question {
             let (prompter, questions) = Prompter::new();
             cfg.prompter = Some(prompter);
@@ -166,6 +171,7 @@ impl SessionManager {
         // 提问的通道到这里关掉：转交提问的任务随之结束、清掉它留下的条目
         drop(cfg);
         let fingerprint = conn.host_key_fingerprint().map(str::to_owned);
+        let legacy = conn.legacy_algorithms();
         let (shell, mut events) = conn
             .open_shell_with(term, options.charset, params.cols, params.rows)
             .await?;
@@ -221,7 +227,7 @@ impl SessionManager {
         });
 
         log::info!("[{id}] 已连接 {:?}:{}", params.host, params.port);
-        Ok(Connected { id, fingerprint })
+        Ok(Connected { id, fingerprint, legacy })
     }
 
     /// 把内核的提问编上号交给 `ask`（界面），回答经 [`Self::answer`] 送回。连接结束（`cfg` 丢掉）后

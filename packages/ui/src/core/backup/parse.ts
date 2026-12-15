@@ -105,6 +105,8 @@ function cleanAdvanced(raw: unknown): AdvancedOptions {
       typeof keepAlive === 'number' && Number.isFinite(keepAlive) && keepAlive >= 0 ? keepAlive : DEFAULT_ADVANCED.keepAliveSecs,
     encoding: strOr(a.encoding, DEFAULT_ADVANCED.encoding),
     termType: strOr(a.termType, DEFAULT_ADVANCED.termType),
+    // 只认 true（docs/specs/legacy-algorithms.md）
+    legacyAlgorithms: a.legacyAlgorithms === true,
   };
 }
 

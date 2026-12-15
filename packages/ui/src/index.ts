@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-export { HostKeyError, RdpAuthError, RdpCertError } from './types';
+export { HostKeyError, LegacyAlgorithmsError, RdpAuthError, RdpCertError } from './types';
 export type {
   AiWindowHost,
   AuthConfig,
@@ -18,6 +18,8 @@ export type {
   KdfParams,
   KeyboardInteractiveRequest,
   KnownHostEntry,
+  LegacyAlgorithm,
+  LegacyAlgorithmKind,
   LocalRename,
   LocalTextFile,
   ManagerWindowHost,

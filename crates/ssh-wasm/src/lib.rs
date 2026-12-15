@@ -37,6 +37,8 @@ pub struct WebSession {
     output: OutputAck,
     conn: Arc<Connection>,
     fingerprint: Option<String>,
+    /// 这次连接用到的旧算法（docs/specs/legacy-algorithms.md）
+    legacy: Vec<ssh_core::LegacyAlgorithm>,
     monitor: RefCell<Option<MonitorHandle>>,
     /// 采样时顺带多取哪些数据；记在会话上，重新开始采样时带上
     detail: Cell<MonitorDetail>,
@@ -55,7 +57,8 @@ impl WebSession {
     /// `encoding` 是服务器的字符编码（UTF-8、GBK、Big5），`keepalive_secs` 是心跳间隔（0 不发）。
     /// `on_keyboard_interactive(request)` 在键盘交互认证（二次验证）要问用户时调，request 见 types.ts 的
     /// KeyboardInteractiveRequest，返回 Promise：字符串数组是回答，null、别的值或者出错都算取消
-    /// （docs/specs/keyboard-interactive.md）
+    /// （docs/specs/keyboard-interactive.md）。`legacy_algorithms` 是「允许旧加密算法」（docs/specs/legacy-algorithms.md）；
+    /// 没允许、服务器又只支持旧算法时抛出 `{ kind: 'legacyAlgorithms', message, algorithmKind, offered }`
     #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         relay_url: String,
@@ -74,6 +77,7 @@ impl WebSession {
         encoding: Option<String>,
         keepalive_secs: Option<u32>,
         on_keyboard_interactive: Option<Function>,
+        legacy_algorithms: Option<bool>,
     ) -> Result<WebSession, JsValue> {
         console_error_panic_hook::set_once();
 
@@ -92,6 +96,7 @@ impl WebSession {
         if let Some(secs) = keepalive_secs {
             cfg.set_keepalive_secs(secs);
         }
+        cfg.legacy_algorithms = legacy_algorithms.unwrap_or(false);
         if let Some(ask) = on_keyboard_interactive {
             // JS 函数不能跨线程，放在本地任务里调；连接结束（cfg 丢掉）后通道关闭，任务跟着结束
             let (prompter, mut questions) = Prompter::new();
@@ -113,10 +118,24 @@ impl WebSession {
                 }
                 return Err(to_js(&HostKeyThrow { kind: "hostKey", problem: *problem })?);
             }
+            Err(e @ ssh_core::Error::LegacyAlgorithms { .. }) => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct LegacyThrow {
+                    kind: &'static str,
+                    message: String,
+                    algorithm_kind: ssh_core::LegacyKind,
+                    offered: Vec<String>,
+                }
+                let message = e.to_string();
+                let ssh_core::Error::LegacyAlgorithms { kind, offered } = e else { unreachable!() };
+                return Err(to_js(&LegacyThrow { kind: "legacyAlgorithms", message, algorithm_kind: kind, offered })?);
+            }
             Err(e) => return Err(js_err(e).into()),
         };
         drop(cfg);
         let fingerprint = conn.host_key_fingerprint().map(str::to_owned);
+        let legacy = conn.legacy_algorithms();
         let (shell, mut events) = conn
             .open_shell_with(term, charset, cols, rows)
             .await
@@ -163,6 +182,7 @@ impl WebSession {
             output,
             conn,
             fingerprint,
+            legacy,
             monitor: RefCell::new(None),
             detail: Cell::new(MonitorDetail::default()),
         })
@@ -171,6 +191,12 @@ impl WebSession {
     #[wasm_bindgen(getter, js_name = hostKeyFingerprint)]
     pub fn host_key_fingerprint(&self) -> Option<String> {
         self.fingerprint.clone()
+    }
+
+    /// 这次连接用到的旧算法：`[{ kind, name }]`，kind 是 kex、hostKey、cipher、mac；没用到是空数组
+    #[wasm_bindgen(getter, js_name = legacyAlgorithms)]
+    pub fn legacy_algorithms(&self) -> Result<JsValue, JsError> {
+        to_js(&self.legacy)
     }
 
     pub fn write(&self, data: &[u8]) {

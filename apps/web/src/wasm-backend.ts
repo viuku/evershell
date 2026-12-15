@@ -1,11 +1,13 @@
 import init, { backupOpen, backupSeal, WebSession } from '@evershell/ssh-wasm';
-import { browserDownload, HostKeyError } from '@evershell/ui';
+import { browserDownload, HostKeyError, LegacyAlgorithmsError } from '@evershell/ui';
 import type {
   ConnectOptions,
   CopyItem,
   FileEntry,
   HostKeyProblem,
   KeyboardInteractiveRequest,
+  LegacyAlgorithm,
+  LegacyAlgorithmKind,
   MonitorDetail,
   MonitorSnapshot,
   PermScope,
@@ -25,10 +27,20 @@ function rethrow(err: unknown): never {
   throw err instanceof Error ? err : new Error(String(err));
 }
 
-/** 指纹没通过时 WASM 抛的是 { kind: 'hostKey', problem }，见 crates/ssh-wasm 的 connect */
+/**
+ * 指纹没通过时 WASM 抛的是 { kind: 'hostKey', problem }；服务器只支持旧算法、这次又没允许时是
+ * { kind: 'legacyAlgorithms', message, algorithmKind, offered }。见 crates/ssh-wasm 的 connect
+ */
 function connectError(err: unknown): never {
-  if (err && typeof err === 'object' && (err as { kind?: unknown }).kind === 'hostKey') {
+  const kind = err && typeof err === 'object' ? (err as { kind?: unknown }).kind : undefined;
+  if (kind === 'hostKey') {
     throw new HostKeyError((err as { problem: HostKeyProblem }).problem);
+  }
+  if (kind === 'legacyAlgorithms') {
+    const e = err as { message?: unknown; algorithmKind?: unknown; offered?: unknown };
+    if (typeof e.message === 'string' && typeof e.algorithmKind === 'string' && Array.isArray(e.offered)) {
+      throw new LegacyAlgorithmsError(e.message, e.algorithmKind as LegacyAlgorithmKind, e.offered.filter((x): x is string => typeof x === 'string'));
+    }
   }
   rethrow(err);
 }
@@ -82,9 +94,13 @@ const noSecrets: SecretStore = {
 
 class WasmSession implements SshSession {
   readonly hostKeyFingerprint: string | null;
+  /** 这次连接用到的旧算法（docs/specs/legacy-algorithms.md），连上时取一次，之后不变 */
+  readonly legacyAlgorithms: LegacyAlgorithm[];
 
   constructor(private readonly inner: WebSession) {
     this.hostKeyFingerprint = inner.hostKeyFingerprint ?? null;
+    const legacy: unknown = inner.legacyAlgorithms;
+    this.legacyAlgorithms = Array.isArray(legacy) ? (legacy as LegacyAlgorithm[]) : [];
   }
 
   // 写操作在 WASM 里排进同一个队列，按调用顺序发出
@@ -229,6 +245,8 @@ export function createWasmBackend(getRelay: () => RelayConfig): SshBackend {
         opts.keepAliveSecs ?? null,
         // 二次验证：WASM 调它、等它的 Promise（docs/specs/keyboard-interactive.md）
         ask ? (req: KeyboardInteractiveRequest) => ask(req) : null,
+        // 允许旧加密算法（docs/specs/legacy-algorithms.md）
+        opts.legacyAlgorithms ?? false,
       ).catch(connectError);
 
       return new WasmSession(session);

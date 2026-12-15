@@ -13,7 +13,8 @@ use russh::server::{self, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use ssh_core::{
     Auth, Charset, ConnectConfig, Connection, Error, HostKey, HostKeyCheck, HostKeyProblem, KbdAnswers, KbdPrompt,
-    KbdRequest, OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, OutputAck, Prompter, Shell, ShellEvent, connect_tcp, known_hosts,
+    KbdRequest, LegacyAlgorithm, LegacyKind, OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, OutputAck, Prompter, Shell, ShellEvent,
+    connect_tcp, known_hosts,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -1422,4 +1423,133 @@ async fn refused_port_is_the_network_step() {
     let err = connect_tcp("127.0.0.1", 1).await.err().unwrap();
     assert!(matches!(err, Error::Connect(_)), "{err}");
     assert_eq!(err.to_string(), "无法建立网络连接：服务器拒绝连接，该端口可能未开放 SSH 服务，或被防火墙拦截");
+}
+
+// ---------- 旧算法（docs/specs/legacy-algorithms.md） ----------
+
+/// 服务端只开 `preferred` 里的算法，主机密钥用 `host`
+async fn start_legacy_server(preferred: russh::Preferred, host: PrivateKey) -> u16 {
+    let config = Arc::new(server::Config {
+        keys: vec![host],
+        preferred,
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let mut server = EchoServer {
+        allowed_keys: vec![],
+        interrupted: Arc::new(AtomicBool::new(false)),
+        auth_log: AuthLog::default(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { server.run_on_socket(config, &listener).await });
+    port
+}
+
+async fn connect_legacy(port: u16, check: HostKeyCheck, allow: bool) -> ssh_core::Result<Connection> {
+    let stream = connect_tcp("127.0.0.1", port).await?;
+    let mut cfg = ConnectConfig::new(check);
+    cfg.legacy_algorithms = allow;
+    Connection::connect(stream, "tester", Auth::Password("secret".into()), &cfg).await
+}
+
+fn legacy(kind: LegacyKind, name: &str) -> LegacyAlgorithm {
+    LegacyAlgorithm { kind, name: name.into() }
+}
+
+/// 老交换机的典型配置：密钥交换、加密、校验都只有旧的
+#[tokio::test]
+async fn legacy_only_server_needs_the_switch() {
+    let only_old = russh::Preferred {
+        kex: Cow::Borrowed(&[russh::kex::DH_G14_SHA1]),
+        cipher: Cow::Borrowed(&[russh::cipher::AES_128_CBC]),
+        mac: Cow::Borrowed(&[russh::mac::HMAC_SHA1]),
+        ..Default::default()
+    };
+    let port = start_legacy_server(only_old, keys().host.clone()).await;
+
+    // 没开开关：认出“开了就能连”，报专门的错，不发密码
+    let err = connect_legacy(port, HostKeyCheck::AcceptAny, false).await.err().expect("没开开关不该连上");
+    assert_eq!(err.to_string(), "无法与服务器协商密钥交换算法：服务器仅支持旧加密算法（diffie-hellman-group14-sha1）");
+    let Error::LegacyAlgorithms { kind, offered } = err else { panic!("应是旧算法的错") };
+    assert_eq!((kind, offered), (LegacyKind::Kex, vec!["diffie-hellman-group14-sha1".to_string()]));
+
+    // 开了：能连上，报出用了哪些旧算法，终端照常收发
+    let conn = connect_legacy(port, HostKeyCheck::AcceptAny, true).await.unwrap();
+    assert_eq!(
+        conn.legacy_algorithms(),
+        vec![
+            legacy(LegacyKind::Kex, "diffie-hellman-group14-sha1"),
+            legacy(LegacyKind::Cipher, "aes128-cbc"),
+            legacy(LegacyKind::Mac, "hmac-sha1"),
+        ]
+    );
+    let (shell, mut rx) = open_shell(&conn).await;
+    shell.write(b"hello legacy").await.unwrap();
+    read_until(&mut rx, "hello legacy").await;
+}
+
+/// 只有加密是旧的（3DES）：只报这一类；校验用的是新的 hmac-sha2，不算
+#[tokio::test]
+async fn only_the_old_category_is_reported() {
+    let port = start_legacy_server(
+        russh::Preferred { cipher: Cow::Borrowed(&[russh::cipher::TRIPLE_DES_CBC]), ..Default::default() },
+        keys().host.clone(),
+    )
+    .await;
+    let err = connect_legacy(port, HostKeyCheck::AcceptAny, false).await.err().expect("没开开关不该连上");
+    assert!(matches!(&err, Error::LegacyAlgorithms { kind: LegacyKind::Cipher, offered } if offered == &["3des-cbc"]), "{err}");
+    let conn = connect_legacy(port, HostKeyCheck::AcceptAny, true).await.unwrap();
+    assert_eq!(conn.legacy_algorithms(), vec![legacy(LegacyKind::Cipher, "3des-cbc")]);
+}
+
+/// 服务器新旧都支持：开着开关也选新算法，什么都不标
+#[tokio::test]
+async fn new_algorithms_still_win_with_the_switch_on() {
+    let mut both = russh::Preferred::default();
+    // 服务端把旧的排前面也没用：协商按客户端的顺序
+    both.kex = [&[russh::kex::DH_G14_SHA1][..], &both.kex[..]].concat().into();
+    both.cipher = [&[russh::cipher::AES_128_CBC][..], &both.cipher[..]].concat().into();
+    let port = start_legacy_server(both, keys().host.clone()).await;
+    let conn = connect_legacy(port, HostKeyCheck::AcceptAny, true).await.unwrap();
+    assert_eq!(conn.legacy_algorithms(), vec![]);
+}
+
+/// 只有 ECDH 密钥交换：要开开关才连得上，但 ECDH 不算弱算法，连上后不标
+#[tokio::test]
+async fn ecdh_needs_the_switch_but_is_not_marked() {
+    let port = start_legacy_server(
+        russh::Preferred { kex: Cow::Borrowed(&[russh::kex::ECDH_SHA2_NISTP256]), ..Default::default() },
+        keys().host.clone(),
+    )
+    .await;
+    let err = connect_legacy(port, HostKeyCheck::AcceptAny, false).await.err().expect("没开开关不该连上");
+    assert!(matches!(&err, Error::LegacyAlgorithms { kind: LegacyKind::Kex, offered } if offered == &["ecdh-sha2-nistp256"]), "{err}");
+    let conn = connect_legacy(port, HostKeyCheck::AcceptAny, true).await.unwrap();
+    assert_eq!(conn.legacy_algorithms(), vec![]);
+}
+
+/// 只有 DSA 主机密钥：开了开关能连，主机密钥照常走“尚未记录”的流程，记下后能连
+#[tokio::test]
+async fn dsa_host_key_goes_through_known_hosts() {
+    let dsa = PrivateKey::random(&mut rand::rng(), Algorithm::Dsa).unwrap();
+    let port = start_legacy_server(
+        russh::Preferred { key: Cow::Borrowed(&[Algorithm::Dsa]), ..Default::default() },
+        dsa.clone(),
+    )
+    .await;
+    let check = |known_hosts: &str| HostKeyCheck::KnownHosts { host: "127.0.0.1".into(), port, known_hosts: known_hosts.into() };
+    let err = connect_legacy(port, check(""), false).await.err().expect("没开开关不该连上");
+    assert!(matches!(&err, Error::LegacyAlgorithms { kind: LegacyKind::HostKey, offered } if offered == &["ssh-dss"]), "{err}");
+
+    let err = connect_legacy(port, check(""), true).await.err().expect("没记过的服务器不能直接连上");
+    let Error::HostKey(problem) = err else { panic!("应是指纹问题：{err}") };
+    let HostKeyProblem::Unknown { key, .. } = *problem else { panic!("应是首次连接：{problem}") };
+    assert_eq!(key.algorithm, "ssh-dss");
+    assert_eq!(key, HostKey::from_public_key(dsa.public_key()));
+
+    let line = known_hosts::line_for("127.0.0.1", port, &key);
+    let conn = connect_legacy(port, check(&line), true).await.unwrap();
+    assert_eq!(conn.legacy_algorithms(), vec![legacy(LegacyKind::HostKey, "ssh-dss")]);
 }

@@ -28,7 +28,7 @@ export interface ForwardRule {
 }
 
 /**
- * “高级”页的字段。心跳、编码、终端类型连接时生效（core/connect.ts 的 connectSettings，docs/specs/advanced-options.md）；
+ * “高级”页的字段。心跳、编码、终端类型、旧加密算法连接时生效（core/connect.ts 的 connectSettings，docs/specs/advanced-options.md）；
  * 跳板机、代理现在只存不生效
  */
 export interface AdvancedOptions {
@@ -39,6 +39,11 @@ export interface AdvancedOptions {
   keepAliveSecs: number;
   encoding: string;
   termType: string;
+  /**
+   * 允许旧加密算法（docs/specs/legacy-algorithms.md），默认 false。后来加的字段，没升格式版本：
+   * 旧数据没有这一项读成 false；读进来只认 true，别的值一律当 false
+   */
+  legacyAlgorithms: boolean;
 }
 
 /**
@@ -149,6 +154,7 @@ export const DEFAULT_ADVANCED: AdvancedOptions = {
   keepAliveSecs: 15,
   encoding: 'UTF-8',
   termType: 'xterm-256color',
+  legacyAlgorithms: false,
 };
 
 /** 以前的心跳默认值。那时这项设置不生效，存着 30 的都是没人动过的默认值 */
@@ -205,7 +211,8 @@ export function normalizeHosts(raw: unknown, fallback: HostsData): HostsData {
           auth: !rdp && ((s.auth as string) === 'key' || (s.auth as string) === 'keychain') ? 'key' : 'password',
           keyId: typeof s.keyId === 'string' ? s.keyId : null,
           keyLabel: s.keyLabel ?? null,
-          advanced: { ...DEFAULT_ADVANCED, ...(s.advanced ?? {}) },
+          // 不认识的字段原样留着（更新版本加的），免得写回时丢掉；旧加密算法只认 true
+          advanced: { ...DEFAULT_ADVANCED, ...(s.advanced ?? {}), legacyAlgorithms: s.advanced?.legacyAlgorithms === true },
           forwards: Array.isArray(s.forwards) ? s.forwards : [],
           ...(rdp ? { rdp: withRdpDefaults(s.rdp) } : {}),
           deletedAt: s.deletedAt ?? null,

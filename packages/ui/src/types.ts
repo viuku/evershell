@@ -49,6 +49,35 @@ export interface ConnectOptions {
    * 不给时服务器要人回答的提问会报错。同一次连接可能问好几轮
    */
   onKeyboardInteractive?(req: KeyboardInteractiveRequest): Promise<string[] | null>;
+  /**
+   * 允许旧加密算法（docs/specs/legacy-algorithms.md），不给就是不允许。允许时旧算法追加在新算法后面，
+   * 服务器支持新算法时照旧用新算法。没允许、服务器某一类又只支持旧算法时 connect 抛 LegacyAlgorithmsError
+   */
+  legacyAlgorithms?: boolean;
+}
+
+/** 旧算法属于哪一类，和 crates/ssh-core/src/legacy.rs 的 LegacyKind 对应：密钥交换、主机密钥、加密、校验 */
+export type LegacyAlgorithmKind = 'kex' | 'hostKey' | 'cipher' | 'mac';
+
+/** 这次连接用到的一个旧算法（ECDH 不算），和 Rust 的 LegacyAlgorithm 对应 */
+export interface LegacyAlgorithm {
+  kind: LegacyAlgorithmKind;
+  name: string;
+}
+
+/**
+ * 服务器这一类只支持旧算法，而这次连接没允许（docs/specs/legacy-algorithms.md）。连接在密钥交换时就停下了，
+ * 还没校验主机密钥、没发密码。message 是内核给的完整说明；offered 是服务器给的旧算法名（内核已清理过）
+ */
+export class LegacyAlgorithmsError extends Error {
+  constructor(
+    message: string,
+    readonly algorithmKind: LegacyAlgorithmKind,
+    readonly offered: string[],
+  ) {
+    super(message);
+    this.name = 'LegacyAlgorithmsError';
+  }
 }
 
 /** 一把服务器公钥，和 crates/ssh-core/src/known_hosts.rs 的 HostKey 对应 */
@@ -291,6 +320,11 @@ export interface CopyItem {
 
 export interface SshSession {
   readonly hostKeyFingerprint: string | null;
+  /**
+   * 这次连接用到的旧加密算法（docs/specs/legacy-algorithms.md），没用到是空数组。
+   * 只在 connect 返回的会话上有；adopt、fileAccess 拿到的不带（界面沿用搬家包里记下的）
+   */
+  readonly legacyAlgorithms?: LegacyAlgorithm[];
   /**
    * 平台后端里这条会话的编号。只给「AI 接入」的文件工具用：界面放行后把它交还平台（AiReply 的 grant.session），
    * 平台据此找到连接。没有 AI 接入的平台（网页端）不提供

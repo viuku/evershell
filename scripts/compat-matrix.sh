@@ -10,7 +10,7 @@
 #   1. 容器里：real_server 测试编成 Linux 静态程序，在服务器容器里以测试用户运行、连 127.0.0.1
 #      （它的 SFTP 部分要在服务器本机看文件，只能这样跑）。监控采到的内存总量和磁盘列表也记进汇总，
 #      其中 debian13、alpine 两台限制了内存（见 mem_limit），应显示限制的大小
-#   2. 探针（也在容器里）：主机密钥、钥匙对不上能否拦下、密码、走 PAM 的键盘交互、旧算法
+#   2. 探针（也在容器里）：主机密钥、钥匙对不上能否拦下、密码、走 PAM 的键盘交互、旧算法（开关前后各一次）
 #   3. 监控的 awk：同一份 /proc 快照分别交给 mawk、gawk、BusyBox awk，输出应一字不差
 #   4. 本机经网络：real_server 里不碰本机文件的几项、桌面端 session 测试里的终端几项，连容器
 #   5. Ctrl-C 后多久停下：同一个测试在容器里（不经转发）和本机（经两层转发）各跑一次，
@@ -233,7 +233,9 @@ fn auth() -> Auth {
 async fn attempt(host: &str, port: u16, known_hosts: String) -> Result<Connection, Error> {
     let user = std::env::var("PROBE_USER").unwrap();
     let stream = connect_tcp(host, port).await?;
-    let cfg = ConnectConfig::new(HostKeyCheck::KnownHosts { host: host.into(), port, known_hosts });
+    let mut cfg = ConnectConfig::new(HostKeyCheck::KnownHosts { host: host.into(), port, known_hosts });
+    // 连接设置的「允许旧加密算法」（docs/specs/legacy-algorithms.md）
+    cfg.legacy_algorithms = std::env::var("PROBE_LEGACY").is_ok();
     Connection::connect(stream, &user, auth(), &cfg).await
 }
 
@@ -272,6 +274,10 @@ async fn probe() {
             match conn.exec("echo probe-ok").await {
                 Ok(out) => println!("PROBE auth OK（连接加认证 {took} 毫秒）exec={:?}", out.stdout_lossy().trim()),
                 Err(e) => println!("PROBE auth OK, exec FAIL {e}"),
+            }
+            let legacy: Vec<String> = conn.legacy_algorithms().into_iter().map(|a| a.name).collect();
+            if !legacy.is_empty() {
+                println!("PROBE legacy 用到的旧算法：{}", legacy.join("、"));
             }
             let _ = conn.disconnect().await;
         }
@@ -506,8 +512,10 @@ EOF
     echo "私钥 + 键盘交互，没存密码："
     probe ubuntu2404 22122 "PROBE_KEY=$home/client_key"
     while read -r port label; do
-      echo "旧算法 $port（$label），密码："
+      echo "旧算法 $port（$label），密码，没开「允许旧加密算法」："
       probe ubuntu2004 "$port" PROBE_PASSWORD
+      echo "旧算法 $port（$label），密码，开了「允许旧加密算法」："
+      probe ubuntu2004 "$port" PROBE_PASSWORD PROBE_LEGACY=1
     done <<EOF
 $LEGACY
 EOF

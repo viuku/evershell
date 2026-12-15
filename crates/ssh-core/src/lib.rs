@@ -9,6 +9,7 @@
 mod auth;
 mod charset;
 mod flow;
+pub mod legacy;
 pub mod keys;
 pub mod known_hosts;
 pub mod monitor;
@@ -36,6 +37,7 @@ pub use auth::{KbdAnswers, KbdPrompt, KbdQuestion, KbdRequest, Prompter};
 pub use charset::{Charset, OutputDecoder};
 pub use flow::{OUTPUT_ACK_BATCH, OUTPUT_HIGH_WATER, OutputAck};
 pub use known_hosts::{HostKey, KnownEntry};
+pub use legacy::{LegacyAlgorithm, LegacyKind};
 pub use monitor::{
     CpuDetail, CpuGroup, IfaceStat, MonitorDetail, MonitorHandle, MonitorSnapshot, ProcDetail, SocketRow, SocketTable,
     SystemInfo,
@@ -71,6 +73,10 @@ pub enum Error {
     /// 服务器指纹没通过校验，连接在发送密码之前就停下了。界面据此弹确认框或警告
     #[error("{0}")]
     HostKey(Box<HostKeyProblem>),
+    /// 没开「允许旧加密算法」，服务器这一类只给了旧算法，打开就能连（docs/specs/legacy-algorithms.md）。
+    /// 界面据此弹框问要不要允许；`offered` 是服务器给的那几个旧算法（已清理）
+    #[error("无法与服务器协商{}：服务器仅支持旧加密算法（{}）", .kind.label(), .offered.join("、"))]
+    LegacyAlgorithms { kind: LegacyKind, offered: Vec<String> },
     #[error("{}", text::describe_io(.0))]
     Io(#[from] std::io::Error),
     /// 建连接时的问题，文字已是完整的中文说明，并写明断在哪一步：解析域名、建立网络连接（「无法建立网络连接：」开头）、
@@ -207,6 +213,8 @@ pub struct ConnectConfig {
     pub prompter: Option<Prompter>,
     /// 每次问用户最多等多久，到时中止连接
     pub prompt_timeout: Duration,
+    /// 连接设置的「允许旧加密算法」：在默认列表后面追加旧算法（[`legacy`]）。默认不允许
+    pub legacy_algorithms: bool,
 }
 
 /// 心跳间隔的上限。浏览器的定时器超过约 24.8 天会立刻触发，一小时已经足够
@@ -237,6 +245,7 @@ impl ConnectConfig {
             auth_timeout: Duration::from_secs(30),
             prompter: None,
             prompt_timeout: Duration::from_secs(120),
+            legacy_algorithms: false,
         }
     }
 
@@ -278,6 +287,8 @@ struct Client {
     server_message: Arc<Mutex<Option<String>>>,
     /// 服务器的 SSH 标识行（如 `SSH-2.0-OpenSSH_7.4`，已清理），第一次密钥交换完成时记下
     server_id: Arc<Mutex<Option<String>>>,
+    /// 最近一次密钥交换用到的旧算法（[`legacy::used`]）
+    legacy: Arc<Mutex<Vec<LegacyAlgorithm>>>,
     dead_after: Option<Duration>,
 }
 
@@ -310,13 +321,17 @@ impl client::Handler for Client {
     async fn kex_done(
         &mut self,
         _shared_secret: Option<&[u8]>,
-        _names: &russh::Names,
+        names: &russh::Names,
         session: &mut client::Session,
     ) -> std::result::Result<(), Self::Error> {
-        let mut id = self.server_id.lock().unwrap();
-        if id.is_none() {
-            *id = Some(text::untrusted(&String::from_utf8_lossy(session.remote_sshid()), 200));
+        {
+            let mut id = self.server_id.lock().unwrap();
+            if id.is_none() {
+                *id = Some(text::untrusted(&String::from_utf8_lossy(session.remote_sshid()), 200));
+            }
         }
+        // 每次密钥交换（含连上以后的重新协商）都按这次的结果记
+        *self.legacy.lock().unwrap() = legacy::used(names);
         Ok(())
     }
 
@@ -355,9 +370,13 @@ impl client::Handler for Client {
 }
 
 /// 记录里有这台服务器的钥匙时，让服务器优先出示那些类型（其余顺序照 russh 默认），
-/// 免得记的是 RSA、服务器默认先给 Ed25519，被当成没见过的服务器
-fn preferred_for(check: &HostKeyCheck) -> Preferred {
+/// 免得记的是 RSA、服务器默认先给 Ed25519，被当成没见过的服务器。
+/// `legacy` 时先在每一类后面追加旧算法（记录里是 ssh-dss 的，ssh-dss 同样排到前面）
+fn preferred_for(check: &HostKeyCheck, legacy: bool) -> Preferred {
     let mut preferred = Preferred::default();
+    if legacy {
+        legacy::append(&mut preferred);
+    }
     if let HostKeyCheck::KnownHosts { host, port, known_hosts } = check {
         let known = known_hosts::known_algorithms(known_hosts, host, *port);
         if !known.is_empty() {
@@ -435,6 +454,7 @@ fn step_error(stage: Stage, how: Dropped, server_message: Option<String>) -> Err
 pub struct Connection {
     handle: Handle<Client>,
     host_key_fingerprint: Option<String>,
+    legacy: Arc<Mutex<Vec<LegacyAlgorithm>>>,
     close_reason: Arc<Mutex<Option<String>>>,
     // SFTP 会话按需打开一次，之后共用
     sftp: tokio::sync::Mutex<Option<Sftp>>,
@@ -455,7 +475,7 @@ impl Connection {
         let config = Arc::new(client::Config {
             keepalive_interval: cfg.keepalive_interval,
             keepalive_max: cfg.keepalive_max,
-            preferred: preferred_for(&cfg.host_key),
+            preferred: preferred_for(&cfg.host_key, cfg.legacy_algorithms),
             ..Default::default()
         });
         let problem = Arc::new(Mutex::new(None));
@@ -463,6 +483,7 @@ impl Connection {
         let close_reason = Arc::new(Mutex::new(None));
         let server_message = Arc::new(Mutex::new(None));
         let server_id = Arc::new(Mutex::new(None));
+        let legacy = Arc::new(Mutex::new(Vec::new()));
         let client = Client {
             host_key: cfg.host_key.clone(),
             problem: problem.clone(),
@@ -470,6 +491,7 @@ impl Connection {
             close_reason: close_reason.clone(),
             server_message: server_message.clone(),
             server_id: server_id.clone(),
+            legacy: legacy.clone(),
             dead_after: cfg.dead_after(),
         };
         let server_said = || server_message.lock().unwrap().take();
@@ -480,6 +502,12 @@ impl Connection {
             Some(Err(e)) => {
                 if let Some(p) = problem.lock().unwrap().take() {
                     return Err(Error::HostKey(Box::new(p)));
+                }
+                if !cfg.legacy_algorithms
+                    && let Some((kind, offered)) = legacy::needed(&e)
+                {
+                    log::info!("服务器只支持旧算法（{}）：{offered:?}", kind.label());
+                    return Err(Error::LegacyAlgorithms { kind, offered });
                 }
                 let got_banner = guard.received() > 0;
                 // russh 的错误文字里可能带着服务器给的内容（算法名之类），清理后再进日志
@@ -513,6 +541,7 @@ impl Connection {
         Ok(Self {
             handle,
             host_key_fingerprint,
+            legacy,
             close_reason,
             sftp: tokio::sync::Mutex::new(None),
         })
@@ -521,6 +550,11 @@ impl Connection {
     /// 服务器公钥的 SHA256 指纹，格式同 `ssh-keygen -l`
     pub fn host_key_fingerprint(&self) -> Option<&str> {
         self.host_key_fingerprint.as_deref()
+    }
+
+    /// 最近一次密钥交换用到的旧算法（ECDH 不算），没用到为空（docs/specs/legacy-algorithms.md）
+    pub fn legacy_algorithms(&self) -> Vec<LegacyAlgorithm> {
+        self.legacy.lock().unwrap().clone()
     }
 
     /// 打开一个分配了 PTY 的交互式 shell。远端输出通过返回的接收端逐条送出。

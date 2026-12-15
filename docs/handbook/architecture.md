@@ -151,6 +151,7 @@ packages/ui  ── 界面和业务逻辑（React + TS），桌面端、网页�
 | 心跳、断线原因 | `crates/ssh-core/src/lib.rs` 的 `ConnectConfig` 和 `Client::disconnected` | |
 | 终端回压 | `crates/ssh-core/src/flow.rs` + `packages/ui/src/core/output-ack.ts` | |
 | 连接参数（超时、心跳、算法） | 内核 `crates/ssh-core/src/lib.rs` 的 `ConnectConfig`（心跳默认 15 秒 × 3，握手、认证的时限）和 `Connection::connect`；TCP 和每个地址的时限在 `crates/ssh-core/src/net.rs`；网页端在 `crates/ssh-wasm` 里开 WebSocket。界面“高级”页的心跳、终端类型、编码经 `core/connect.ts` 的 `connectSettings` 进连接参数；跳板机、代理只保存、不生效 | `grep -rnE "ConnectConfig|timeout|keepalive" crates/ssh-core/src` |
+| 旧加密算法（按服务器允许） | 追加哪些、认出“开了就能连”、用到了哪些在内核 `crates/ssh-core/src/legacy.rs`（`ConnectConfig::legacy_algorithms`）；弹框在 `components/common/Dialogs.tsx`，状态栏标签在 `components/StatusBar.tsx`（[legacy-algorithms.md](../specs/legacy-algorithms.md)） | `grep -rn "legacyAlgorithms" packages/ui/src apps` |
 | 报错文字（中文说明） | 连接、SSH 协议、本机读写的错误翻译在 `crates/ssh-core/src/text.rs`；认证的在 `auth.rs`；服务器给的文字先过 `text::untrusted`（日志、报错）或 `text::untrusted_multiline`（二次验证的提示） | `grep -rn "fn describe_" crates/ssh-core/src` |
 | 二次验证（键盘交互认证） | 内核 `crates/ssh-core/src/auth.rs`；桌面端转交提问在 `apps/desktop/src-tauri/src/session.rs` 的 `forward_questions`；界面的弹框是 `Dialogs.tsx` 的 `VerifyDialog`，接线在 `session-manager.ts` 的 `setKeyboardInteractivePrompt`；假后端的主机名含 `otp` 能触发 | `grep -rln --exclude-dir={node_modules,dist,target} "KeyboardInteractive" crates apps packages` |
 | 终端的字符编码 | `crates/ssh-core/src/charset.rs`（`encoding_rs`） | |

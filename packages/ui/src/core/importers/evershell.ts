@@ -18,6 +18,7 @@ function pickAdvanced(raw: unknown): Partial<AdvancedOptions> | undefined {
   if (typeof r.keepAliveSecs === 'number') out.keepAliveSecs = r.keepAliveSecs;
   if (typeof r.encoding === 'string') out.encoding = r.encoding;
   if (typeof r.termType === 'string') out.termType = r.termType;
+  if (typeof r.legacyAlgorithms === 'boolean') out.legacyAlgorithms = r.legacyAlgorithms;
   return out;
 }
 
