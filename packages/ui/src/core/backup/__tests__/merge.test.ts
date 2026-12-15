@@ -578,7 +578,7 @@ describe('导回：不可信的备份', () => {
     const good = {
       ...server('srv_dup', { port: 70000 }),
       evil: 'rm -rf /',
-      advanced: { jumpServerId: '../srv', proxy: 'ftp', proxyPort: 99999, keepAliveSecs: -1, encoding: 5, termType: 'xterm', extra: 1 },
+      advanced: { jumpServerId: '../srv', proxy: 'ftp', proxyPort: 99999, keepAliveSecs: -1, encoding: 5, termType: 'xterm', extra: 1, legacyAlgorithms: 'yes' },
       forwards: [
         { type: 'evil' },
         'str',
@@ -610,7 +610,17 @@ describe('导回：不可信的备份', () => {
     expect(s.name).toBe('srv_dup');
     expect('evil' in s).toBe(false);
     expect(s.port).toBe(22);
-    expect(s.advanced).toEqual({ jumpServerId: null, proxy: 'none', proxyHost: '', proxyPort: 1080, keepAliveSecs: 15, encoding: 'UTF-8', termType: 'xterm' });
+    // 旧加密算法只认 true（docs/specs/legacy-algorithms.md）
+    expect(s.advanced).toEqual({
+      jumpServerId: null,
+      proxy: 'none',
+      proxyHost: '',
+      proxyPort: 1080,
+      keepAliveSecs: 15,
+      encoding: 'UTF-8',
+      termType: 'xterm',
+      legacyAlgorithms: false,
+    });
     expect(s.forwards).toEqual([{ id: 'fwd_1', type: 'local', bindHost: '127.0.0.1', bindPort: 8080, targetHost: '192.0.2.5', targetPort: 80 }]);
     expect(r.keys.keys).toEqual([]);
     expect(r.snippets).toEqual([{ id: 'snp_2', name: 'n', cmd: 'ls', group: '默认分类', updatedAt: 0 }]);

@@ -4,35 +4,37 @@
 > **什么时候更新**：加了算法或监控的支持、实测了新环境、用户报了兼容问题。
 > **上次复核**：2026-12-09
 
-**2026-12-09 用 Docker 跑过一遍实测矩阵**：OpenSSH 7.4 到 10.6（CentOS 7、Ubuntu 20.04 / 22.04 / 24.04、Debian 13、Alpine 3.25）、两代 Dropbear、只开旧算法的 OpenSSH、走 PAM 的键盘交互，监控在 mawk、gawk、BusyBox awk 上的表现。结果填在下面各表的“现状”一列，格子里写了测到哪一层。除了只开旧算法的服务器连不上（所有者 2026-12-09 定了要支持，见下），没发现连不上或用不了的功能；几处体验上的问题记在[服务器矩阵](#服务器矩阵)下面的清单里。同一天升级到 russh 0.66.1、改完清单里的几处后又重跑了一遍，全部通过。重跑的办法见[实测矩阵怎么跑](#实测矩阵怎么跑)。依据见调研 [附录 C 第 2 节](../research/2026-10-appendix-c-ssh-client-concerns.md)。
+**2026-12-09 用 Docker 跑过一遍实测矩阵**：OpenSSH 7.4 到 10.6（CentOS 7、Ubuntu 20.04 / 22.04 / 24.04、Debian 13、Alpine 3.25）、两代 Dropbear、只开旧算法的 OpenSSH、走 PAM 的键盘交互，监控在 mawk、gawk、BusyBox awk 上的表现。结果填在下面各表的“现状”一列，格子里写了测到哪一层。当时只开旧算法的服务器连不上，2026-12-16 起勾了「允许旧加密算法」都能连（见下）；除此之外没发现连不上或用不了的功能；几处体验上的问题记在[服务器矩阵](#服务器矩阵)下面的清单里。同一天升级到 russh 0.66.1、改完清单里的几处后又重跑了一遍，全部通过。重跑的办法见[实测矩阵怎么跑](#实测矩阵怎么跑)。依据见调研 [附录 C 第 2 节](../research/2026-10-appendix-c-ssh-client-concerns.md)。
 
 ## SSH 算法
 
-**现状**：russh 0.66 的默认算法，已经包含后量子密钥交换和防 Terrapin 的 strict kex。0.66 起每类算法是单独的特性开关，没开的算法根本编不进去；根 `Cargo.toml` 只开了默认列表用到的（加上带口令的私钥），带 SHA-1 的密钥交换和消息校验、CBC、3DES、DSA 都没开。默认列表在 `vendor/russh/src/negotiation.rs` 的 `Preferred::DEFAULT`（2026-12-09 升到 0.66.1 时核对，和 0.64 一样）：
+**现状**：russh 0.66 的默认算法，已经包含后量子密钥交换和防 Terrapin 的 strict kex。0.66 起每类算法是单独的特性开关，没开的算法根本编不进去；根 `Cargo.toml` 开了默认列表用到的（加上带口令的私钥），2026-12-16 起加上旧算法五类，只在连接设置勾了「允许旧加密算法」的服务器上追加在默认列表后面（见下面的“策略”）。默认列表在 `vendor/russh/src/negotiation.rs` 的 `Preferred::DEFAULT`（2026-12-09 升到 0.66.1 时核对，和 0.64 一样）：
 
 - 密钥交换：mlkem768x25519-sha256、curve25519-sha256、diffie-hellman-group-exchange-sha256、diffie-hellman-group14-sha256 到 group18-sha512。**带 SHA-1 的一个都没有**（group1-sha1、group14-sha1、group-exchange-sha1）
 - 加密：chacha20-poly1305、aes256-gcm、aes128 / 192 / 256-ctr。没有 CBC、3DES
 - 消息校验：hmac-sha2-256 / 512（含 etm）。没有 hmac-sha1
 - 主机密钥：ssh-ed25519、ecdsa-sha2-nistp256 / 384 / 521、rsa-sha2-512 / 256、ssh-rsa（SHA-1 签名也接受）。没有 ssh-dss
 
-**旧算法实测**（2026-12-09，Ubuntu 20.04 的 OpenSSH 8.2，每次只开一类旧算法，用密码登录）：
+**旧算法实测**（Ubuntu 20.04 的 OpenSSH 8.2，每次只开一类旧算法，用密码登录；2026-12-09 测了没有开关时，2026-12-16 测了开关前后）：
 
-| 服务器只开 | 结果 | EverShell 的报错 |
+| 服务器只开 | 没勾「允许旧加密算法」时的报错 | 勾了以后 |
 |---|---|---|
-| 密钥交换 diffie-hellman-group14-sha1 | 连不上 | 「无法与服务器协商密钥交换算法，双方没有共同支持的算法（服务器支持：diffie-hellman-group14-sha1）」 |
-| 密钥交换 diffie-hellman-group1-sha1、diffie-hellman-group-exchange-sha1 | 连不上 | 同上，列出的是对应的算法 |
-| 加密 aes128 / 192 / 256-cbc，或只有 3des-cbc | 连不上 | 「无法与服务器协商加密算法，双方没有共同支持的算法（服务器支持：aes128-cbc、aes192-cbc、aes256-cbc）」；只有 3des-cbc 时括号里是 3des-cbc |
-| 消息校验 hmac-sha1（加密是 aes-ctr） | 连不上 | 「无法与服务器协商消息校验（MAC）算法，双方没有共同支持的算法（服务器支持：hmac-sha1）」 |
-| 主机密钥 ssh-rsa（SHA-1 签名） | 通过 | |
-| 主机密钥是 1024 位 RSA | 通过 | meatshell 的用户在这里连不上过（见下面的策略），EverShell 现在没问题 |
-| 主机密钥 ssh-dss（DSA） | 连不上 | 「无法与服务器协商主机密钥算法，双方没有共同支持的算法（服务器支持：ssh-dss）」 |
-| 老交换机的典型配置（group14-sha1 + aes-cbc + hmac-sha1 + ssh-rsa） | 连不上 | 卡在第一步密钥交换，报错同第一行 |
+| 密钥交换 diffie-hellman-group14-sha1 | 「无法与服务器协商密钥交换算法：服务器仅支持旧加密算法（diffie-hellman-group14-sha1）」，界面据此弹框问 | 通过，状态栏标 group14-sha1 |
+| 密钥交换 diffie-hellman-group1-sha1 | 同上，括号里是 group1-sha1 | 通过 |
+| 密钥交换 diffie-hellman-group-exchange-sha1 | 同上，括号里是 group-exchange-sha1 | 通过，连接加认证 7.2 秒：测试程序是调试版，服务器给的 DH 大素数在调试版里算得慢；正式版应快得多，没实测 |
+| 加密 aes128 / 192 / 256-cbc | 「无法与服务器协商加密算法：服务器仅支持旧加密算法（aes128-cbc、aes192-cbc、aes256-cbc）」 | 通过，用的是 aes256-cbc |
+| 加密只有 3des-cbc | 同上，括号里是 3des-cbc | 通过 |
+| 消息校验 hmac-sha1（加密是 aes-ctr） | 「无法与服务器协商消息校验（MAC）算法：服务器仅支持旧加密算法（hmac-sha1）」 | 通过 |
+| 主机密钥 ssh-rsa（SHA-1 签名） | 不用开关就能连 | 通过，不标（ssh-rsa 在默认列表里） |
+| 主机密钥是 1024 位 RSA | 不用开关就能连（meatshell 的用户在这里连不上过，见下面的策略） | 通过 |
+| 主机密钥 ssh-dss（DSA） | 「无法与服务器协商主机密钥算法：服务器仅支持旧加密算法（ssh-dss）」 | 通过，主机密钥照常走“尚未记录”的确认，`known_hosts` 里记成 `ssh-dss` |
+| 老交换机的典型配置（group14-sha1 + aes-cbc + hmac-sha1 + ssh-rsa） | 卡在第一步密钥交换，报错同第一行 | 通过，标 group14-sha1、aes256-cbc、hmac-sha1 |
 
-报错写明了卡在哪一步、服务器支持什么。服务器列表里的 `kex-strict-*@openssh.com`、`ext-info-*` 不是算法，是协议标记，报错里滤掉了（2026-12-09，`crates/ssh-core/src/text.rs`）。
+russh 本身不支持的（`hmac-md5`、`arcfour`、`blowfish-cbc` 等）勾了也连不上，报原来的「双方没有共同支持的算法」，不弹框。只开 ECDH 密钥交换的服务器要勾开关才能连（russh 的默认列表没有 ECDH），但 ECDH 不算弱算法，连上后不标（内核测试 `ecdh_needs_the_switch_but_is_not_marked`；矩阵里没有这样的服务器）。
 
 **OpenSSH 一路在收紧**（逐版本表见附录 C 2.1）：8.8 默认禁用 `ssh-rsa`（SHA-1 签名）；9.0 默认后量子混合密钥交换；10.0 删除 DSA、服务端默认关掉有限域 DH。新服务器一般没问题，难连的是老服务器和网络设备，它们只有旧算法。
 
-**策略（所有者 2026-12-09 定，规格待批）**：默认用 russh 的默认算法；旧算法按主机单独打开，打开了在状态栏标黄提示；开 russh 的哪些特性由所有者定，它们会让 WASM 包变大、攻击面变大（2026-12-09 量过，全开时网页版 gzip 后多约 25 KB）。OpenSSH 自己的做法是按主机“追加”旧算法，对方支持更强的时仍然选强的（附录 C 2.2）。参考项目 meatshell 的做法：为老服务器和网络设备开了 russh 的 `des`（没开 `dsa`），并因为有用户连不上 1024 位 RSA 主机密钥的老服务器，升级了 russh 和 ssh-key（见它 `Cargo.toml` 里的注释和 issue #172、#564，[调研](../research/2026-11-meatshell.md)）。
+**策略（所有者 2026-12-09 定方向，2026-12-16 批准规格 [legacy-algorithms.md](../specs/legacy-algorithms.md)，已做）**：默认用 russh 的默认算法；旧算法按服务器单独打开（连接设置「高级」页的「允许旧加密算法」，或连不上时弹框里的「允许并保存」「仅本次允许」），追加在默认列表后面；实际用到旧算法时状态栏标黄。russh 的旧算法特性五类全开（SHA-1 密钥交换和 hmac-sha1、CBC、3DES、DSA、ECDH），网页版 WASM 包 gzip 后多约 25 KB（2026-12-09 量的）。OpenSSH 自己的做法是按主机“追加”旧算法，对方支持更强的时仍然选强的（附录 C 2.2）。参考项目 meatshell 的做法：为老服务器和网络设备开了 russh 的 `des`（没开 `dsa`），并因为有用户连不上 1024 位 RSA 主机密钥的老服务器，升级了 russh 和 ssh-key（见它 `Cargo.toml` 里的注释和 issue #172、#564，[调研](../research/2026-11-meatshell.md)）。
 
 ## 认证方式
 
@@ -68,7 +70,7 @@
 | OpenSSH 8.x | Ubuntu 22.04（8.9p1）、Ubuntu 20.04（8.2p1）、CentOS 8 | 2026-12-09 两台 Ubuntu 通过（登录、SFTP 全套、终端）；CentOS 8 没测 |
 | OpenSSH 7.4 | CentOS 7（7.4p1） | 2026-12-09 通过（登录、SFTP 全套、终端），走 PAM 的键盘交互也通过。自带的 `yes` 一行写一次，Ctrl-C 后要 1.3–1.8 秒才停；默认 `UseDNS yes`，DNS 慢时每次连接多等几秒（都见下面的问题清单） |
 | Dropbear | 路由器、嵌入式 | 2026-12-09 测了两代，都通过（登录、SFTP 全套、终端）：2019.78（Ubuntu 20.04 的软件包）和 2026.94（Alpine）。2019.78 不认 Ed25519 私钥，RSA 私钥登录要多等 1 秒（见[认证方式](#认证方式)）；两代都限制同一来源同时未登录完的连接数 |
-| 只有旧算法的设备 | 老交换机（group14-sha1、aes-cbc、ssh-rsa） | 2026-12-09 用 OpenSSH 8.2 只开旧算法来模拟：**连不上**，卡在密钥交换；只有 ssh-rsa 或 1024 位 RSA 主机密钥的能连（逐项结果见 [SSH 算法](#ssh-算法)）。所有者定了要支持，见那一节的“策略” |
+| 只有旧算法的设备 | 老交换机（group14-sha1、aes-cbc、ssh-rsa） | 用 OpenSSH 8.2 只开旧算法来模拟：2026-12-16 起勾了「允许旧加密算法」都能连（登录、执行命令），没勾时报「…服务器仅支持旧加密算法（…）」、界面弹框问；只有 ssh-rsa 或 1024 位 RSA 主机密钥的不用勾也能连（逐项结果见 [SSH 算法](#ssh-算法)）。真的交换机、路由器没测 |
 
 **2026-12-09 实测发现的问题**：
 
@@ -139,7 +141,7 @@
 - **Docker 在哪**：本机不用开 Docker。2026-12-09 用的是所有者家里那台 Windows 电脑上的 Docker Desktop。本机只装 Docker 命令行，设 `DOCKER_HOST=ssh://用户@地址`，经 SSH 指挥那边的 Docker；登录用的私钥交给 ssh-agent。那台电脑的地址和账号不写进公开仓库。
 - **步骤**：`scripts/compat-matrix.sh up` 起容器，并在一个 `rust:alpine` 容器里把测试编成 Linux 静态程序；镜像都拉好时约 7 分钟，第一次还要拉镜像。然后 `test` 约 5 分钟（本机那层用的桌面端测试程序要先编好，第一次多几分钟）。最后 `down` 删容器和卷，加 `--images` 连基础镜像一起删。`all` 把三步连着跑。某台没起来时（多半是下载软件包时网络出错），`up 名字…` 只重做那几台。开跑前先 `docker ps -a` 看那台机器上有没有 `evershell-compat-` 开头的容器：有就是别的会话的矩阵还开着，`up` 会删掉同名的容器重建、`down` 会全删，端口也会冲突，要先问清楚（2026-12-10 遇到过，那次另起了别的名字的容器、不发布端口，只在容器里跑测试）。
 - **容器**：每台服务器一个容器，名字以 `evershell-compat-` 开头，装好 OpenSSH（有的还有 Dropbear），加一个测试用户 `tester`。sshd 用发行版的默认配置，只在前面加几行（sshd 取第一次出现的值）：调大 `MaxStartups`、打开详细日志、关掉 `PerSourcePenalties`（原因见 [pitfalls.md](pitfalls.md#新版-openssh-会拒绝连上却不登录的来源连着跑检查时测试偶发失败2026-11-27)），CentOS 7 再加 `UseDNS no`。端口 22110–22179，只绑 Docker 那台机器的 127.0.0.1。Debian 13 限 1 GB 内存、Alpine 限 512 MB（脚本里的 `mem_limit`，2026-12-10 起 Alpine 也限），汇总里每台记一行监控采到的内存总量和磁盘列表，限了内存的应显示限制的大小。
-- **测试怎么连**：“SFTP 全套”要在服务器本机看文件，所以编好的 `real_server` 放进容器里，以 `tester` 身份连 127.0.0.1；探针（`compat_probe`，脚本运行时生成，不在仓库里）也在容器里跑。“终端”那层由脚本经同一个 SSH 把端口转发到本机的同号端口（测试会核对端口号），再设 `SSH_E2E_ADDR`、`SSH_E2E_USER`、`SSH_E2E_KEY` 跑 `cargo test`。
+- **测试怎么连**：“SFTP 全套”要在服务器本机看文件，所以编好的 `real_server` 放进容器里，以 `tester` 身份连 127.0.0.1；探针（`compat_probe`，脚本运行时生成，不在仓库里）也在容器里跑；旧算法那组每台跑两次，没开和开了「允许旧加密算法」（`PROBE_LEGACY=1`）各一次，开了的那次还列出用到的旧算法。“终端”那层由脚本经同一个 SSH 把端口转发到本机的同号端口（测试会核对端口号），再设 `SSH_E2E_ADDR`、`SSH_E2E_USER`、`SSH_E2E_KEY` 跑 `cargo test`。
 - **凭据**：测试用的私钥（Ed25519、ECDSA、RSA 各一把）、一把冒充“钥匙变了”的主机密钥、测试用户的密码，都是 `up` 时临时生成，放在 `target/compat/`，`down` 时删掉。
 - **Ctrl-C 那两项**：第 5 步把 `real_openssh_yes_then_ctrl_c` 在容器里（不经转发）和本机（经转发）各跑一次，输出命令用 `yes` 和 `yes | cat` 各一次，只记数字、不算失败，结果在 `test-ctrlc.log`。第 4 步的桌面端 Ctrl-C 测试管的是 EverShell 自己的流量控制，在 CentOS 7、Alpine 上用 `yes | cat`（设 `EVERSHELL_YES_CMD`），原因见问题清单。
 - **结果**：汇总在 `target/compat/logs/summary.txt`，每台每层的完整输出在同一目录（`test-in-端口.log`、`test-probe.log`、`test-net-core-端口.log`、`test-ctrlc.log` 等）。

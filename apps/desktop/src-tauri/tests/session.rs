@@ -174,6 +174,7 @@ async fn advanced_settings_reach_the_server() {
         term: Some("vt100".into()),
         charset: Charset::Gbk,
         on_question: None,
+        legacy_algorithms: false,
     };
     let manager = SessionManager::new();
     let (tx, mut rx) = mpsc::unbounded_channel();

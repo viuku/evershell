@@ -37,11 +37,12 @@ const describe = describeTarget;
 export const TERM_TYPES = ['xterm-256color', 'xterm', 'vt100'] as const;
 export const ENCODINGS = ['UTF-8', 'GBK', 'Big5'] as const;
 
-export type ConnectSettings = Required<Pick<ConnectOptions, 'keepAliveSecs' | 'termType' | 'encoding'>>;
+export type ConnectSettings = Required<Pick<ConnectOptions, 'keepAliveSecs' | 'termType' | 'encoding' | 'legacyAlgorithms'>>;
 
 /**
- * “高级”页里生效的三项整理成连接参数（docs/specs/advanced-options.md）。不给（快速连接）用默认值；
- * 下拉框里没有的值（导入时带进来的 GB18030 之类）按默认值连，存着的原值不动
+ * “高级”页里生效的几项整理成连接参数（docs/specs/advanced-options.md）。不给（快速连接）用默认值；
+ * 下拉框里没有的值（导入时带进来的 GB18030 之类）按默认值连，存着的原值不动。
+ * 旧加密算法只认 true（docs/specs/legacy-algorithms.md）
  */
 export function connectSettings(advanced?: Partial<AdvancedOptions> | null): ConnectSettings {
   const a = advanced ?? {};
@@ -51,6 +52,7 @@ export function connectSettings(advanced?: Partial<AdvancedOptions> | null): Con
     keepAliveSecs: typeof secs === 'number' && Number.isInteger(secs) && secs >= 0 ? secs : DEFAULT_ADVANCED.keepAliveSecs,
     termType: TERM_TYPES.find((t) => t === a.termType) ?? DEFAULT_ADVANCED.termType,
     encoding: encoding ?? DEFAULT_ADVANCED.encoding,
+    legacyAlgorithms: a.legacyAlgorithms === true,
   };
 }
 

@@ -37,6 +37,7 @@ function info(over: Partial<SessionInfo> = {}): SessionInfo {
     altScreen: false,
     kind: 'ssh',
     rdp: null,
+    legacy: [],
     ...over,
   };
 }

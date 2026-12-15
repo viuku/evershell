@@ -24,7 +24,7 @@ import { AiBadge } from '../ai/AiBadge';
 import { DialogsProvider, useDialogs } from '../common/Dialogs';
 import { TooltipLayer } from '../common/Tooltip';
 import { RemoteEditContext, type RemoteEditApi } from '../editor/remote-edit-context';
-import { EditConnectionDialog } from '../manager/EditConnectionDialog';
+import { EditConnectionDialog, type EditPage } from '../manager/EditConnectionDialog';
 import type { BottomTab } from '../panels/BottomPanels';
 import { RdpView } from '../rdp/RdpView';
 import { SessionView } from '../SessionView';
@@ -119,6 +119,8 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
   const [findSeq, setFindSeq] = useState<number | null>(null);
   const openFind = useCallback(() => setFindSeq((n) => (n ?? 0) + 1), []);
   const [editing, setEditing] = useState<ServerRecord | null>(null);
+  /** 连接设置先显示哪一页：状态栏旧算法说明框里的「连接设置…」直接到「高级」页 */
+  const [editPage, setEditPage] = useState<EditPage | undefined>();
   const hosts = useStore(hostsStore);
   const savedServer = getServer(hosts, session?.serverId);
   const editableServer = savedServer && !savedServer.deletedAt ? savedServer : null;
@@ -337,7 +339,19 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
                 onEditConnection={editableServer ? () => setEditing(editableServer) : null}
               />
               {/* 停止 AI 使用：去掉 AI 标志，主窗口的 AI 控制器看到后作废确认、记「停止使用」 */}
-              <StatusBar session={ssh} monitor={monitor} onStopAi={(id) => win.stopAi(id)} />
+              <StatusBar
+                session={ssh}
+                monitor={monitor}
+                onStopAi={(id) => win.stopAi(id)}
+                onEditConnection={
+                  editableServer
+                    ? () => {
+                        setEditPage('advanced');
+                        setEditing(editableServer);
+                      }
+                    : null
+                }
+              />
             </>
           ) : phase === 'empty' ? (
             <div className="swin-empty">
@@ -353,7 +367,16 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
           )}
         </div>
         {editing && (
-          <EditConnectionDialog backend={backend} target={{ mode: 'edit', server: editing }} onClose={() => setEditing(null)} onSaved={() => {}} />
+          <EditConnectionDialog
+            backend={backend}
+            target={{ mode: 'edit', server: editing }}
+            initialPage={editPage}
+            onClose={() => {
+              setEditing(null);
+              setEditPage(undefined);
+            }}
+            onSaved={() => {}}
+          />
         )}
       </div>
     </RemoteEditContext.Provider>

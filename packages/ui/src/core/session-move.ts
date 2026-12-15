@@ -4,6 +4,7 @@
 // 包里有连接参数（可能含密码、私钥）：只经平台的内存转交，不进日志、事件、磁盘（types.ts 的 WindowsPlatform）。
 
 import type { AiShellState } from './ai-shell';
+import { isLegacyKind } from './legacy-algorithms';
 // 和 rdp/controller.ts 互相引用：两边都只在函数里用到对方，加载顺序不影响
 import { parseRdpMoveState, type RdpMoveState } from './rdp/controller';
 import type { MonitorState, OpenSessionOptions, SessionInfo, SessionStatus } from './session-manager';
@@ -120,7 +121,9 @@ function isInfo(x: unknown, kind: SessionInfo['kind']): boolean {
     isStr(x.encoding) &&
     (x.ai === null || (isObject(x.ai) && isStr(x.ai.client))) &&
     typeof x.altScreen === 'boolean' &&
-    (x.rdp === null || isObject(x.rdp))
+    (x.rdp === null || isObject(x.rdp)) &&
+    Array.isArray(x.legacy) &&
+    x.legacy.every((a) => isObject(a) && isLegacyKind(a.kind) && isStr(a.name))
   );
 }
 
@@ -128,6 +131,7 @@ function isOptions(x: unknown): boolean {
   if (!isObject(x) || !isStrOrNull(x.serverId) || !isStr(x.name) || !isStr(x.host) || !isNum(x.port) || !isStr(x.user)) return false;
   if (x.proto !== undefined && x.proto !== 'ssh' && x.proto !== 'rdp') return false;
   if (x.rdp !== undefined && !isObject(x.rdp)) return false;
+  if (x.legacyAlgorithms !== undefined && typeof x.legacyAlgorithms !== 'boolean') return false;
   const auth = x.auth;
   if (!isObject(auth)) return false;
   const optStr = (v: unknown) => v === undefined || isStr(v);

@@ -1,6 +1,7 @@
 import type { MonitorStore, SessionInfo, SessionStatus } from '../core/session-manager';
 import { useMaybeStore } from '../core/store';
 import { AiBadge } from './ai/AiBadge';
+import { LegacyAlgorithmsBadge } from './LegacyAlgorithmsBadge';
 import { RdpLockPopover } from './rdp/RdpLockPopover';
 import { rdpFooter } from './rdp/rdp-text';
 
@@ -12,17 +13,20 @@ const STATUS_TEXT: Record<SessionStatus, string> = {
 };
 
 /**
- * 底部状态条：AI 使用中（AI 标签页）、连接信息、编码、终端尺寸、延迟。
- * onStopAi：平台支持 AI 接入时传入；单击「停止」直接收回 AI 的使用权，连接不断，不再确认
+ * 底部状态条：AI 使用中（AI 标签页）、连接信息（用了旧加密算法时后面标黄）、编码、终端尺寸、延迟。
+ * onStopAi：平台支持 AI 接入时传入；单击「停止」直接收回 AI 的使用权，连接不断，不再确认。
+ * onEditConnection：打开这台服务器的连接设置（「高级」页），旧算法说明框里的「连接设置…」用；快速连接、打不开时不给
  */
 export function StatusBar({
   session,
   monitor,
   onStopAi,
+  onEditConnection,
 }: {
   session: SessionInfo | null;
   monitor: MonitorStore | null;
   onStopAi?: (sessionId: string) => void;
+  onEditConnection?: (() => void) | null;
 }) {
   const state = useMaybeStore(monitor);
   const latency = session?.status === 'connected' ? state?.snapshot?.latencyMs : undefined;
@@ -65,6 +69,13 @@ export function StatusBar({
       <span className="footer__status">
         <span className={dot} />
         {label} · {where}
+        {session.status === 'connected' && session.legacy.length > 0 && (
+          <LegacyAlgorithmsBadge
+            key={session.id}
+            legacy={session.legacy}
+            onOpenSettings={session.serverId ? (onEditConnection ?? null) : null}
+          />
+        )}
         {detail && <span className="muted ellipsis footer__detail" title={detail}>{` · ${detail}`}</span>}
       </span>
       <span>{session.encoding}</span>

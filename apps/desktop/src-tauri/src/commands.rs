@@ -48,6 +48,9 @@ pub struct ConnectOpts {
     term_type: Option<String>,
     #[serde(default)]
     encoding: Option<String>,
+    /// 允许旧加密算法（docs/specs/legacy-algorithms.md），不给就是不允许
+    #[serde(default)]
+    legacy_algorithms: bool,
 }
 
 #[derive(Deserialize)]
@@ -69,20 +72,28 @@ enum AuthOpts {
 pub struct ConnectReply {
     id: String,
     fingerprint: Option<String>,
+    /// 这次连接用到的旧算法，没用到为空
+    legacy: Vec<ssh_core::LegacyAlgorithm>,
 }
 
-/// 连接失败。指纹问题单独给出结构化信息，界面据此弹确认框或警告（tauri-backend.ts 的 connectError）
+/// 连接失败。指纹问题、服务器只支持旧算法单独给出结构化信息，界面据此弹确认框或警告（tauri-backend.ts 的 connectError）
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ConnectError {
     Message { message: String },
     HostKey { problem: Box<HostKeyProblem> },
+    LegacyAlgorithms { message: String, algorithm_kind: ssh_core::LegacyKind, offered: Vec<String> },
 }
 
 impl From<session::Error> for ConnectError {
     fn from(e: session::Error) -> Self {
         match e {
             session::Error::Ssh(ssh_core::Error::HostKey(problem)) => Self::HostKey { problem },
+            session::Error::Ssh(e @ ssh_core::Error::LegacyAlgorithms { .. }) => {
+                let message = e.to_string();
+                let ssh_core::Error::LegacyAlgorithms { kind, offered } = e else { unreachable!() };
+                Self::LegacyAlgorithms { message, algorithm_kind: kind, offered }
+            }
             e => Self::Message { message: e.to_string() },
         }
     }
@@ -135,6 +146,7 @@ pub async fn ssh_connect(
             term: opts.term_type,
             charset,
             on_question: Some(Box::new(on_question)),
+            legacy_algorithms: opts.legacy_algorithms,
         },
     };
     // 输出走原始字节，前端拿到 ArrayBuffer；退出事件是一条小 JSON。同一条 Channel（经同一个出口）保证顺序
@@ -146,6 +158,7 @@ pub async fn ssh_connect(
     Ok(ConnectReply {
         id: connected.id,
         fingerprint: connected.fingerprint,
+        legacy: connected.legacy,
     })
 }
 

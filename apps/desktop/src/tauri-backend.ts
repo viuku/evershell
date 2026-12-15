@@ -1,4 +1,4 @@
-import { HostKeyError, isMac, RdpAuthError, RdpCertError } from '@evershell/ui';
+import { HostKeyError, isMac, LegacyAlgorithmsError, RdpAuthError, RdpCertError } from '@evershell/ui';
 import type {
   AiWindowHost,
   ClipboardPlatform,
@@ -10,6 +10,8 @@ import type {
   HostKeyProblem,
   KdfParams,
   KeyboardInteractiveRequest,
+  LegacyAlgorithm,
+  LegacyAlgorithmKind,
   LocalTextFile,
   ManagerWindowHost,
   MenuPlatform,
@@ -64,6 +66,8 @@ const IS_MAIN = getCurrentWebviewWindow().label === MAIN_LABEL;
 interface ConnectReply {
   id: string;
   fingerprint: string | null;
+  /** 这次连接用到的旧算法，没用到为空（docs/specs/legacy-algorithms.md） */
+  legacy: LegacyAlgorithm[];
 }
 
 /** import_find_local / import_find_local_commands 的一项，见 src-tauri/src/local_import.rs 的 LocalConfig */
@@ -158,11 +162,17 @@ function rethrow(err: unknown): never {
   throw err instanceof Error ? err : new Error(String(err));
 }
 
-/** ssh_connect 的错误是 { kind: 'message', message } 或 { kind: 'hostKey', problem }，见 commands.rs 的 ConnectError */
+/**
+ * ssh_connect 的错误是 { kind: 'message', message }、{ kind: 'hostKey', problem }
+ * 或 { kind: 'legacyAlgorithms', message, algorithmKind, offered }，见 commands.rs 的 ConnectError
+ */
 function connectError(err: unknown): never {
   if (err && typeof err === 'object' && 'kind' in err) {
-    const e = err as { kind: string; message?: string; problem?: HostKeyProblem };
+    const e = err as { kind: string; message?: string; problem?: HostKeyProblem; algorithmKind?: LegacyAlgorithmKind; offered?: string[] };
     if (e.kind === 'hostKey' && e.problem) throw new HostKeyError(e.problem);
+    if (e.kind === 'legacyAlgorithms' && typeof e.message === 'string' && e.algorithmKind && Array.isArray(e.offered)) {
+      throw new LegacyAlgorithmsError(e.message, e.algorithmKind, e.offered);
+    }
     if (typeof e.message === 'string') throw new Error(e.message);
   }
   rethrow(err);
@@ -237,6 +247,8 @@ class TauriSession implements SshSession {
     private readonly id: string,
     readonly hostKeyFingerprint: string | null,
     private readonly pipe: ShellPipe | null,
+    /** 这次连接用到的旧算法；adopt、fileAccess 拿到的句柄不知道，不带 */
+    readonly legacyAlgorithms?: LegacyAlgorithm[],
   ) {}
 
   /** Rust 那头的会话编号（ssh_connect 回的）。「AI 接入」的文件工具放行时交还给 Rust（AiReply 的 grant.session） */
@@ -1047,7 +1059,7 @@ export const tauriBackend: SshBackend = {
     else signal?.addEventListener('abort', cancel, { once: true });
     try {
       const reply = await connecting.catch(connectError);
-      return new TauriSession(reply.id, reply.fingerprint, pipe);
+      return new TauriSession(reply.id, reply.fingerprint, pipe, reply.legacy ?? []);
     } finally {
       signal?.removeEventListener('abort', cancel);
     }
