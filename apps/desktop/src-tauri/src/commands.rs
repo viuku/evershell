@@ -78,7 +78,7 @@ pub struct ConnectReply {
 
 /// 连接失败。指纹问题、服务器只支持旧算法单独给出结构化信息，界面据此弹确认框或警告（tauri-backend.ts 的 connectError）
 #[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ConnectError {
     Message { message: String },
     HostKey { problem: Box<HostKeyProblem> },
@@ -1054,5 +1054,41 @@ impl ProgressThrottle {
             self.last = Some(now);
         }
         due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 界面按这些字段名认错误、决定弹哪种框（tauri-backend.ts 的 connectError），名字对不上就只剩一行报错
+    #[test]
+    fn connect_error_fields_match_the_frontend() {
+        let e = session::Error::Ssh(ssh_core::Error::LegacyAlgorithms {
+            kind: ssh_core::LegacyKind::HostKey,
+            offered: vec!["ssh-dss".into()],
+        });
+        assert_eq!(
+            serde_json::to_value(ConnectError::from(e)).unwrap(),
+            serde_json::json!({
+                "kind": "legacyAlgorithms",
+                "message": "无法与服务器协商主机密钥算法：服务器仅支持旧加密算法（ssh-dss）",
+                "algorithmKind": "hostKey",
+                "offered": ["ssh-dss"],
+            })
+        );
+    }
+
+    /// 连接参数里的开关也按界面给的名字读
+    #[test]
+    fn connect_opts_read_the_legacy_switch() {
+        let opts = |extra: &str| {
+            let json = format!(
+                r#"{{"host":"h","port":22,"user":"u","auth":{{"type":"password","password":"p"}},"cols":80,"rows":24,"knownHosts":""{extra}}}"#
+            );
+            serde_json::from_str::<ConnectOpts>(&json).unwrap().legacy_algorithms
+        };
+        assert!(!opts(""));
+        assert!(opts(r#","legacyAlgorithms":true"#));
     }
 }
