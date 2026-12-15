@@ -298,6 +298,12 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **处理**：`scripts/test-sshd.sh` 生成的配置里加了 `PerSourcePenalties no`（老版本不认这个选项，脚本先试一下，不认就不加），顺手把 `MaxStartups` 调到 200。改了配置要 `scripts/test-sshd.sh stop` 再 `start` 才生效。
 - **对产品的提醒**：所有者的服务器如果是新版 OpenSSH，EverShell 连上后在主机密钥确认框里点「取消」、或者短时间里反复连接又不登录，同样会被记一笔。真被拒时报的就是「服务器在发送 SSH 标识前关闭了连接」或「协商加密方式时连接被服务器重置」，等一会儿（默认按次累加，上限几分钟到几小时）再连。
 
+### Mac 的伪终端偶尔把一个换行发成 `\r\r\n`（2026-12-16）
+
+- **症状**：电脑忙的时候，连本机测试服务器、逐字节比较大量输出的测试偶发失败，数据一个不少，只是某处多了一个 `\r`。负载 30 左右时，`detach_attach_keeps_output_in_order` 50 遍失败了 13 遍。
+- **原因**：在 macOS，和我们、和 SSH 都无关：读的一方慢，伪终端的输出缓冲区满了以后会补发一次回车。不经过 SSH，直接在伪终端里跑 `seq 1 60000` 并读慢一点，10 遍里 10 遍都有，每遍多 80 多个。终端显示不受影响。
+- **处理**：逐字节比较大量终端输出的测试，比之前先把 `\r\r\n` 换回 `\r\n`。
+
 ### 远程桌面测试不能用 ironrdp-server（2026-12-09）
 
 - **症状**：在 dev-dependencies 里加 `ironrdp-server`，`cargo` 报 `failed to select a version for picky`。

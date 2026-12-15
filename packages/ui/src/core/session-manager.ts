@@ -1114,8 +1114,16 @@ export class SessionManager {
       }
       const live = entry.info.status === 'connected' ? entry.session : null;
       if (unsupported(live)) throw new Error('当前平台不支持移动会话');
-      // 1. 连着的：暂停推送，等暂停前的输出都画进终端、回执发完
+      // 1. 连着的：暂停推送，等暂停前的输出都画进终端、回执发完。没连着的也要等：刚断开、刚连接失败时，
+      //    最后的输出和失败原因可能还在终端的写入队列里，不等就打不进包
       const paused = live ? await this.pause(entry, live) : null;
+      if (!live) {
+        await new Promise<void>((resolve) => entry.term.write('', resolve));
+        // 等的时候可能被关掉、或者按了回车开始重连，再查一遍
+        if (this.entries.get(id) !== entry) throw new Error('会话不存在或已关闭');
+        const again = this.moveBlock(id);
+        if (again) throw new Error(MOVE_BLOCK_TEXT[again]);
+      }
       // 2. 打包
       let pack: SshPack;
       try {

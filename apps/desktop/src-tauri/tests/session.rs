@@ -912,10 +912,27 @@ async fn detach_attach_keeps_output_in_order() {
 
     let before = String::from_utf8_lossy(&a.got).into_owned();
     assert!(before.contains("\r\n1000\r\n") && !before.contains("\r\n60000\r\n"), "暂停时 seq 应输出到一半");
-    let joined = String::from_utf8_lossy(&[a.got, b.got].concat()).into_owned();
+    // Mac 的伪终端缓冲区满时会把一个换行发成「\r\r\n」，和我们无关（docs/handbook/pitfalls.md），比之前先还原
+    let joined = String::from_utf8_lossy(&[a.got, b.got].concat()).replace("\r\r\n", "\r\n");
     let expected: String = (1..=60000).map(|n| format!("{n}\r\n")).collect();
-    assert!(joined.contains(&expected), "拼起来的输出缺字、重复或乱序");
+    assert!(joined.contains(&expected), "拼起来的输出缺字、重复或乱序：{}", first_gap(&joined, 60000));
     manager.close(&id).unwrap();
+}
+
+/// 从 1 数到 last 的输出在哪儿断的，连前后各 80 个字符，给失败信息用
+fn first_gap(text: &str, last: u32) -> String {
+    let Some(mut at) = text.find("\r\n1\r\n2\r\n").map(|i| i + 2) else {
+        return format!("没找到开头，共 {} 字节：{:?}", text.len(), text.chars().take(400).collect::<String>());
+    };
+    for n in 1..=last {
+        let want = format!("{n}\r\n");
+        if !text[at..].starts_with(&want) {
+            let from = text.char_indices().map(|(i, _)| i).take_while(|i| *i <= at.saturating_sub(80)).last().unwrap_or(0);
+            return format!("应为 {n}，前后是 {:?}", text[from..].chars().take(160).collect::<String>());
+        }
+        at += want.len();
+    }
+    "没断".into()
 }
 
 /// 审查重点 4：暂停期间 SSH 靠现有的回压限住内存，排着的不再长；接上并回执后接着输出
