@@ -2,6 +2,7 @@ import { createContext, Fragment, useCallback, useContext, useMemo, useRef, useS
 import type { AiConfirmRequest } from '../../core/ai-channel';
 import { serverTextBlock } from '../../core/keyboard-interactive';
 import { hostKeyTypes, uniqueFingerprints, type AskableHostKeyProblem, type HostKeyDecision } from '../../core/known-hosts';
+import { legacyQuestionText, type LegacyDecision, type LegacyQuestion } from '../../core/legacy-algorithms';
 import { rdpCertText, type RdpCertDecision, type RdpCertQuestion } from '../../core/rdp/controller';
 import type { KeyboardInteractiveRequest, LocalTextFile } from '../../types';
 import { CautionIcon } from './Icons';
@@ -89,6 +90,8 @@ interface DialogsApi {
   hostKey(problem: AskableHostKeyProblem): Promise<HostKeyDecision>;
   /** 远程桌面证书没通过校验时的「安全警告」，同主机密钥：第一次连接给接受并保存 / 仅本次接受，证书变了只给更新 */
   rdpCert(question: RdpCertQuestion): Promise<RdpCertDecision>;
+  /** 服务器只支持旧加密算法时的「安全警告」（docs/specs/legacy-algorithms.md）：允许并保存 / 仅本次允许，快速连接没有保存 */
+  legacyAlgorithms(question: LegacyQuestion): Promise<LegacyDecision>;
   /** 二次验证：服务器问几项就几个输入框，返回每项的回答；取消、signal 中止返回 null。回答不保存 */
   keyboardInteractive(opts: KeyboardInteractiveOptions): Promise<string[] | null>;
   /** AI 接入的首次确认（docs/specs/ai-channel.md）：返回是否允许；signal 中止时弹框拿掉、算拒绝 */
@@ -104,6 +107,7 @@ type PendingBody =
   | { kind: 'alert'; title: string; message: string; resolve(): void }
   | { kind: 'hostKey'; problem: AskableHostKeyProblem; resolve(v: HostKeyDecision): void }
   | { kind: 'rdpCert'; question: RdpCertQuestion; resolve(v: RdpCertDecision): void }
+  | { kind: 'legacy'; question: LegacyQuestion; resolve(v: LegacyDecision): void }
   | { kind: 'verify'; opts: KeyboardInteractiveOptions; resolve(v: string[] | null): void }
   | { kind: 'aiConfirm'; request: AiConfirmRequest; resolve(v: boolean): void };
 
@@ -146,6 +150,7 @@ export function DialogsProvider({
       alert: (title, message) => new Promise((resolve) => push({ kind: 'alert', title, message, resolve })),
       hostKey: (problem) => new Promise((resolve) => push({ kind: 'hostKey', problem, resolve })),
       rdpCert: (question) => new Promise((resolve) => push({ kind: 'rdpCert', question, resolve })),
+      legacyAlgorithms: (question) => new Promise((resolve) => push({ kind: 'legacy', question, resolve })),
       keyboardInteractive: (opts) =>
         new Promise((resolve) => {
           const { signal } = opts;
@@ -199,6 +204,7 @@ export function DialogsProvider({
       {current?.kind === 'alert' && <AlertDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'hostKey' && <HostKeyDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'rdpCert' && <RdpCertDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'legacy' && <LegacyAlgorithmsDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'verify' && <VerifyDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'aiConfirm' && <AiConfirmDialog key={current.id} pending={current} done={pop} />}
     </Ctx.Provider>
@@ -468,6 +474,47 @@ function RdpCertDialog({ pending, done }: { pending: Extract<Pending, { kind: 'r
               </button>
             ),
           )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** 服务器只支持旧加密算法（docs/specs/legacy-algorithms.md）：样式、默认按钮同主机密钥，文字见 core/legacy-algorithms.ts */
+function LegacyAlgorithmsDialog({ pending, done }: { pending: Extract<Pending, { kind: 'legacy' }>; done(): void }) {
+  const { question } = pending;
+  const finish = (decision: LegacyDecision) => {
+    pending.resolve(decision);
+    done();
+  };
+  const text = legacyQuestionText(question);
+  return (
+    <Modal title="安全警告" onClose={() => finish('cancel')} width={460} tone="sheet">
+      <div className="dialog-body">
+        <div className="hostkey">
+          <CautionIcon className="hostkey__icon" />
+          <div className="hostkey__text">
+            <p>{text.intro}</p>
+            <p>{text.ask}</p>
+            <p>
+              {text.offeredLabel}
+              <span className="hostkey__fp mono">{question.offered.join('、')}</span>
+            </p>
+          </div>
+        </div>
+        {/* 默认按钮是「取消」：回车不会误放行 */}
+        <div className="dialog-actions">
+          <button type="button" className="btn hostkey__default" data-autofocus onClick={() => finish('cancel')}>
+            取消
+          </button>
+          {question.canSave && (
+            <button type="button" className="btn" onClick={() => finish('save')}>
+              允许并保存
+            </button>
+          )}
+          <button type="button" className="btn" onClick={() => finish('once')}>
+            仅本次允许
+          </button>
         </div>
       </div>
     </Modal>

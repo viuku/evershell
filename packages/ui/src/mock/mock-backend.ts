@@ -11,6 +11,7 @@ import {
   type FileEntry,
   type HostKeyInfo,
   type KnownHostEntry,
+  type LegacyAlgorithm,
   type LocalConfigFiles,
   type LocalRename,
   type MonitorDetail,
@@ -32,6 +33,7 @@ import { basename, joinPath, parentPath } from '../core/paths';
 import { createMockBackupPlatform } from './mock-backup';
 import { createMockSyncPlatform, createPreviewSyncFetch, type MockVault } from './mock-sync';
 import { createMockRdp, seedMockRdpServers } from './mock-rdp';
+import { mockNegotiate, seedMockLegacyServer } from './mock-legacy';
 import { browserDownload } from '../core/browser-download';
 import { encodeUtf8 } from '../core/importers/text';
 
@@ -48,6 +50,8 @@ import { encodeUtf8 } from '../core/importers/text';
 // 主机含 otp → 认证通过后要二次验证，验证码 123456（含 otp2 时一次问两项：账号随便填、验证码）；
 // 主机含 keypass 且用私钥登录 → 私钥之后还要密码（密码填 wrong 报密码不对）。
 // 两个可以和 nopass 一起用，比如 nopass-otp.local。
+// 主机含 legacy 或地址是 192.168.1.1 → 只支持旧加密算法：没允许时弹「安全警告」，允许后状态栏标「旧算法」；
+// 连接清单里预置一台「老交换机」（192.168.1.1，密码已保存），见 mock-legacy.ts。
 // 每台服务器（按主机名）一个假文件系统，同一台服务器的各个会话共用；服务器之间直接复制（copyFrom）在两个假文件系统之间拷。
 // 标签移到别的窗口（detach / adopt）在本页内模拟：暂停期间的输出排队，接上时按顺序补上。没有独立窗口、菜单栏、跨窗口拖文件。
 // 导入窗口的一键导入：假装找到了 FinalShell 和 ~/.ssh/config，SecureCRT、PuTTY 没找到。
@@ -417,6 +421,8 @@ type Pending = { data: Uint8Array } | { code: number | null; reason: string | nu
 
 class MockSession implements SshSession {
   readonly hostKeyFingerprint: string;
+  /** 这次连接用到的旧加密算法（mock-legacy.ts） */
+  readonly legacyAlgorithms: LegacyAlgorithm[];
   readonly ref = `mock-${++mockSessionSeq}`;
   private readonly shell: FakeShell;
   private readonly monitor: MockMonitor;
@@ -435,7 +441,9 @@ class MockSession implements SshSession {
     hostKey: HostKeyInfo,
     /** 本页所有还在的假会话，按 ref 找（adopt、copyFrom 用） */
     private readonly registry: Map<string, MockSession>,
+    legacy: LegacyAlgorithm[] = [],
   ) {
+    this.legacyAlgorithms = legacy;
     this.handlers = handlers;
     registry.set(this.ref, this);
     this.hostKeyFingerprint = hostKey.fingerprint;
@@ -797,12 +805,12 @@ class MockSecrets implements MockVault {
  * 模拟一次 AI 请求（先在「AI 接入」里打开总开关）；工具名和参数同 docs/specs/ai-channel.md
  */
 function createMockAiChannel(): AiChannelPlatform {
-  let handler: ((request: AiRequest) => Promise<AiReply>) | null = null;
+  let handler: ((request: AiRequest, signal: AbortSignal) => Promise<AiReply>) | null = null;
   if (typeof window !== 'undefined') {
     // 文件工具放行时前端回 grant，桌面端由平台接着用 SFTP 读写；预览里只把它换成一句文字（不是产品文案）
     (window as unknown as { __evershellMockAi?: unknown }).__evershellMockAi = async (tool: string, args?: unknown, client = 'Claude Code（模拟）') => {
       if (!handler) return { ok: false, error: 'EverShell 未运行，或未开启 AI 接入' };
-      const reply = await handler({ client, tool, args: args ?? {} });
+      const reply = await handler({ client, tool, args: args ?? {} }, new AbortController().signal);
       return reply.ok && 'grant' in reply ? { ok: true, text: `（预览）已放行 ${tool}，会话 ${reply.grant.session}` } : reply;
     };
   }
@@ -853,8 +861,9 @@ export function createMockBackend(): SshBackend {
   };
   const sessions = new Map<string, MockSession>();
   const secrets = new MockSecrets();
-  // 连接清单里预置三台远程桌面（mock-rdp.ts 的 MOCK_RDP_SERVERS）
+  // 连接清单里预置三台远程桌面（mock-rdp.ts 的 MOCK_RDP_SERVERS）和一台只支持旧加密算法的「老交换机」（mock-legacy.ts）
   seedMockRdpServers(secrets);
+  seedMockLegacyServer(secrets);
   return {
     secrets,
     rdp: createMockRdp(),
@@ -883,6 +892,8 @@ export function createMockBackend(): SshBackend {
       await delay(400 + Math.random() * 500);
       // 报错文字和桌面端内核一致（crates/ssh-core/src/lib.rs）
       if (/fail/i.test(opts.host)) throw new Error('无法建立网络连接：连接超时，服务器在 10 秒内无响应，请检查地址、端口和网络');
+      // 和内核一样，协商算法在校验主机密钥之前
+      const legacy = mockNegotiate(opts);
       const hostKey = checkHostKey(opts);
       if (opts.auth.type === 'password' && opts.auth.password === '' && !/nopass/i.test(opts.host)) {
         throw new Error('认证失败：服务器要求输入密码');
@@ -897,7 +908,7 @@ export function createMockBackend(): SshBackend {
       }
       if (/otp/i.test(opts.host)) await mockVerify(opts, /otp2/i.test(opts.host));
       if (!opts.user) throw new Error('用户名不能为空');
-      return new MockSession(fsOf(opts.host), opts, handlers, hostKey, sessions);
+      return new MockSession(fsOf(opts.host), opts, handlers, hostKey, sessions, legacy);
     },
     async adopt(ref: string, _facts: { hostKeyFingerprint: string | null }, handlers: ShellHandlers): Promise<SshSession> {
       await delay(30);

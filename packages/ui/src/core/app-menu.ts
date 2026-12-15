@@ -168,8 +168,9 @@ export function editorMenuState(hasFile: boolean): Record<MenuId, MenuItemState>
 export type MenuKeyRouting = 'menu' | 'both' | 'page';
 
 /**
- * 现在按哪种结论处理。实验 ⑥ 还没做（2026-12-10），先取 'page'：网页照旧处理全部快捷键，和接上菜单栏以前一样。
- * 拿到实验结论后只改这一个常量
+ * 现在按哪种结论处理：'page'。实验 ⑥（所有者 2026-12-16 在 Mac 上试）：同一下 ⌘J，网页的 keydown 先到、菜单晚几毫秒到几十毫秒；
+ * keydown 里不 preventDefault 时两边都收到，preventDefault 了菜单就收不到。所以网页处理了的快捷键一定要 preventDefault，
+ * 不然菜单会再做一次；网页不处理的键（比如没有标签时的 ⌘W、⌘Q）照常由菜单做
  */
 export const MENU_KEY_ROUTING: MenuKeyRouting = 'page';
 

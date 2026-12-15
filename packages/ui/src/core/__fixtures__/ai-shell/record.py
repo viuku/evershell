@@ -6,8 +6,9 @@
 重录（在仓库根目录）：
     python3 packages/ui/src/core/__fixtures__/ai-shell/record.py
 
-只用 macOS 自带的 shell：/bin/bash（3.2，没有 PS0）、/bin/zsh、/bin/dash（装不了钩子，走逐条标记）、
-/bin/tcsh（不装钩子，退出码用 $status）。环境用 env -i 清空，HOME 指到临时目录、提示符写死，
+只用 macOS 自带的 shell：/bin/bash（3.2，没有 PS0）、/bin/zsh、/bin/dash、/bin/ksh（这两个装不了钩子，走逐条标记）、
+/bin/tcsh（不装钩子，退出码用 $status）。逐条标记的几个 shell 另录一段「命令运行中按 Ctrl+C」：它们会连同后面那句
+printf 一起丢掉，结束标记不再来。环境用 env -i 清空，HOME 指到临时目录、提示符写死，
 免得把本机用户名、主机名、路径录进去；录完脚本会检查一遍，有就报错不写文件。
 
 探测行、安装行、逐条标记的写法要和 ai-shell.ts 一字不差：ai-shell.test.ts 会核对状态机实际发出的字节
@@ -56,6 +57,13 @@ def install_line(token):
 def marker_tail(token, status_var):
     var = "$status" if status_var == "status" else '"$?"'
     return "printf '\\033]7797;%s;D;%%s\\007' %s" % (token, var)
+
+
+def hook_command(command):
+    """钩子模式下真正敲进去的字（和 ai-shell.ts 的 hookGroupInput 一致）：多行命令包进 { … }"""
+    if "\n" not in command:
+        return command + "\r"
+    return "{ " + command.replace("\n", "\r") + "\r}\r"
 
 
 def marker_command(command, token, status_var):
@@ -174,12 +182,22 @@ def record(name, argv, env, rc, commands, cwd):
             else:
                 raise SystemExit("%s：安装行没有回应" % name)
         for cmd in commands:
+            # (命令, 按键)：命令跑起来 1 秒后由 AI 发一个按键（send_input），再录 2 秒
+            key = None
+            if isinstance(cmd, tuple):
+                cmd, key = cmd
             if mode == "hook":
-                s.send(cmd.replace("\n", "\r") + "\r", "run", cmd)
-                s.read_until(has_event({"P"}), 10)
+                s.send(hook_command(cmd), "run", cmd)
+                done = has_event({"P"})
             else:
                 s.send(marker_command(cmd, TOKEN, status_var), "run", cmd)
-                s.read_until(has_event({"D"}), 10)
+                done = has_event({"D"})
+            if key is None:
+                s.read_until(done, 10)
+            else:
+                s.read_until(lambda got: False, 1)
+                s.send(key, "key")
+                s.read_until(done, 2)
     finally:
         s.close()
     return {
@@ -196,6 +214,10 @@ def record(name, argv, env, rc, commands, cwd):
 
 COMMON = ["false", 'echo "$__seen $?"', "printf abc", "echo " + "x" * 100, "seq 1 300"]
 SH_LOOP = 'for i in 1 2 3\ndo\n  echo "line $i"\ndone'
+# 两行各是一条命令：第一行跑完不能就当成结束
+TWO_LINES = "sleep 1\necho two"
+# 运行中按 Ctrl+C
+CTRL_C = ("sleep 30", "\x03")
 
 
 def main():
@@ -213,22 +235,25 @@ def main():
     with open(bashrc, "w") as f:
         f.write("PS1='[$?] $ '\nPROMPT_COMMAND='__seen=$?; (exit $__seen);'\n")
     shells.append(("bash-3.2", ["/bin/bash", "--noprofile", "--rcfile", bashrc, "-i"], {"SHELL": "/bin/bash"},
-                   "PS1='[$?] $ '; PROMPT_COMMAND='__seen=$?; (exit $__seen);'", COMMON + [SH_LOOP]))
+                   "PS1='[$?] $ '; PROMPT_COMMAND='__seen=$?; (exit $__seen);'", COMMON + [SH_LOOP, TWO_LINES]))
     # zsh：已有一个 precmd 函数（记下 $?），提示符里显示 %?
     zdot = os.path.join(home, "zdot")
     os.mkdir(zdot)
     with open(os.path.join(zdot, ".zshrc"), "w") as f:
         f.write("PS1='[%?] %# '\n__old() { __seen=$?; }\nprecmd_functions=(__old)\n")
     shells.append(("zsh", ["/bin/zsh", "-i"], {"SHELL": "/bin/zsh", "ZDOTDIR": zdot},
-                   "PS1='[%?] %# '; __old() { __seen=$?; }; precmd_functions=(__old)", COMMON + [SH_LOOP]))
+                   "PS1='[%?] %# '; __old() { __seen=$?; }; precmd_functions=(__old)", COMMON + [SH_LOOP, TWO_LINES]))
     # dash：装不了钩子（回 N），逐条标记、$?
     shells.append(("dash", ["/bin/dash", "-i"], {"SHELL": "/bin/dash", "PS1": "$ "}, "PS1='$ '",
-                   ["false", "echo $?", "printf abc", "seq 1 300", SH_LOOP]))
+                   ["false", "echo $?", "printf abc", "seq 1 300", SH_LOOP, CTRL_C, "echo after"]))
+    # ksh（ksh93）：同 dash；按 Ctrl+C 后新提示符接在 ^C 后面，不换行
+    shells.append(("ksh", ["/bin/ksh", "-i"], {"SHELL": "/bin/ksh", "PS1": "$ "}, "PS1='$ '",
+                   ["false", "printf abc", SH_LOOP, CTRL_C, "echo after"]))
     # tcsh：不装钩子，逐条标记、$status
     with open(os.path.join(home, ".tcshrc"), "w") as f:
         f.write("set prompt='$ '\n")
     shells.append(("tcsh", ["/bin/tcsh"], {"SHELL": "/bin/tcsh"}, "set prompt='$ '",
-                   ["false", "echo $status", "printf abc", 'foreach i (1 2 3)\necho "line $i"\nend']))
+                   ["false", "echo $status", "printf abc", 'foreach i (1 2 3)\necho "line $i"\nend', CTRL_C, "echo after"]))
 
     private = [getpass.getuser(), socket.gethostname().split(".")[0], os.path.expanduser("~"), home]
     try:

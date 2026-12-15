@@ -15,34 +15,10 @@
    "step": "probe"
   },
   {
-   "out": "IHByaW4="
+   "out": "IHByaW50Zg=="
   },
   {
-   "out": "dGYgJ1wwMzNdNzc5NzswMTIzNDU="
-  },
-  {
-   "out": "Njc4OWFi"
-  },
-  {
-   "out": "Y2Rl"
-  },
-  {
-   "out": "Zjs="
-  },
-  {
-   "out": "Uzs="
-  },
-  {
-   "out": "JXNc"
-  },
-  {
-   "out": "MDA3"
-  },
-  {
-   "out": "JyA="
-  },
-  {
-   "out": "IiRTSEVMTCINDQo="
+   "out": "ICdcMDMzXTc3OTc7MDEyMzQ1Njc4OWFiY2RlZjtTOyVzXDAwNycgIiRTSEVMTCINDQo="
   },
   {
    "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UzsvYmluL3Rjc2gH"
@@ -56,73 +32,7 @@
    "command": "false"
   },
   {
-   "out": "ZmE="
-  },
-  {
-   "out": "bHNlOyA="
-  },
-  {
-   "out": "cHJp"
-  },
-  {
-   "out": "bnQ="
-  },
-  {
-   "out": "ZiA="
-  },
-  {
-   "out": "J1ww"
-  },
-  {
-   "out": "MzM="
-  },
-  {
-   "out": "XTc="
-  },
-  {
-   "out": "Nzk="
-  },
-  {
-   "out": "Nzs="
-  },
-  {
-   "out": "MDEyMw=="
-  },
-  {
-   "out": "NDU="
-  },
-  {
-   "out": "Njc="
-  },
-  {
-   "out": "ODk="
-  },
-  {
-   "out": "YWI="
-  },
-  {
-   "out": "Y2Rl"
-  },
-  {
-   "out": "Zjs="
-  },
-  {
-   "out": "RDs="
-  },
-  {
-   "out": "JXNc"
-  },
-  {
-   "out": "MDA="
-  },
-  {
-   "out": "Nyc="
-  },
-  {
-   "out": "ICQ="
-  },
-  {
-   "out": "c3RhdHVzDQ0K"
+   "out": "ZmFsc2U7IHByaW50ZiAnXDAzM103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDslc1wwMDcnICRzdGF0dXMNDQo="
   },
   {
    "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDsxBw=="
@@ -136,79 +46,70 @@
    "command": "echo $status"
   },
   {
-   "out": "ZWNo"
+   "out": "ZWM="
   },
   {
-   "out": "byAkc3RhdA=="
+   "out": "aG8gJHN0YXR1czsgcHJp"
   },
   {
-   "out": "dXM7"
+   "out": "bnRmIA=="
   },
   {
-   "out": "IHA="
+   "out": "J1w="
   },
   {
-   "out": "cmlu"
+   "out": "MDM="
   },
   {
-   "out": "dGY="
+   "out": "M103"
   },
   {
-   "out": "ICc="
+   "out": "Nzk="
   },
   {
-   "out": "XDA="
+   "out": "Nzs="
   },
   {
-   "out": "MzM="
+   "out": "MDE="
   },
   {
-   "out": "XTc="
+   "out": "MjM0"
   },
   {
-   "out": "Nzk3"
-  },
-  {
-   "out": "OzAxMg=="
-  },
-  {
-   "out": "MzQ1Ng=="
+   "out": "NTY="
   },
   {
    "out": "Nzg="
   },
   {
-   "out": "OWFi"
+   "out": "OWE="
   },
   {
-   "out": "Y2Q="
+   "out": "YmM="
   },
   {
-   "out": "ZQ=="
+   "out": "ZGVmO0Q7JQ=="
   },
   {
-   "out": "ZjtE"
+   "out": "c1ww"
   },
   {
-   "out": "OyU="
+   "out": "MDc="
   },
   {
-   "out": "c1w="
-  },
-  {
-   "out": "MDA="
-  },
-  {
-   "out": "Nycg"
+   "out": "JyA="
   },
   {
    "out": "JHM="
   },
   {
-   "out": "dGF0"
+   "out": "dGE="
   },
   {
-   "out": "dXM="
+   "out": "dHU="
+  },
+  {
+   "out": "cw=="
   },
   {
    "out": "DQ0K"
@@ -228,43 +129,28 @@
    "command": "printf abc"
   },
   {
-   "out": "cHJpbg=="
-  },
-  {
-   "out": "dGYgYWJjOyA="
-  },
-  {
    "out": "cHJp"
   },
   {
-   "out": "bnQ="
+   "out": "bnRmIGFiYzsgcHJpbnQ="
   },
   {
-   "out": "Zg=="
+   "out": "ZiAn"
   },
   {
-   "out": "ICc="
+   "out": "XDAz"
   },
   {
-   "out": "XDAzM10="
+   "out": "M10="
   },
   {
-   "out": "Nzc="
+   "out": "Nzc5"
   },
   {
-   "out": "OTc="
+   "out": "NzswMTIzNA=="
   },
   {
-   "out": "OzAx"
-  },
-  {
-   "out": "MjM="
-  },
-  {
-   "out": "NDU="
-  },
-  {
-   "out": "Njc="
+   "out": "NTY3"
   },
   {
    "out": "ODk="
@@ -279,28 +165,10 @@
    "out": "Zjs="
   },
   {
-   "out": "RDs="
+   "out": "RDslc1wwMDcnIA=="
   },
   {
-   "out": "JXM="
-  },
-  {
-   "out": "XDA="
-  },
-  {
-   "out": "MDcnIA=="
-  },
-  {
-   "out": "JHM="
-  },
-  {
-   "out": "dGF0dQ=="
-  },
-  {
-   "out": "cw=="
-  },
-  {
-   "out": "DQ0K"
+   "out": "JHN0YXR1cw0NCg=="
   },
   {
    "out": "YWJj"
@@ -317,25 +185,22 @@
    "command": "foreach i (1 2 3)\necho \"line $i\"\nend"
   },
   {
-   "out": "Zm9yZWE="
+   "out": "Zm9yZWFjaCBpICg="
   },
   {
-   "out": "Y2ggaSAoMSAyIDMp"
-  },
-  {
-   "out": "DQ0K"
+   "out": "MSAyIDMpDQ0K"
   },
   {
    "out": "ZWNobyAibGluZSAkaSINCmVuZA0KcHJpbnRmICdcMDMzXTc3OTc7MDEyMzQ1Njc4OWFiY2RlZjtEOyVzXDAwNycgJHN0YXR1cw0K"
   },
   {
-   "out": "Zm9yZWFjaD8gZWNobyAibGluZSAkaSINDQo="
-  },
-  {
    "out": "Zm9yZWFjaD8g"
   },
   {
-   "out": "ZW5kDQ0K"
+   "out": "ZWNobyAibGluZSAkaSINDQo="
+  },
+  {
+   "out": "Zm9yZWFjaD8gZW5kDQ0K"
   },
   {
    "out": "bGluZSAxDQo="
@@ -351,6 +216,182 @@
   },
   {
    "out": "cHJpbnRmICdcMDMzXTc3OTc7MDEyMzQ1Njc4OWFiY2RlZjtEOyVzXDAwNycgJHN0YXR1cw0NCg=="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDswBw=="
+  },
+  {
+   "out": "JCA="
+  },
+  {
+   "in": "sleep 30; printf '\\033]7797;0123456789abcdef;D;%s\\007' $status\r",
+   "step": "run",
+   "command": "sleep 30"
+  },
+  {
+   "out": "c2w="
+  },
+  {
+   "out": "ZWVwIDMwOyBw"
+  },
+  {
+   "out": "cmlu"
+  },
+  {
+   "out": "dGY="
+  },
+  {
+   "out": "ICc="
+  },
+  {
+   "out": "XA=="
+  },
+  {
+   "out": "MDM="
+  },
+  {
+   "out": "M103"
+  },
+  {
+   "out": "Nw=="
+  },
+  {
+   "out": "OTc="
+  },
+  {
+   "out": "OzA="
+  },
+  {
+   "out": "MQ=="
+  },
+  {
+   "out": "MjM="
+  },
+  {
+   "out": "NA=="
+  },
+  {
+   "out": "NTY="
+  },
+  {
+   "out": "Nzg="
+  },
+  {
+   "out": "OQ=="
+  },
+  {
+   "out": "YWI="
+  },
+  {
+   "out": "Yw=="
+  },
+  {
+   "out": "ZGU="
+  },
+  {
+   "out": "Zg=="
+  },
+  {
+   "out": "O0Q="
+  },
+  {
+   "out": "Ow=="
+  },
+  {
+   "out": "JXNcMDA3Jw=="
+  },
+  {
+   "out": "ICQ="
+  },
+  {
+   "out": "c3Q="
+  },
+  {
+   "out": "YQ=="
+  },
+  {
+   "out": "dHU="
+  },
+  {
+   "out": "cw=="
+  },
+  {
+   "out": "DQ0K"
+  },
+  {
+   "in": "\u0003",
+   "step": "key"
+  },
+  {
+   "out": "XkM="
+  },
+  {
+   "out": "DQ0K"
+  },
+  {
+   "out": "JCA="
+  },
+  {
+   "in": "echo after; printf '\\033]7797;0123456789abcdef;D;%s\\007' $status\r",
+   "step": "run",
+   "command": "echo after"
+  },
+  {
+   "out": "ZWNobyBhZnQ="
+  },
+  {
+   "out": "ZXI7IHByaW50ZiAnXDAzM103"
+  },
+  {
+   "out": "Nzk3OzA="
+  },
+  {
+   "out": "MTIz"
+  },
+  {
+   "out": "NDU2"
+  },
+  {
+   "out": "Nzg5"
+  },
+  {
+   "out": "YWI="
+  },
+  {
+   "out": "Y2Q="
+  },
+  {
+   "out": "ZWY7"
+  },
+  {
+   "out": "RDs="
+  },
+  {
+   "out": "JXM="
+  },
+  {
+   "out": "XDA="
+  },
+  {
+   "out": "MDc="
+  },
+  {
+   "out": "JyA="
+  },
+  {
+   "out": "JHM="
+  },
+  {
+   "out": "dGE="
+  },
+  {
+   "out": "dHVz"
+  },
+  {
+   "out": "DQ0K"
+  },
+  {
+   "out": "YWZ0ZXINCg=="
   },
   {
    "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDswBw=="

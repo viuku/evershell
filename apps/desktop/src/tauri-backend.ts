@@ -1,4 +1,4 @@
-import { HostKeyError, isMac, RdpAuthError, RdpCertError } from '@evershell/ui';
+import { HostKeyError, isMac, LegacyAlgorithmsError, RdpAuthError, RdpCertError } from '@evershell/ui';
 import type {
   AiWindowHost,
   ClipboardPlatform,
@@ -10,6 +10,8 @@ import type {
   HostKeyProblem,
   KdfParams,
   KeyboardInteractiveRequest,
+  LegacyAlgorithm,
+  LegacyAlgorithmKind,
   LocalTextFile,
   ManagerWindowHost,
   MenuPlatform,
@@ -64,6 +66,8 @@ const IS_MAIN = getCurrentWebviewWindow().label === MAIN_LABEL;
 interface ConnectReply {
   id: string;
   fingerprint: string | null;
+  /** 这次连接用到的旧算法，没用到为空（docs/specs/legacy-algorithms.md） */
+  legacy: LegacyAlgorithm[];
 }
 
 /** import_find_local / import_find_local_commands 的一项，见 src-tauri/src/local_import.rs 的 LocalConfig */
@@ -158,11 +162,17 @@ function rethrow(err: unknown): never {
   throw err instanceof Error ? err : new Error(String(err));
 }
 
-/** ssh_connect 的错误是 { kind: 'message', message } 或 { kind: 'hostKey', problem }，见 commands.rs 的 ConnectError */
+/**
+ * ssh_connect 的错误是 { kind: 'message', message }、{ kind: 'hostKey', problem }
+ * 或 { kind: 'legacyAlgorithms', message, algorithmKind, offered }，见 commands.rs 的 ConnectError
+ */
 function connectError(err: unknown): never {
   if (err && typeof err === 'object' && 'kind' in err) {
-    const e = err as { kind: string; message?: string; problem?: HostKeyProblem };
+    const e = err as { kind: string; message?: string; problem?: HostKeyProblem; algorithmKind?: LegacyAlgorithmKind; offered?: string[] };
     if (e.kind === 'hostKey' && e.problem) throw new HostKeyError(e.problem);
+    if (e.kind === 'legacyAlgorithms' && typeof e.message === 'string' && e.algorithmKind && Array.isArray(e.offered)) {
+      throw new LegacyAlgorithmsError(e.message, e.algorithmKind, e.offered);
+    }
     if (typeof e.message === 'string') throw new Error(e.message);
   }
   rethrow(err);
@@ -234,6 +244,8 @@ class TauriSession implements SshSession {
     private readonly id: string,
     readonly hostKeyFingerprint: string | null,
     private readonly pipe: ShellPipe | null,
+    /** 这次连接用到的旧算法；adopt、fileAccess 拿到的句柄不知道，不带 */
+    readonly legacyAlgorithms?: LegacyAlgorithm[],
   ) {}
 
   /** Rust 那头的会话编号（ssh_connect 回的）。「AI 接入」的文件工具放行时交还给 Rust（AiReply 的 grant.session） */
@@ -496,7 +508,8 @@ const backup: BackupPlatform = {
 };
 
 // ---------- AI 接入（docs/specs/ai-channel.md），和 src-tauri/src/ai_channel.rs 对应 ----------
-// Rust 只转交：收到 AI 的请求发 `ai-request` 事件给主窗口，前端答复后用 `ai_reply` 送回
+// Rust 只转交：收到 AI 的请求发 `ai-request` 事件给主窗口，前端答复后用 `ai_reply` 送回；
+// 没等到答复就作废了（转接程序断开、超时）发 `ai-cancel`，前端拿它中止那次处理
 
 // packages/ui 的入口没导出这几个类型，从 SshBackend 上取（types.ts 的 AiChannelPlatform、AiRequest、AiReply）
 type AiChannelPlatform = NonNullable<SshBackend['aiChannel']>;
@@ -509,6 +522,8 @@ type AiRequestEvent = AiRequest & { id: string };
 
 let aiHandler: AiRequestHandler | null = null;
 let aiListening = false;
+/** 还在处理的请求：编号 → 中止它（收到 ai-cancel 时） */
+const aiInflight = new Map<string, AbortController>();
 
 /** 主窗口里一直听着：还没挂 handler 时来的请求也要答复，不然 AI 那头要等到超时 */
 function ensureAiListener(): void {
@@ -517,14 +532,28 @@ function ensureAiListener(): void {
   listenHere('ai-request', (payload) => {
     const { id, client, tool, args } = payload as AiRequestEvent;
     const handler = aiHandler;
+    const ctl = new AbortController();
+    if (typeof id === 'string') aiInflight.set(id, ctl);
     const answer: Promise<AiReply> = handler
-      ? handler({ client, tool, args }).catch((err: unknown) => ({
+      ? handler({ client, tool, args }, ctl.signal).catch((err: unknown) => ({
           ok: false,
           error: err instanceof Error ? err.message : String(err),
         }))
       : Promise.resolve({ ok: false, error: 'EverShell 尚未就绪，请稍后重试' });
-    // 原样交给 Rust：文件工具放行时是 { ok: true, grant: { session } }，文件内容不经过这里（src-tauri/src/ai_channel.rs）
-    void answer.then((reply) => invoke('ai_reply', { id, reply }).catch(() => {}));
+    // 原样交给 Rust：文件工具放行时是 { ok: true, grant: { session } }，文件内容不经过这里（src-tauri/src/ai_channel.rs）。
+    // 已作废的 Rust 那头不认，照样交回也无妨
+    void answer.then((reply) => {
+      if (aiInflight.get(id) === ctl) aiInflight.delete(id);
+      return invoke('ai_reply', { id, reply }).catch(() => {});
+    });
+  });
+  // 这次调用作废：AI 那头已经不等了，没写进终端的不再写，开着的确认框关掉（core/ai-channel.ts）
+  listenHere('ai-cancel', (payload) => {
+    const id = (payload as { id?: unknown } | null)?.id;
+    if (typeof id !== 'string') return;
+    const ctl = aiInflight.get(id);
+    aiInflight.delete(id);
+    ctl?.abort();
   });
 }
 
@@ -1045,7 +1074,7 @@ export const tauriBackend: SshBackend = {
     else signal?.addEventListener('abort', cancel, { once: true });
     try {
       const reply = await connecting.catch(connectError);
-      return new TauriSession(reply.id, reply.fingerprint, pipe);
+      return new TauriSession(reply.id, reply.fingerprint, pipe, reply.legacy ?? []);
     } finally {
       signal?.removeEventListener('abort', cancel);
     }

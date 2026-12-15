@@ -11,6 +11,7 @@ import type { SshSession, WindowsPlatform } from '../types';
 import { AI_MESSAGES, type AiConfirmPrompt, type AiConfirmRequest, type AiSessionHost, type AiShellApi } from './ai-channel';
 import {
   AI_TIMING,
+  AiCancelled,
   AiError,
   AiMoved,
   type AiShell,
@@ -598,20 +599,25 @@ export class SessionRegistry implements AiSessionHost {
 
   /**
    * 在会话现在的位置调用；以「已搬走」结束（本窗口的 AiMoved、小窗的 moved、小窗没了）就等新位置就绪，到那里重来。
-   * retry 返回 false 时不重来（命令已经发出去了，不能发第二遍）
+   * retry 返回 false 时不重来（命令已经发出去了，不能发第二遍）。signal 中止（这次调用作废了）就不再重来，抛 AiCancelled
    */
   private async atLoc<T>(
     id: string,
     local: (shell: AiShell) => Promise<T>,
     remote: (loc: Extract<Loc, { label: string }>) => Promise<T>,
     retry: () => boolean = () => true,
+    signal?: AbortSignal,
   ): Promise<T> {
     let prev: unknown = undefined;
     for (;;) {
+      if (signal?.aborted) throw new AiCancelled();
       const loc = await this.locate(id, prev);
+      if (signal?.aborted) throw new AiCancelled();
       try {
         return 'shell' in loc ? await local(loc.shell) : await remote(loc);
       } catch (err) {
+        // 转给小窗的调用被我们自己取消了（RpcError cancelled）
+        if (signal?.aborted) throw err instanceof AiCancelled ? err : new AiCancelled();
         const moved = err instanceof AiMoved || (err instanceof RpcError && (err.code === 'moved' || err.code === 'closed'));
         if (!moved) throw forwardError(err);
         if (!retry()) throw new AiError(WINDOW_UNRESPONSIVE);
@@ -620,9 +626,18 @@ export class SessionRegistry implements AiSessionHost {
     }
   }
 
-  /** 小窗里的 AI 调用：结果带着执行后的模式，记下来（控制器读 mode） */
-  private async aiCall<T>(loc: Extract<Loc, { label: string }>, method: string, args: unknown, timeoutMs: number): Promise<T> {
-    const r = await loc.peer.call<AiCallResult<T>>(method, args, timeoutMs);
+  /**
+   * 小窗里的 AI 调用：结果带着执行后的模式，记下来（控制器读 mode）。
+   * signal 中止时取消转过去的调用，小窗那头还没写进终端的不再写（core/session-agent.ts）
+   */
+  private async aiCall<T>(
+    loc: Extract<Loc, { label: string }>,
+    method: string,
+    args: unknown,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const r = await loc.peer.call<AiCallResult<T>>(method, args, timeoutMs, signal);
     if (!isObj(r) || !('v' in r)) throw new AiError(WINDOW_UNRESPONSIVE);
     const rec = this.away.get(loc.stable);
     if (rec) rec.aiMode = r.mode;
@@ -643,7 +658,7 @@ export class SessionRegistry implements AiSessionHost {
 
       // 发命令（runStart）和等结果（runWait）分两步：等结果时搬了家，到新位置按同一个执行编号接着等，命令不重发。
       // 时限从命令发出那一刻算，搬家不重新计
-      run: async (command: string, timeoutMs: number, onSent?: () => void): Promise<RunOutcome> => {
+      run: async (command: string, timeoutMs: number, onSent?: () => void, signal?: AbortSignal): Promise<RunOutcome> => {
         let sentAt: number | null = null;
         const sent = () => {
           if (sentAt !== null) return;
@@ -652,24 +667,28 @@ export class SessionRegistry implements AiSessionHost {
         };
         const start = await this.atLoc<RunStart>(
           id,
-          (shell) => shell.runStart(command, sent),
+          (shell) => shell.runStart(command, sent, signal),
           async (loc) => {
             const call = newCallId();
             this.sentHooks.set(call, sent);
             try {
-              return await this.aiCall<RunStart>(loc, 'ai.runStart', { command, call }, START_TIMEOUT());
+              return await this.aiCall<RunStart>(loc, 'ai.runStart', { command, call }, START_TIMEOUT(), signal);
             } finally {
               this.sentHooks.delete(call);
             }
           },
           () => sentAt === null,
+          signal,
         );
         if (start.kind === 'busy') return start;
         const deadline = (sentAt ?? this.now()) + timeoutMs;
         const result = await this.atLoc<RunResult>(
           id,
-          (shell) => shell.runWait(start.run, left(deadline)),
-          (loc) => this.aiCall<RunResult>(loc, 'ai.runWait', { run: start.run, timeoutMs: left(deadline) }, left(deadline) + RPC_TIMEOUT_MS),
+          (shell) => shell.runWait(start.run, left(deadline), signal),
+          (loc) =>
+            this.aiCall<RunResult>(loc, 'ai.runWait', { run: start.run, timeoutMs: left(deadline) }, left(deadline) + RPC_TIMEOUT_MS, signal),
+          undefined,
+          signal,
         );
         return start.earlier ? { ...result, earlier: start.earlier } : result;
       },
@@ -692,13 +711,15 @@ export class SessionRegistry implements AiSessionHost {
         );
       },
 
-      input: (bytes: string): Promise<void> =>
+      input: (bytes: string, signal?: AbortSignal): Promise<void> =>
         this.atLoc(
           id,
-          (shell) => shell.input(bytes),
+          (shell) => shell.input(bytes, signal),
           async (loc) => {
-            await this.aiCall<null>(loc, 'ai.input', { bytes }, START_TIMEOUT());
+            await this.aiCall<null>(loc, 'ai.input', { bytes }, START_TIMEOUT(), signal);
           },
+          undefined,
+          signal,
         ),
 
       listCommands: (): Promise<CommandInfo[]> =>

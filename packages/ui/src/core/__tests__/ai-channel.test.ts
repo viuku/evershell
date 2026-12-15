@@ -19,7 +19,7 @@ import {
   type AiConfirmRequest,
   type AiSessionHost,
 } from '../ai-channel';
-import { AiError, type AiShellMode, type CommandInfo, type CommandOutput, type RunOutcome } from '../ai-shell';
+import { AiCancelled, AiError, type AiShellMode, type CommandInfo, type CommandOutput, type RunOutcome } from '../ai-shell';
 import { normalizeAiLog, normalizeAiSettings, type AiLogData, type AiSettings } from '../ai-store';
 import { EMPTY_CONNECT_STATUS, recordConnectFail, recordConnectOk, type ConnectStatusData } from '../connect-status';
 import { DEFAULT_ADVANCED, type FolderRecord, type HostsData, type ServerRecord } from '../hosts-store';
@@ -199,14 +199,16 @@ function folder(id: string, name: string, patch: Partial<FolderRecord> = {}): Fo
 }
 
 interface FakeShell {
-  run(cmd: string, ms: number, onSent?: () => void): Promise<RunOutcome>;
+  run(cmd: string, ms: number, onSent?: () => void, signal?: AbortSignal): Promise<RunOutcome>;
   read(lines: number, ms: number): Promise<string[]>;
   readText(opts: { since: boolean; waitMs: number; markSeen: boolean }): Promise<{ lines: string[]; scrolledOut: boolean }>;
   listCommands(): Promise<CommandInfo[]>;
   commandOutput(id: number): Promise<CommandOutput | null>;
-  input(bytes: string): Promise<void>;
+  input(bytes: string, signal?: AbortSignal): Promise<void>;
   mode: AiShellMode | null;
   inputs: string[];
+  /** 真正“写进终端”的命令（和真的状态机一样：作废了的不写） */
+  ran: string[];
   /** 测试设定：readText 返回什么、记了哪些 readText 调用 */
   text: { lines: string[]; scrolledOut: boolean };
   reads: { since: boolean; waitMs: number; markSeen: boolean }[];
@@ -220,13 +222,16 @@ function fakeShell(): FakeShell {
   const waiting: ((e: Error) => void)[] = [];
   const shell: FakeShell = {
     inputs: [],
+    ran: [],
     mode: 'hook',
     text: { lines: [], scrolledOut: false },
     reads: [],
     commands: [],
     earlier: undefined,
-    async run(cmd, _ms, onSent) {
+    async run(cmd, _ms, onSent, signal) {
+      if (signal?.aborted) throw new AiCancelled();
       if (cmd === 'hang') return new Promise((_, rej) => waiting.push(rej));
+      shell.ran.push(cmd);
       onSent?.();
       const earlier = shell.earlier;
       shell.earlier = undefined;
@@ -246,7 +251,8 @@ function fakeShell(): FakeShell {
       const info = shell.commands.find((c) => c.id === id);
       return info ? { info, output: [`output of ${id}`], scrolledOut: false, gone: false } : null;
     },
-    async input(bytes) {
+    async input(bytes, signal) {
+      if (signal?.aborted) throw new AiCancelled();
       shell.inputs.push(bytes);
     },
     dispose(reason) {
@@ -304,6 +310,7 @@ class FakeManager implements AiSessionHost {
       altScreen: false,
       kind: 'ssh',
       rdp: null,
+      legacy: [],
     };
     const tab: TabInfo = { id, session: info, info: null };
     const tabs = replace ? this.snapshot.tabs.map((t) => (t.id === replace ? tab : t)) : [...this.snapshot.tabs, tab];
@@ -382,7 +389,7 @@ function setup(opts: { servers?: ServerRecord[]; folders?: FolderRecord[]; enabl
   const log = new VersionedStore<AiLogData>(`test.ai-log.${n}`, { version: 1, entries: [] }, normalizeAiLog, 1);
   const connectStatus = new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS);
   const time = { now: 10 * 24 * 3600_000 };
-  let handler: ((r: AiRequest) => Promise<AiReply>) | null = null;
+  let handler: ((r: AiRequest, signal: AbortSignal) => Promise<AiReply>) | null = null;
   const platformCalls: boolean[] = [];
   let failEnable: string | null = null;
   let focused = 0;
@@ -425,9 +432,10 @@ function setup(opts: { servers?: ServerRecord[]; folders?: FolderRecord[]; enabl
     return new Promise((r) => answers.push(r));
   });
   const stop = channel.start();
-  const call = (tool: string, args: unknown = {}, client = 'Claude Code') => {
+  /** signal：平台转来的“这次调用作废”（AI 取消了调用、超时或退出了） */
+  const call = (tool: string, args: unknown = {}, client = 'Claude Code', signal: AbortSignal = new AbortController().signal) => {
     if (!handler) throw new Error('没挂请求处理');
-    return handler({ client, tool, args });
+    return handler({ client, tool, args }, signal);
   };
   /** 回答最早那个还没回答的确认框 */
   const answer = async (ok: boolean) => {
@@ -1122,5 +1130,118 @@ describe('文件工具', () => {
     expect(await t.call('read_file', { server: 'srv_a', path: '/etc/hosts' })).toEqual(grant('ref-2'));
     expect(t.manager.reconnects).toBe(1);
     expect(t.manager.opened).toHaveLength(1);
+  });
+});
+
+// ---------- 2026-12-16 评审第 1 条：AI 取消调用、超时或退出后，命令不能再执行 ----------
+
+describe('调用作废', () => {
+  const CANCELLED = err(new AiCancelled().message);
+  /** 所有开过的 AI 标签页里真正写进终端的命令 */
+  const ranAll = (t: ReturnType<typeof setup>) => [...t.manager.shells.values()].flatMap((s) => s.ran);
+
+  it('确认框开着时作废：框关掉；所有者之后再点「允许」也不执行、不开标签、不记录，下次还要确认', async () => {
+    const t = setup();
+    const ctl = new AbortController();
+    const r = t.call('run_command', { server: 'srv_a', command: 'rm -rf /tmp/x' }, 'Claude Code', ctl.signal);
+    await flushAll();
+    expect(t.asked).toHaveLength(1);
+    expect(t.channel.state.get().confirming).not.toBeNull();
+    ctl.abort();
+    expect(await r).toEqual(CANCELLED);
+    await flushAll();
+    expect(t.signals[0]?.aborted).toBe(true);
+    expect(t.channel.state.get().confirming).toBeNull();
+    // 框关掉以后晚到的「允许」不算数
+    await t.answer(true);
+    expect(ranAll(t)).toEqual([]);
+    expect(t.manager.opened).toEqual([]);
+    expect(t.history).toEqual([]);
+    expect(t.entries()).toEqual([]);
+    void t.call('run_command', { server: 'srv_a', command: 'ls' });
+    await flushAll();
+    expect(t.asked).toHaveLength(2);
+  });
+
+  it('同一个框还有别的请求在等：框不关，作废的那个不执行，另一个照常执行', async () => {
+    const t = setup();
+    const ctl = new AbortController();
+    const gone = t.call('run_command', { server: 'srv_a', command: 'one' }, 'Claude Code', ctl.signal);
+    const kept = t.call('run_command', { server: 'srv_a', command: 'two' });
+    await flushAll();
+    ctl.abort();
+    expect(await gone).toEqual(CANCELLED);
+    expect(t.signals[0]?.aborted).toBe(false);
+    await t.answer(true);
+    expect(await kept).toEqual(ok('[exit 0]\nran two'));
+    expect(ranAll(t)).toEqual(['two']);
+    expect(t.history).toEqual([['two', 'srv_a']]);
+  });
+
+  it('排着队还没弹出来的框：作废后轮到它时不再弹', async () => {
+    const t = setup();
+    const a = t.call('run_command', { server: 'srv_a', command: 'one' });
+    const ctl = new AbortController();
+    const b = t.call('run_command', { server: 'srv_b', command: 'two' }, 'Claude Code', ctl.signal);
+    await flushAll();
+    expect(t.channel.state.get().queuedConfirms).toBe(1);
+    ctl.abort();
+    expect(await b).toEqual(CANCELLED);
+    await t.answer(true);
+    expect((await a).ok).toBe(true);
+    await flushAll();
+    expect(t.asked.map((q) => q.server.id)).toEqual(['srv_a']);
+    expect(t.channel.state.get()).toMatchObject({ confirming: null, queuedConfirms: 0 });
+    expect(ranAll(t)).toEqual(['one']);
+  });
+
+  it('连接中（等所有者处理主机密钥、密码框）作废：连上以后不执行', async () => {
+    const t = setup();
+    t.manager.autoConnect = null;
+    const ctl = new AbortController();
+    const r = t.call('run_command', { server: 'srv_a', command: 'reboot' }, 'Claude Code', ctl.signal);
+    await t.answer(true);
+    const tab = t.manager.aiSessionFor('srv_a')!;
+    expect(tab.status).toBe('connecting');
+    ctl.abort();
+    expect(await r).toEqual(CANCELLED);
+    t.manager.patch(tab.id, { status: 'connected' });
+    await flushAll();
+    expect(ranAll(t)).toEqual([]);
+    expect(t.history).toEqual([]);
+    expect(t.entries().filter(([kind]) => kind === 'command')).toEqual([]);
+  });
+
+  it('作废信号一路交给终端状态机（写进终端前最后一道检查在那里）；send_input 同样', async () => {
+    const t = setup();
+    const r = t.call('run_command', { server: 'srv_a', command: 'true' });
+    await t.answer(true);
+    await r;
+    const shell = t.manager.shells.get(t.manager.aiSessionFor('srv_a')!.id)!;
+    const ctl = new AbortController();
+    const seen: (AbortSignal | undefined)[] = [];
+    const run = shell.run.bind(shell);
+    shell.run = (cmd, ms, onSent, signal) => {
+      seen.push(signal);
+      return run(cmd, ms, onSent, signal);
+    };
+    expect(await t.call('run_command', { server: 'srv_a', command: 'ls' }, 'Claude Code', ctl.signal)).toEqual(ok('[exit 0]\nran ls'));
+    expect(seen).toEqual([ctl.signal]);
+    ctl.abort();
+    expect(await t.call('send_input', { server: 'srv_a', key: 'enter' }, 'Claude Code', ctl.signal)).toEqual(CANCELLED);
+    expect(shell.inputs).toEqual([]);
+    expect(t.entries().filter(([kind]) => kind === 'input')).toEqual([]);
+  });
+
+  it('文件工具：确认框开着时作废，不放行、不记录', async () => {
+    const t = setup();
+    const ctl = new AbortController();
+    const r = t.call('write_file', { server: 'srv_a', path: '/etc/x', content: 'y' }, 'Claude Code', ctl.signal);
+    await flushAll();
+    ctl.abort();
+    expect(await r).toEqual(CANCELLED);
+    await t.answer(true);
+    expect(t.manager.opened).toEqual([]);
+    expect(t.entries()).toEqual([]);
   });
 });

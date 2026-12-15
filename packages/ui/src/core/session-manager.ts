@@ -4,11 +4,13 @@ import { SerializeAddon } from '@xterm/addon-serialize';
 import { Terminal, type IDisposable, type ITheme } from '@xterm/xterm';
 import {
   HostKeyError,
+  LegacyAlgorithmsError,
   type AuthConfig,
   type ClipboardPlatform,
   type ConnectOptions,
   type HostKeyProblem,
   type KeyboardInteractiveRequest,
+  type LegacyAlgorithm,
   type MonitorDetail,
   type MonitorSnapshot,
   type ShellHandlers,
@@ -29,7 +31,7 @@ import {
 } from './connect';
 import { AiMoved, AiShell, type AiShellState } from './ai-shell';
 import { connectStatusStore, recordConnectFail, recordConnectOk, type ConnectStatusData } from './connect-status';
-import { getServer, hostsStore, type Protocol, type RdpOptions } from './hosts-store';
+import { getServer, hostsStore, updateServer, type Protocol, type RdpOptions } from './hosts-store';
 import { cleanRequest } from './keyboard-interactive';
 import { FileBrowser } from './file-browser';
 import { serverKey } from './file-drag';
@@ -37,6 +39,7 @@ import { preloadSubfolders } from './settings';
 import { pushHistory } from './history-store';
 import { applyHostKeyDecision, KnownHostsStore, withTrustOnce, type AskableHostKeyProblem, type HostKeyDecision } from './known-hosts';
 import { hasOpenModal } from './modal-stack';
+import type { LegacyDecision, LegacyPrompt } from './legacy-algorithms';
 import { AckBatcher } from './output-ack';
 import { normalizePath } from './paths';
 import { isMac } from './platform';
@@ -92,6 +95,11 @@ export interface SessionInfo {
   kind: 'ssh' | 'rdp';
   /** 远程桌面的状态（core/rdp/controller.ts）；终端会话为 null */
   rdp: RdpTabState | null;
+  /**
+   * 这次（最近一次）连接用到的旧加密算法（docs/specs/legacy-algorithms.md），状态栏据此标黄。
+   * 每次开始连接时清空，连上时取 SshSession.legacyAlgorithms；没用到、远程桌面为空数组
+   */
+  legacy: LegacyAlgorithm[];
 }
 
 /** 从会话打开的信息页：系统信息、进程、网络 */
@@ -157,6 +165,11 @@ export interface OpenSessionOptions {
   proto?: Protocol;
   /** 远程桌面设置。有 serverId 时每次连接按连接清单里的最新值，这里的只在记录里没有时用；都没有用默认值 */
   rdp?: RdpOptions;
+  /**
+   * 这个标签「仅本次允许」了旧加密算法（docs/specs/legacy-algorithms.md）。同一标签里重连、复制会话、
+   * 移到别的窗口时沿用，关掉标签就没了。连接时和服务器设置里的开关取「或」
+   */
+  legacyAlgorithms?: boolean;
 }
 
 /** 状态栏用的监控数据：最新快照 + 最近若干次采样画图 */
@@ -306,6 +319,7 @@ const FIND_COLORS = {
 };
 
 export type { AskableHostKeyProblem, HostKeyDecision } from './known-hosts';
+export type { LegacyDecision, LegacyPrompt, LegacyQuestion } from './legacy-algorithms';
 export type { RdpCertDecision, RdpCertPrompt, RdpCertQuestion, RdpTabState } from './rdp/controller';
 /** 由界面提供：弹“安全警告”框，返回用户的决定 */
 export type HostKeyPrompt = (problem: AskableHostKeyProblem) => Promise<HostKeyDecision>;
@@ -339,6 +353,7 @@ export class SessionManager {
   private passwordPrompt: PasswordPrompt = async () => null;
   private keyboardInteractivePrompt: KeyboardInteractivePrompt = async () => null;
   private rdpCertPrompt: RdpCertPrompt = async () => 'cancel';
+  private legacyPrompt: LegacyPrompt = async () => 'cancel';
   private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
   /** 每台保存过的服务器上次连得怎么样（core/connect-status.ts）；测试里换成内存里的 */
@@ -380,6 +395,11 @@ export class SessionManager {
   /** 界面挂上远程桌面的证书框；没挂时一律当作不连 */
   setRdpCertPrompt(prompt: RdpCertPrompt): void {
     this.rdpCertPrompt = prompt;
+  }
+
+  /** 界面挂上旧加密算法的确认框（docs/specs/legacy-algorithms.md）；没挂时一律当作不连 */
+  setLegacyPrompt(prompt: LegacyPrompt): void {
+    this.legacyPrompt = prompt;
   }
 
   /** 界面挂上重连流程；没挂时照上次的设置重连 */
@@ -438,6 +458,7 @@ export class SessionManager {
         altScreen: false,
         kind: 'ssh',
         rdp: null,
+        legacy: [],
       }),
       (term) => (ai ? new AiShell(term) : null),
     );
@@ -572,6 +593,7 @@ export class SessionManager {
       altScreen: false,
       kind: 'rdp',
       rdp: ctl.tabState,
+      legacy: [],
     };
     this.rdps.set(id, { info, ctl });
     this.placeTab(info, replaceTabId);
@@ -1091,7 +1113,7 @@ export class SessionManager {
     const entry = this.entries.get(id);
     if (!entry || entry.info.status === 'connecting' || entry.info.status === 'connected') return;
     if (fresh) {
-      entry.options = { ...fresh, auth: authForReconnect(fresh, entry.options) };
+      entry.options = keepLegacyOnce({ ...fresh, auth: authForReconnect(fresh, entry.options) }, entry.options);
       const { serverId, name, host, port, user } = fresh;
       this.update(id, { serverId, name, host, port, user });
     }
@@ -1440,6 +1462,8 @@ export class SessionManager {
   /** `trustOnce`：用户选了“只连这一次”时临时加上的一行指纹记录，不保存 */
   private async connect(entry: Entry, trustOnce = ''): Promise<void> {
     const { term, info } = entry;
+    // 上次连接用到的旧算法：这次还没连上，状态栏不再标
+    if (entry.info.legacy.length > 0) this.update(info.id, { legacy: [] });
     const attempt = ++entry.attempt;
     const current = () => this.entries.has(info.id) && entry.attempt === attempt;
     const knownHosts = await this.knownHosts.load();
@@ -1467,6 +1491,8 @@ export class SessionManager {
       knownHosts: withTrustOnce(knownHosts, trustOnce),
       signal: connecting.signal,
       ...settings,
+      // 服务器设置里开了，或者这个标签「仅本次允许」了（docs/specs/legacy-algorithms.md）
+      legacyAlgorithms: settings.legacyAlgorithms || entry.options.legacyAlgorithms === true,
       onKeyboardInteractive: async (req) => {
         if (!current() || asking.signal.aborted) return null;
         const answers = await this.keyboardInteractivePrompt(info, cleanRequest(req), asking.signal).catch(() => null);
@@ -1501,12 +1527,17 @@ export class SessionManager {
       // AI 标签页：每次连上（含重连）都重新装钩子
       entry.ai?.attach((text) => session.write(encoder.encode(text)));
       if (entry.info.serverId) recordConnectOk(entry.info.serverId, this.now(), this.connectStatus);
-      this.update(info.id, { status: 'connected', fingerprint: session.hostKeyFingerprint, error: null });
+      this.update(info.id, { status: 'connected', fingerprint: session.hostKeyFingerprint, error: null, legacy: [...(session.legacyAlgorithms ?? [])] });
     } catch (err) {
       if (entry.connecting === connecting) entry.connecting = null;
       if (!current()) return;
       if (err instanceof HostKeyError) {
         void this.resolveHostKey(entry, err.problem);
+        return;
+      }
+      // 服务器只支持旧算法：问用户（开关已开却仍报这个错时不再问，免得来回弹，按普通失败处理）
+      if (err instanceof LegacyAlgorithmsError && !opts.legacyAlgorithms) {
+        void this.resolveLegacy(entry, err, trustOnce);
         return;
       }
       // 二次验证的弹框里点了取消：和密码框取消一样，是“未连接”
@@ -1606,6 +1637,33 @@ export class SessionManager {
       this.update(info.id, { status: 'error', error: new HostKeyError(problem).message });
       term.write(`\r\n\x1b[33m[已取消连接：主机 ${where} ${what}]\x1b[0m\r\n${RECONNECT_HINT}`);
     }
+  }
+
+  /**
+   * 服务器只支持旧加密算法（docs/specs/legacy-algorithms.md）：问用户，问的时候标签保持“连接中”。
+   * save：这台服务器的设置里打开开关并保存，再连；once：只记在这个标签上，再连；cancel：和主机密钥点取消一样是“未连接”。
+   * AI 接入发起的连接也走这里，同样等人点（AI 不能替人允许）。`trustOnce` 原样带回重连
+   */
+  private async resolveLegacy(entry: Entry, err: LegacyAlgorithmsError, trustOnce: string): Promise<void> {
+    const { term, info } = entry;
+    const { serverId, host, port } = entry.options;
+    const saved = getServer(hostsStore.get(), serverId);
+    const canSave = !!saved && !saved.deletedAt && !hostsStore.readOnly;
+    const decision: LegacyDecision = await this.legacyPrompt({ host, port, algorithmKind: err.algorithmKind, offered: err.offered, canSave }).catch(
+      () => 'cancel' as const,
+    );
+    if (!this.entries.has(info.id)) return;
+    if (decision === 'save' || decision === 'once') {
+      // 等用户点的时候记录可能被改过、删掉了，按现在的保存
+      const server = decision === 'save' && canSave ? getServer(hostsStore.get(), serverId) : null;
+      if (server && !server.deletedAt) updateServer(server.id, { advanced: { ...server.advanced, legacyAlgorithms: true } });
+      // 仅本次允许；点了保存却没存上（记录刚被删掉、连接清单只读）也照样放行这一次
+      if (!this.settingsFor(serverId).legacyAlgorithms) entry.options = { ...entry.options, legacyAlgorithms: true };
+      void this.connect(entry, trustOnce);
+      return;
+    }
+    this.update(info.id, { status: 'closed', error: '连接已取消', cancelled: true });
+    term.write(`\r\n\x1b[90m[连接已取消]\x1b[0m\r\n${RECONNECT_HINT}`);
   }
 
   /** 不带密码没连上，说明服务器要密码：问用户要，拿到后重连。问的时候标签保持“连接中”。
@@ -1734,7 +1792,9 @@ export class SessionManager {
   duplicateSession(sessionId: string, fresh?: OpenSessionOptions): string | null {
     // 远程桌面没有复制会话：同一个 Windows 账号开第二个连接会把第一个挤掉
     if (this.rdps.has(sessionId) || fresh?.proto === 'rdp') return null;
-    const options = fresh ?? this.entries.get(sessionId)?.options;
+    const prev = this.entries.get(sessionId)?.options;
+    // 原标签「仅本次允许」了旧加密算法的，复制出来的也允许（docs/specs/legacy-algorithms.md）
+    const options = fresh ? keepLegacyOnce(fresh, prev) : prev;
     if (!options) return null;
     const id = this.openSession(options);
     const tabs = this.snapshot.tabs.filter((t) => t.id !== id);
@@ -1811,6 +1871,11 @@ export class SessionManager {
 /** 并排时左边那块的比例，限在 5%～95%（界面再按每块最少 300 像素收紧） */
 function clampRatio(ratio: number): number {
   return Number.isFinite(ratio) ? Math.min(0.95, Math.max(0.05, ratio)) : 0.5;
+}
+
+/** 换成新的连接参数（重连、复制会话时按连接管理器里的最新设置）：原标签「仅本次允许」了旧加密算法的，接着允许 */
+function keepLegacyOnce(next: OpenSessionOptions, prev: OpenSessionOptions | undefined): OpenSessionOptions {
+  return prev?.legacyAlgorithms === true && next.legacyAlgorithms !== true ? { ...next, legacyAlgorithms: true } : next;
 }
 
 /** 挑一个别的组没在用的颜色；都用上了就轮着来 */

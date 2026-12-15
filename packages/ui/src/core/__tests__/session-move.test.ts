@@ -34,6 +34,7 @@ function info(over: Partial<SessionInfo> = {}): SessionInfo {
     altScreen: false,
     kind: 'ssh',
     rdp: null,
+    legacy: [],
     ...over,
   };
 }
@@ -125,6 +126,29 @@ describe('包的编码', () => {
     expect(decodePack('not json')).toBeNull();
     expect(decodePack('null')).toBeNull();
     expect(decodePack('[]')).toBeNull();
+  });
+
+  it('用到的旧加密算法、「仅本次允许」跟着包走；结构不对的不接（docs/specs/legacy-algorithms.md）', () => {
+    const legacy = [
+      { kind: 'kex' as const, name: 'diffie-hellman-group14-sha1' },
+      { kind: 'mac' as const, name: 'hmac-sha1' },
+    ];
+    const pack = sshPack({ info: info({ legacy }), options: { ...options, legacyAlgorithms: true } });
+    expect(decodePack(encodePack(pack))).toEqual(pack);
+    expect(decodePack(encodePack(sshPack({ options: { ...options, legacyAlgorithms: false } })))).not.toBeNull();
+
+    const good = JSON.parse(encodePack(pack)) as { info: Record<string, unknown>; options: Record<string, unknown> };
+    const withInfo = (patch: Record<string, unknown>) => JSON.stringify({ ...good, info: { ...good.info, ...patch } });
+    const withOptions = (patch: Record<string, unknown>) => JSON.stringify({ ...good, options: { ...good.options, ...patch } });
+    const noLegacy = { ...good.info };
+    delete noLegacy.legacy;
+    expect(decodePack(JSON.stringify({ ...good, info: noLegacy }))).toBeNull();
+    expect(decodePack(withInfo({ legacy: 'kex' }))).toBeNull();
+    expect(decodePack(withInfo({ legacy: [{ kind: 'md5', name: 'hmac-md5' }] }))).toBeNull();
+    expect(decodePack(withInfo({ legacy: [{ kind: 'kex', name: 1 }] }))).toBeNull();
+    expect(decodePack(withInfo({ legacy: [null] }))).toBeNull();
+    expect(decodePack(withOptions({ legacyAlgorithms: 'yes' }))).toBeNull();
+    expect(decodePack(withOptions({ legacyAlgorithms: null }))).toBeNull();
   });
 });
 
