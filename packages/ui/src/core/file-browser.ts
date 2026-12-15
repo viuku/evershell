@@ -904,6 +904,14 @@ export class FileBrowser {
   }
 
   /**
+   * 现在能不能从别的服务器复制进来（平台支持、本文件区连着），不看拖的是什么：别的窗口拖着文件经过时还拿不到内容，
+   * 先按这个画能不能放；松手后拿到内容再用 canCopyFrom 细查（docs/specs/tab-windows.md「在两台服务器之间复制文件」）
+   */
+  acceptsCopies(): boolean {
+    return this.copyRef() !== null;
+  }
+
+  /**
    * 现在能不能把 payload 放进 dest：平台支持服务器之间复制、本文件区连着、不是同一条会话（那走现有的复制、移动），
    * 同一台服务器上时目标不能在要复制的文件夹里面
    */

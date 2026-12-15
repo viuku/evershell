@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { SecretStore, SessionWindowHost, ShellHandlers, SshBackend, SshSession } from '../../types';
 import { SessionManager } from '../session-manager';
 import { decodePack, encodePack, MOVE_BLOCK_TEXT } from '../session-move';
-import { NO_SESSION_TEXT, PACK_WAIT_MS, SessionWindow, sessionWindowTitle, type Notice } from '../session-window';
+import { NO_SESSION_TEXT, PACK_WAIT_MS, SessionWindow, sessionWindowTitle, whenShown, type Notice, type WindowPresence } from '../session-window';
 import { RpcPeer, type RpcPort } from '../window-rpc';
 
 // 小窗这一头（docs/specs/tab-windows.md）：取包接上、等包、放回主窗口、关窗口前的确认、标题。
@@ -258,6 +258,22 @@ describe('小窗：取包接上', () => {
     expect(win.getSnapshot().phase).toBe('empty');
   });
 
+  it('拖出中的小窗（亮着、没有焦点）按住超过 10 秒也不显示没有会话；松手后交包、得到焦点，照常接上', async () => {
+    const t = fakeBackend();
+    const json = await packFromMain(t);
+    const clock = manualClock();
+    const { h, host } = fakeHost();
+    const page = fakePresence(true, false);
+    const win = new SessionWindow(t.manager(), host, { clock, whenVisible: (fn) => whenShown(page.presence, fn) });
+    win.start();
+    clock.advance(PACK_WAIT_MS * 3);
+    await sleep(0);
+    expect(win.getSnapshot().phase).toBe('waiting');
+    h.give(json);
+    page.set(true, true);
+    await until(() => win.getSnapshot().phase === 'ready');
+  });
+
   it('包坏了：显示没有会话', async () => {
     const t = fakeBackend();
     const { h, host } = fakeHost();
@@ -482,5 +498,63 @@ describe('小窗：关窗口前的确认', () => {
     expect(asked[0]!.message).toBe('确定要关闭该窗口吗？与 web-01 的连接将断开。「nginx.conf」尚未保存。关闭会话后，需重新连接该服务器才能保存。');
     stop();
     peer.close('测试结束');
+  });
+});
+
+/** 假的「窗口亮没亮、有没有焦点」：set 改了就通知 */
+function fakePresence(visible: boolean, focused: boolean) {
+  const handlers = new Set<() => void>();
+  const now = { visible, focused };
+  const presence: WindowPresence = {
+    visible: () => now.visible,
+    focused: () => now.focused,
+    watch: (handler) => {
+      handlers.add(handler);
+      return () => void handlers.delete(handler);
+    },
+  };
+  return {
+    presence,
+    watchers: () => handlers.size,
+    set(v: boolean, f: boolean) {
+      now.visible = v;
+      now.focused = f;
+      for (const h of [...handlers]) h();
+    },
+  };
+}
+
+describe('什么时候开始计等包的时间（whenShown）', () => {
+  it('亮着并且得到焦点才算：拖出中的小窗亮着但没有焦点，不算；只算一次', () => {
+    const page = fakePresence(false, false);
+    let n = 0;
+    whenShown(page.presence, () => n++);
+    page.set(true, false);
+    expect(n).toBe(0);
+    page.set(false, true);
+    expect(n).toBe(0);
+    page.set(true, true);
+    expect(n).toBe(1);
+    page.set(true, true);
+    expect(n).toBe(1);
+    expect(page.watchers()).toBe(0);
+  });
+
+  it('一开始就亮着、有焦点（移到新窗口、现建的小窗）：马上算', () => {
+    const page = fakePresence(true, true);
+    let n = 0;
+    whenShown(page.presence, () => n++);
+    expect(n).toBe(1);
+    expect(page.watchers()).toBe(0);
+  });
+
+  it('取消后不再算', () => {
+    const page = fakePresence(true, false);
+    let n = 0;
+    const off = whenShown(page.presence, () => n++);
+    off();
+    page.set(true, true);
+    expect(n).toBe(0);
+    expect(page.watchers()).toBe(0);
   });
 });

@@ -14,7 +14,7 @@ import { RpcPeer, type RpcClock } from './window-rpc';
 
 /** 没拿到会话（包坏了、等太久）时窗口里显示的话 */
 export const NO_SESSION_TEXT = '该窗口中没有会话';
-/** 窗口亮出来以后等包最多多久，过了显示 NO_SESSION_TEXT（包之后再到照样接上） */
+/** 窗口亮出来（拖出的小窗是松手）以后等包最多多久，过了显示 NO_SESSION_TEXT（包之后再到照样接上） */
 export const PACK_WAIT_MS = 10_000;
 const PUT_BACK = '放回主窗口';
 /** 主窗口收到了包却没接上（包对不上、建标签失败） */
@@ -60,10 +60,43 @@ const realClock: RpcClock = {
 export interface SessionWindowDeps {
   clock?: RpcClock;
   /**
-   * 窗口亮出来时调 fn，返回取消函数。预先建好藏着的备用小窗要等亮出来才开始计等包的时间；
+   * 可以开始计等包的时间时调 fn，返回取消函数。预先建好藏着的备用小窗要等亮出来，拖出中的小窗要等松手（见 whenShown）；
    * 不给时当作一直亮着（马上开始计）
    */
   whenVisible?: (fn: () => void) => () => void;
+}
+
+/** 窗口亮没亮、有没有焦点（SessionWindowApp 用 document 实现，单测用假的） */
+export interface WindowPresence {
+  visible(): boolean;
+  focused(): boolean;
+  /** 两样里有一样变了就调 handler。返回取消函数 */
+  watch(handler: () => void): () => void;
+}
+
+/**
+ * 窗口亮着、并且得到焦点时调 fn 一次，返回取消函数（当 SessionWindowDeps.whenVisible 用）。
+ * 拖出中的小窗跟着指针走（docs/specs/tab-windows.md「拖动」）：亮着但没有焦点，包要等松手才交，这时不能开始计时，
+ * 不然按住超过 PACK_WAIT_MS 就显示「该窗口中没有会话」。松手后平台先交包、再让它得到焦点；移到新窗口时亮出来就有焦点
+ */
+export function whenShown(page: WindowPresence, fn: () => void): () => void {
+  let done = false;
+  let off: (() => void) | null = null;
+  const check = () => {
+    if (done || !page.visible() || !page.focused()) return;
+    done = true;
+    off?.();
+    off = null;
+    fn();
+  };
+  check();
+  if (done) return () => {};
+  off = page.watch(check);
+  return () => {
+    done = true;
+    off?.();
+    off = null;
+  };
 }
 
 export class SessionWindow {
@@ -98,7 +131,7 @@ export class SessionWindow {
 
   /**
    * 开始：取包、接上会话。重复调用不再做（React 严格模式下效果会跑两遍，包只能取一次）。
-   * 包没到就等平台通知；窗口亮出来 PACK_WAIT_MS 还没等到就显示没有会话，之后包到了照样接上。
+   * 包没到就等平台通知；从可以开始计时（deps.whenVisible）起 PACK_WAIT_MS 还没等到就显示没有会话，之后包到了照样接上。
    * preview：网页预览用，不取包，直接开这个会话
    */
   start(preview?: OpenSessionOptions): void {

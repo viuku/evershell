@@ -9,8 +9,9 @@
 //!   `{ kind: "msg", from, message }` 经对方的收件箱送过去；对方不在（没登记、已销毁）就报错。消息里自称的来源不看。
 //!   只许主窗口和小窗互发（[`allowed`]），其余组合报错。
 //! - **Rust 自己发的**：小窗没了 `{ kind: "gone", label }`、小窗要放回会话 `{ kind: "return", token, from, slot }`
-//!   （都发给主窗口，见 session_windows.rs）、菜单栏单击 `{ kind: "menu", id }`（发给在前面的窗口，见 menu.rs）。
-//!   网页经 `window_msg_send` 发的一律是 `msg`，这几种只有 Rust 发得出。
+//!   （都发给主窗口，见 session_windows.rs）、菜单栏单击 `{ kind: "menu", id }`（发给在前面的窗口，见 menu.rs）、
+//!   拖动里的几种（小窗拖回 `tearoffHover`、`tearoffDrop`，见 tearoff.rs；跨窗口拖文件 `fileDragOver`、`fileDragLeave`、
+//!   `fileDragDrop`、`fileDragEnd`，见 file_drag.rs）。网页经 `window_msg_send` 发的一律是 `msg`，这几种只有 Rust 发得出。
 //!
 //! 收件人怎么核对 `from` 由界面定（packages/ui/src/core/session-registry.ts、session-agent.ts）：小窗只认主窗口发来的；
 //! 主窗口只认它当初转去的那个窗口交回的答案和口令。消息里不放连接参数和文件内容（包走 session_windows.rs 的 invoke）。
@@ -41,6 +42,18 @@ pub enum Mail {
     Return { token: String, from: String, slot: Option<usize> },
     /// 菜单栏单击了我们的某一项（Rust 发给在前面的窗口）
     Menu { id: String },
+    /// 小窗拖回中，指针对着的插入位置变了（进出标签栏也算；None 是不在标签栏上，拖回结束时也发一次）。发给主窗口，见 tearoff.rs
+    TearoffHover { slot: Option<usize> },
+    /// 小窗拖到主窗口标签栏上松了手，`slot` 是插入位置。发给被拖的小窗，它随后走放回流程
+    TearoffDrop { slot: usize },
+    /// 别的窗口拖着文件经过：`x`、`y` 是收信窗口网页里的坐标，`label` 是指针旁显示的文字。发给指针下面的窗口，见 file_drag.rs
+    FileDragOver { x: f64, y: f64, label: String },
+    /// 拖着的文件离开了本窗口（到了别的窗口、别的应用的窗口上，或拖动结束）。发给刚才收过 FileDragOver 的窗口
+    FileDragLeave,
+    /// 拖着的文件在本窗口松了手：随后调 `file_drag_take` 取内容（内容不在消息里）。发给松手时指针下面的窗口
+    FileDragDrop { x: f64, y: f64 },
+    /// 本窗口拖出去的文件拖完了（松手、取消、超时），`dropped` 是有没有窗口接。发给来源窗口，每次拖动只发一次
+    FileDragEnd { dropped: bool },
 }
 
 /// 送信的去处：一个窗口的 Channel（测试里是一个列表）。送不到时返回原因
@@ -254,6 +267,23 @@ mod tests {
         boxes.send(MAIN, "session-1", json!(1)).unwrap();
         assert!(take(&old_got).is_empty());
         assert_eq!(take(&new_got).len(), 1);
+    }
+
+    /// 拖动的几种（tearoff.rs、file_drag.rs 发）：网页按 kind 和字段名认，和施工计划任务 16 的接口表逐个对上
+    #[test]
+    fn drag_mails_match_the_frontend() {
+        let wire = |m: Mail| serde_json::to_value(m).unwrap();
+        assert_eq!(wire(Mail::TearoffHover { slot: Some(3) }), json!({ "kind": "tearoffHover", "slot": 3 }));
+        assert_eq!(wire(Mail::TearoffHover { slot: None }), json!({ "kind": "tearoffHover", "slot": null }));
+        assert_eq!(wire(Mail::TearoffDrop { slot: 0 }), json!({ "kind": "tearoffDrop", "slot": 0 }));
+        assert_eq!(
+            wire(Mail::FileDragOver { x: 12.5, y: 40.0, label: "复制 3 项".into() }),
+            json!({ "kind": "fileDragOver", "x": 12.5, "y": 40.0, "label": "复制 3 项" })
+        );
+        assert_eq!(wire(Mail::FileDragLeave), json!({ "kind": "fileDragLeave" }));
+        assert_eq!(wire(Mail::FileDragDrop { x: 1.0, y: 2.0 }), json!({ "kind": "fileDragDrop", "x": 1.0, "y": 2.0 }));
+        assert_eq!(wire(Mail::FileDragEnd { dropped: true }), json!({ "kind": "fileDragEnd", "dropped": true }));
+        assert_eq!(wire(Mail::FileDragEnd { dropped: false }), json!({ "kind": "fileDragEnd", "dropped": false }));
     }
 
     /// 收件箱送不到（网页已经没了）：报错，不当成送到了

@@ -984,3 +984,43 @@
 .tab-pair--on + .tab::before {
   display: none;
 }
+
+/* ---------- 标签拖成小窗（docs/specs/tab-windows.md「拖动」，远程桌面设计稿第 5 块）---------- */
+
+/* 拖出途中标签原位留一个虚线的空位（①），宽度不变；选中的、组里的、并排里的标签都只画空位。放在最后，盖过上面同样具体的写法 */
+.tabbar__tabs .tab.tab--torn {
+  background: none;
+  box-shadow: none;
+}
+
+.tabbar__tabs .tab.tab--torn > * {
+  visibility: hidden;
+}
+
+.tabbar__tabs .tab.tab--torn::before {
+  display: none;
+}
+
+.tabbar__tabs .tab.tab--torn::after {
+  content: '';
+  position: absolute;
+  inset: 0 2px;
+  z-index: 0;
+  border: 1px dashed var(--strip-sep);
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  background: none;
+  box-shadow: none;
+}
+
+/* 小窗拖回标签栏时的插入位置（③）：2 像素的蓝线，竖在两个标签之间 */
+.tabbar__drop {
+  position: fixed;
+  z-index: 5;
+  width: 2px;
+  height: 22px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}

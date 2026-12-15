@@ -8,7 +8,7 @@ import {
   ManagerApp,
   SessionWindowApp,
 } from '@evershell/ui';
-import { lazy, StrictMode, Suspense } from 'react';
+import { StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   aiHost,
@@ -30,21 +30,11 @@ connectStorageSync(storageSync);
 // 文件拖到没人接的地方时不让网页内核把窗口换成那个文件
 guardStrayFileDrops();
 
-// 拖动实验（调试版专用，src-tauri/src/lab.rs，用完删）。条件要直接写 import.meta.env（同 DEBUG_BUILD）：
-// 打包时就地换成常量，正式版里这个 import 连同 lab.tsx 一起裁掉；写成从别的文件引进来的 DEBUG_BUILD，
-// lab.tsx 还会被单独打成一个没人引用的文件留在包里
-const Lab =
-  import.meta.env.DEV || import.meta.env.TAURI_ENV_DEBUG === 'true' ? lazy(() => import('./lab')) : null;
-
 // 几个窗口加载同一个页面，按窗口标签决定显示哪个（src-tauri/src/windows.rs）
 const kind = windowKind();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {Lab && (kind === 'lab' || kind === 'lab-probe') ? (
-      <Suspense fallback={null}>
-        <Lab probe={kind === 'lab-probe'} />
-      </Suspense>
-    ) : kind === 'editor' ? (
+    {kind === 'editor' ? (
       <Suspense fallback={null}>
         <EditorApp host={editorHost} menu={tauriBackend.menu} windowButtonsInset={windowButtonsInset} />
       </Suspense>

@@ -16,7 +16,7 @@ import { KeyLibrary } from '../../core/key-library';
 import { closeTopModal, hasOpenModal } from '../../core/modal-stack';
 import { dragRegion, isAppShortcut, isClearTerminalKey, isFullscreenKey, tabKeyAction } from '../../core/platform';
 import { SessionManager, type OpenSessionOptions } from '../../core/session-manager';
-import { NO_SESSION_TEXT, SessionWindow, sessionWindowTitle, type Notice } from '../../core/session-window';
+import { NO_SESSION_TEXT, SessionWindow, sessionWindowTitle, whenShown, type Notice, type WindowPresence } from '../../core/session-window';
 import { appearanceClass, appearanceMode, bottomPanelOpen } from '../../core/settings';
 import { useStore } from '../../core/store';
 import type { SessionWindowHost, SshBackend } from '../../types';
@@ -26,6 +26,7 @@ import { TooltipLayer } from '../common/Tooltip';
 import { RemoteEditContext, type RemoteEditApi } from '../editor/remote-edit-context';
 import { EditConnectionDialog, type EditPage } from '../manager/EditConnectionDialog';
 import type { BottomTab } from '../panels/BottomPanels';
+import { FileDragReceiver } from '../panels/FileDragReceiver';
 import { RdpView } from '../rdp/RdpView';
 import { SessionView } from '../SessionView';
 import { MonitorSidebar } from '../sidebar/MonitorSidebar';
@@ -59,20 +60,21 @@ export function SessionWindowApp(props: SessionWindowAppProps) {
   );
 }
 
-/** 页面亮出来时调 fn（预先建好藏着的备用小窗要等亮出来才开始计等包的时间） */
-function whenVisible(fn: () => void): () => void {
-  if (document.visibilityState === 'visible') {
-    fn();
-    return () => {};
-  }
-  const onChange = () => {
-    if (document.visibilityState !== 'visible') return;
-    document.removeEventListener('visibilitychange', onChange);
-    fn();
-  };
-  document.addEventListener('visibilitychange', onChange);
-  return () => document.removeEventListener('visibilitychange', onChange);
-}
+/** 本页面亮没亮、窗口有没有焦点：藏着的备用小窗等亮出来、拖出中的小窗等松手后得到焦点，才开始计等包的时间（whenShown） */
+const pagePresence: WindowPresence = {
+  visible: () => document.visibilityState === 'visible',
+  focused: () => document.hasFocus(),
+  watch: (handler) => {
+    document.addEventListener('visibilitychange', handler);
+    window.addEventListener('focus', handler);
+    return () => {
+      document.removeEventListener('visibilitychange', handler);
+      window.removeEventListener('focus', handler);
+    };
+  },
+};
+
+const whenVisible = (fn: () => void) => whenShown(pagePresence, fn);
 
 function SessionWindowInner({ backend, host, windowButtonsInset, preview }: SessionWindowAppProps) {
   const mode = useStore(appearanceMode);
@@ -151,7 +153,7 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
   }, [win, host, askClose]);
   // 点红点：先问；确定后关掉会话再放行
   useEffect(() => host.onCloseRequested(() => win.confirmClose(askClose)), [host, win, askClose]);
-  // 拖到主窗口的标签栏上松手：放回去（插在指着的位置）
+  // 拖到主窗口的标签栏上松手：放回去（插在指着的位置，放回去是单独的标签）
   useEffect(() => host.onDrop((slot) => void putBack(slot)), [host, putBack]);
 
   // 快捷键（按键见 core/platform.ts）：关闭窗口、搜索、清空终端内容、全屏、连接管理器。小窗里没有别的标签，新标签页、切标签、复制会话不做事
@@ -366,6 +368,8 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
             </div>
           )}
         </div>
+        {/* 别的窗口拖来的文件（服务器之间复制）；远程桌面的窗口不能放 */}
+        <FileDragReceiver fileDrag={backend.fileDrag} refuse={session?.kind === 'rdp'} />
         {editing && (
           <EditConnectionDialog
             backend={backend}

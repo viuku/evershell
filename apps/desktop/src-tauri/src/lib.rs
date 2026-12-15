@@ -5,28 +5,29 @@
 //! SSH 和远程桌面的推送都经 `outlet`（出口），标签换窗口时只换 Channel，连接不动（docs/specs/tab-windows.md）。
 //! 标签移出来的会话小窗（建窗口、转交包、备用小窗）在 `session_windows`，其他独立窗口在 `windows`。
 //! 主窗口和小窗之间的消息由 Rust 转发、标明真实的发送方（每个窗口一个收件箱），在 `window_msg`。
+//! 拖动：标签拖成小窗、小窗拖回主窗口在 `tearoff`，跨窗口拖文件在 `file_drag`，两者共用的指针和屏幕坐标换算在 `pointer`
+//! （读指针、认窗口这些系统调用只在 Mac 上有）。
 //! Mac 的中文菜单栏（各项的可用状态由各窗口报上来、单击后发给在前面的窗口）在 `menu`。
-//! 调试版（Mac）另有拖动实验 `lab`（标签拖成独立窗口的风险实验，用完删）。
 
 pub mod ai_channel;
 pub mod ai_files;
 mod backup;
 mod clipboard;
 pub mod commands;
+mod file_drag;
 mod fonts;
-// 拖动实验只在 Mac 的调试版里有，下面用到它的地方都带同样的 cfg（src/lab.rs，施工计划任务 17 删）
-#[cfg(all(debug_assertions, target_os = "macos"))]
-mod lab;
 mod local_file;
 mod local_import;
 pub mod mcp;
 mod menu;
 pub mod outlet;
+mod pointer;
 pub mod rdp;
 pub mod secrets;
 pub mod session;
 mod session_windows;
 mod sync;
+mod tearoff;
 pub mod transfer;
 mod unpack;
 mod window_msg;
@@ -48,6 +49,10 @@ pub fn run() {
         .manage(session_windows::SessionWindows::default())
         // 各窗口的收件箱：窗口间消息由 Rust 转发，网页冒充不了别的窗口
         .manage(window_msg::Mailboxes::default())
+        // 拖动：各窗口网页相对外框的偏移、拖出和拖回、跨窗口拖文件
+        .manage(pointer::Origins::default())
+        .manage(tearoff::Tearoff::default())
+        .manage(file_drag::FileDragState::default())
         .manage(sync::SyncState::default())
         .manage(backup::BackupState::default())
         .manage(ai_channel::AiChannel::default())
@@ -66,14 +71,23 @@ pub fn run() {
             }
             // 菜单栏换成切到前面的窗口报的状态
             (label, WindowEvent::Focused(true)) => menu::on_focus(window.app_handle(), label),
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            (label, WindowEvent::Moved(_)) if label.starts_with(lab::PROBE_PREFIX) => lab::on_moved(window),
+            // 小窗挪动：左键按着就开始看是不是在拖回主窗口的标签栏；改大小带出来的挪动不算
+            (label, WindowEvent::Moved(_)) if label.starts_with(session_windows::PREFIX) => {
+                tearoff::on_moved(window.app_handle(), label)
+            }
+            (label, WindowEvent::Resized(_)) if label.starts_with(session_windows::PREFIX) => {
+                tearoff::on_resized(window.app_handle(), label)
+            }
             (label, WindowEvent::Destroyed) => {
                 // 窗口没了，归它的会话一起关掉（正在移动的不归任何窗口，由暂停计时收尾）
                 commands::close_owned(window.app_handle(), label);
                 // 它没写完的备份暂存（解开的机密）也清掉
                 window.state::<backup::BackupState>().discard(label);
                 menu::on_destroyed(window.app_handle(), label);
+                // 拖动收尾：停掉跟着它的线程、放给它的文件作废（先于删收件箱，收尾的消息还能送到别的窗口）
+                tearoff::on_destroyed(window.app_handle(), label);
+                file_drag::on_destroyed(window.app_handle(), label);
+                pointer::on_destroyed(window.app_handle(), label);
                 window_msg::on_destroyed(window.app_handle(), label);
                 windows::on_window_destroyed(window.app_handle(), label)
             }
@@ -87,8 +101,6 @@ pub fn run() {
             // 转接模式不启动 Tauri，自己算应用数据目录找套接字，要和 Tauri 算的一样
             #[cfg(all(debug_assertions, unix))]
             debug_assert_eq!(ai_channel::app_data_dir(), app.path().app_data_dir().ok(), "AI 接入的应用数据目录和 Tauri 的不一致");
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::register(app)?;
             #[cfg(debug_assertions)]
             windows::open_from_env(app.handle());
             Ok(())
@@ -186,40 +198,17 @@ pub fn run() {
             session_windows::session_window_preload,
             window_msg::window_msg_inbox,
             window_msg::window_msg_send,
+            pointer::window_origin,
+            tearoff::tearoff_zone,
+            tearoff::tearoff_begin,
+            tearoff::tearoff_end,
+            file_drag::file_drag_begin,
+            file_drag::file_drag_cancel,
+            file_drag::file_drag_take,
             ai_channel::ai_channel_set_enabled,
             ai_channel::ai_reply,
             ai_channel::ai_helper_path,
             menu::menu_state,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_info,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_zone,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_origin,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_log,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_coord,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_probe_open,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_probe_move,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_probe_stop,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_follow_start,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_follow_up,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_q3_arm,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_point_start,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_point_up,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_key,
-            #[cfg(all(debug_assertions, target_os = "macos"))]
-            lab::lab_key_mode,
         ])
         .build(context)
         .expect("Tauri 启动失败")

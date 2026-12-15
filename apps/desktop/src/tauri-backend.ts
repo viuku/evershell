@@ -6,6 +6,9 @@ import type {
   CopyItem,
   DownloadDirResult,
   EditorWindowHost,
+  FileDrag,
+  FileDragPayload,
+  FileDragPlatform,
   FileEntry,
   HostKeyProblem,
   KdfParams,
@@ -30,12 +33,14 @@ import type {
   RdpSession,
   SecretStore,
   SessionWindowHost,
+  SessionWindowOptions,
   ShellHandlers,
   SshBackend,
   SshSession,
   StorageSync,
   SyncPlatform,
   SystemInfo,
+  TearOff,
   TransferProgress,
   WindowsPlatform,
 } from '@evershell/ui';
@@ -59,8 +64,9 @@ const AI_MSG = 'ai-msg';
 const SESSION_PACK = 'session-pack';
 const STORE_SYNC = 'store-sync';
 
-/** 本页面是不是主窗口。窗口的标签名建窗口时就定了，不会变 */
+/** 本页面是不是主窗口、会话小窗（含藏着的备用小窗）。窗口的标签名建窗口时就定了，不会变 */
 const IS_MAIN = getCurrentWebviewWindow().label === MAIN_LABEL;
+const IS_SESSION = getCurrentWebviewWindow().label.startsWith(SESSION_PREFIX);
 
 // 与 src-tauri/src/commands.rs 对应
 interface ConnectReply {
@@ -269,9 +275,8 @@ class TauriSession implements SshSession {
   }
 
   /**
-   * 服务器之间复制（SshSession.copyFrom，docs/specs/tab-windows.md「在两台服务器之间复制文件」）。2026-12-16 起打开：
-   * 同一个窗口里的界面（并排两块之间拖、复制后到另一个连接粘贴、传输列表、同名提示）随终端分屏做好了（docs/specs/split-view.md）；
-   * 跨窗口拖文件的接收还没做
+   * 服务器之间复制（SshSession.copyFrom，docs/specs/tab-windows.md「在两台服务器之间复制文件」）：并排两块之间拖、
+   * 复制后到另一个连接粘贴（docs/specs/split-view.md），以及主窗口、小窗之间拖文件（下面的 fileDrag）
    */
   readonly copyFrom = this.copyBetween.bind(this);
 
@@ -900,7 +905,20 @@ type Mail =
   /** 小窗要把会话放回来（发给主窗口）：from 是 Rust 记的发起窗口，凭 token 另取包（不带包） */
   | { kind: 'return'; token: string; from: string; slot: number | null }
   /** 菜单栏单击了我们的某一项（发给在前面的窗口） */
-  | { kind: 'menu'; id: string };
+  | { kind: 'menu'; id: string }
+  // 下面几种和拖动有关（docs/specs/tab-windows.md「拖动」，src-tauri/src/tearoff.rs、file_drag.rs）
+  /** 小窗拖回中，指针对着的插入位置变了（进出标签栏也算）；slot 是 tearoff_zone 报的 slots 的下标（发给主窗口） */
+  | { kind: 'tearoffHover'; slot: number | null }
+  /** 小窗在主窗口的标签栏上松了手（发给这个小窗） */
+  | { kind: 'tearoffDrop'; slot: number }
+  /** 别的窗口拖着文件经过本窗口：x、y 是本窗口网页里的坐标，label 是指针旁的文字 */
+  | { kind: 'fileDragOver'; x: number; y: number; label: string }
+  /** 指针离开了本窗口（到了别的窗口、别的应用上，或者拖动结束） */
+  | { kind: 'fileDragLeave' }
+  /** 别的窗口拖来的文件在本窗口松了手：随后用 file_drag_take 取内容 */
+  | { kind: 'fileDragDrop'; x: number; y: number }
+  /** 本窗口发起的文件拖动结束了（松手、取消、超时），每次拖动只发一次 */
+  | { kind: 'fileDragEnd'; dropped: boolean };
 
 const mailHandlers = new Set<(mail: Mail) => void>();
 /** 本窗口的收件箱登记好了没有；登记失败时清掉，下次用到再登记 */
@@ -949,16 +967,53 @@ function sendMail(to: string, message: unknown): void {
 }
 
 // 主窗口和小窗一启动就登记收件箱：别的窗口可能在本窗口发出第一条消息之前就发来（备用小窗加载完就登记好）
-if (IS_MAIN || getCurrentWebviewWindow().label.startsWith(SESSION_PREFIX)) void openInbox().catch(() => {});
+if (IS_MAIN || IS_SESSION) void openInbox().catch(() => {});
+
+/** 本窗口网页左上角的屏幕坐标变了这么多才再报（点） */
+const ORIGIN_SLACK = 0.5;
+
+/**
+ * 网页左上角的屏幕坐标报给 Rust（window_origin），它换算标签栏、指针在网页里的位置用（docs/specs/tab-windows.md「拖动」）。
+ * 只有网页自己量得准：有标题栏的窗口上系统把网页内容往下让出标题栏，窗口的 inner_position 量不出这一段。
+ * Rust 存成相对窗口外框的偏移，窗口挪了照样对，所以只在变了时报
+ */
+function reportOrigin(): void {
+  let last: { x: number; y: number } | null = null;
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      const x = e.screenX - e.clientX;
+      const y = e.screenY - e.clientY;
+      if (last && Math.abs(x - last.x) < ORIGIN_SLACK && Math.abs(y - last.y) < ORIGIN_SLACK) return;
+      last = { x, y };
+      void invoke('window_origin', { x, y }).catch(() => {});
+    },
+    { capture: true, passive: true },
+  );
+}
+if (IS_MAIN || IS_SESSION) reportOrigin();
 
 // ---------- 标签移到独立窗口（小窗）、系统菜单栏（docs/specs/tab-windows.md） ----------
 // 和 src-tauri/src/session_windows.rs、menu.rs 对应。包里有连接参数（可能含密码、私钥）：只经 invoke 的请求和回复传，
 // 不放进事件、不打印。窗口间消息经上面的收件箱，内容由 core/window-rpc.ts 定，里面不放连接参数和文件内容
 
 /**
- * 主窗口这一头。拖出标签、拖回标签栏（beginTearOff、setDropZone、onReturnHover）属于任务 16，Rust 那头还没有，
- * 先报不支持；界面在任务 16 之前也不会调
+ * 拖出中的小窗（src-tauri/src/tearoff.rs）：Rust 让它跟着指针走，左键松开就停。交包用 session_window_give，
+ * 再让它得到焦点；不拖了就销毁
  */
+function tearOff(label: string): TearOff {
+  return {
+    label,
+    async drop(pack) {
+      await call('session_window_give', { label, pack });
+      // 包已经交出去了，小窗会自己来取：让它得到焦点失败不算移出失败（否则主窗口会在原位再接一次）
+      await invoke('tearoff_end', { label, keep: true }).catch(() => {});
+    },
+    cancel: () => void invoke('tearoff_end', { label, keep: false }).catch(() => {}),
+  };
+}
+
+/** 主窗口这一头 */
 const sessionWindows: WindowsPlatform = {
   // Rust 先用藏着的备用小窗（preloadSessionWindow 预先建的），没有再现建
   open: (pack, opts) =>
@@ -986,9 +1041,21 @@ const sessionWindows: WindowsPlatform = {
         await invoke('session_return_done', { token, ok }).catch(() => {});
       })();
     }),
-  onReturnHover: () => () => {},
-  setDropZone: () => {},
-  beginTearOff: () => Promise.reject(new Error('无法拖出标签：当前版本不支持')),
+  // 小窗拖回中指针对着的插入位置（Rust 发的，离开标签栏、拖动结束时为 null）
+  onReturnHover: (handler) =>
+    onMail((mail) => {
+      if (mail.kind === 'tearoffHover') handler(typeof mail.slot === 'number' ? mail.slot : null);
+    }),
+  // 标签栏的范围和插入位置（网页坐标）。界面只在变了时报
+  setDropZone: (zone) => void invoke('tearoff_zone', { zone }).catch(() => {}),
+  // 把标签拖出成小窗、拖回标签栏只有 Mac 上有（src-tauri/src/tearoff.rs 读指针、挪窗口的系统调用只写了 Mac 的）；
+  // 别的系统不提供，标签不响应拖动，右键菜单和菜单栏的「移到新窗口」照常。小窗的位置由 Rust 定（指针处），opts.at 不用
+  ...(isMac
+    ? {
+        beginTearOff: async (opts: SessionWindowOptions) =>
+          tearOff(await call<string>('tearoff_begin', { title: opts.title, background: opts.background ?? null })),
+      }
+    : {}),
   stats: () => call<{ windows: number; sessions: number }>('session_stats'),
   focus: (label) => void invoke('session_window_focus', { label }).catch(() => {}),
   post: (label, message) => {
@@ -1019,6 +1086,100 @@ const menu: MenuPlatform = {
     onMail((mail) => {
       if (mail.kind === 'menu' && typeof mail.id === 'string') handler(mail.id);
     }),
+};
+
+// ---------- 跨窗口拖文件（docs/specs/tab-windows.md「在两台服务器之间复制文件」，src-tauri/src/file_drag.rs） ----------
+// 指针拖出本窗口时把拖的是什么交给 Rust（不解析，超过 256 KB 拒绝），Rust 跟踪指针、认出下面是我们的哪个窗口，
+// 经收件箱通知它（fileDragOver / fileDragLeave / fileDragDrop），松手后那个窗口用 file_drag_take 取内容（只取得到一次）。
+// 结束（fileDragEnd）只发给发起的窗口，每次拖动一次，取消的也发
+
+/** 已经交给 Rust、还没收到结束的拖动，按开始的顺序；live 为 false 的是本窗口已经不等它了（取消了） */
+interface OutgoingDrag {
+  onEnd: (dropped: boolean, error?: string) => void;
+  live: boolean;
+}
+const dragsOut: OutgoingDrag[] = [];
+/** 开始、取消一条接一条发：上一次的取消到了 Rust，下一次才开始 */
+let dragChain: Promise<void> = Promise.resolve();
+let dragEndListening = false;
+
+/** 结束消息不带编号：Rust 对每次开始只发一次结束，按开始的顺序对上 */
+function listenDragEnd(): void {
+  if (dragEndListening) return;
+  dragEndListening = true;
+  onMail((mail) => {
+    if (mail.kind !== 'fileDragEnd') return;
+    const drag = dragsOut.shift();
+    if (!drag?.live) return;
+    drag.live = false;
+    drag.onEnd(mail.dropped === true);
+  });
+}
+
+/** 收到 fileDragDrop 后取一次内容，分给各个处理（取走即删，不能各取各的） */
+const dropHandlers = new Set<(payload: FileDragPayload, at: { x: number; y: number }) => void>();
+let dropListening = false;
+
+function listenDrop(): void {
+  if (dropListening) return;
+  dropListening = true;
+  onMail((mail) => {
+    if (mail.kind !== 'fileDragDrop' || typeof mail.x !== 'number' || typeof mail.y !== 'number') return;
+    const at = { x: mail.x, y: mail.y };
+    void invoke<unknown>('file_drag_take')
+      .catch(() => null)
+      .then((payload) => {
+        // Rust 不解析内容，原样交给界面，界面再核对结构（core/file-drag.ts 的 parseFileDragPayload）
+        if (typeof payload !== 'object' || payload === null) return;
+        for (const h of [...dropHandlers]) h(payload as FileDragPayload, at);
+      });
+  });
+}
+
+const fileDrag: FileDragPlatform = {
+  begin(payload, label, onEnd): FileDrag {
+    listenDragEnd();
+    const drag: OutgoingDrag = { onEnd, live: true };
+    let cancelled = false;
+    dragChain = dragChain.then(async () => {
+      if (cancelled) return;
+      // 先排上：结束消息可能比这次 invoke 的回复先到
+      dragsOut.push(drag);
+      try {
+        await invoke('file_drag_begin', { payload, label });
+      } catch (err) {
+        // Rust 没接（选中的项目过多等）：不会有结束消息，这里就算结束，原因交给来源文件区显示
+        const i = dragsOut.indexOf(drag);
+        if (i >= 0) dragsOut.splice(i, 1);
+        if (drag.live) {
+          drag.live = false;
+          drag.onEnd(false, err instanceof Error ? err.message : String(err));
+        }
+      }
+    });
+    return {
+      cancel: () => {
+        if (cancelled) return;
+        cancelled = true;
+        drag.live = false;
+        dragChain = dragChain.then(() =>
+          dragsOut.includes(drag) ? invoke('file_drag_cancel').then(() => undefined, () => undefined) : undefined,
+        );
+      },
+    };
+  },
+  onOver: (handler) =>
+    onMail((mail) => {
+      if (mail.kind === 'fileDragLeave') handler(null);
+      else if (mail.kind === 'fileDragOver' && typeof mail.x === 'number' && typeof mail.y === 'number') {
+        handler({ x: mail.x, y: mail.y, label: typeof mail.label === 'string' ? mail.label : '' });
+      }
+    }),
+  onDrop: (handler) => {
+    listenDrop();
+    dropHandlers.add(handler);
+    return () => void dropHandlers.delete(handler);
+  },
 };
 
 /**
@@ -1091,6 +1252,9 @@ export const tauriBackend: SshBackend = {
   // 小窗（主窗口这一头）只在主窗口里有；系统菜单栏只有 Mac 有（lib.rs 只在 Mac 上挂菜单），
   // 别的平台的同一套项放进界面自己的「≡」菜单（docs/specs/tab-windows.md「菜单栏」）
   ...(IS_MAIN ? { windows: sessionWindows } : {}),
+  // 主窗口、小窗之间拖文件（服务器之间复制）。只有 Mac 上有（src-tauri/src/file_drag.rs 认指针下面的窗口只写了 Mac 的）；
+  // 别的系统不提供，指针出了窗口照旧是本窗口里的拖动
+  ...(isMac && (IS_MAIN || IS_SESSION) ? { fileDrag } : {}),
   ...(isMac ? { menu } : {}),
   secrets,
   sync,
@@ -1141,13 +1305,10 @@ export const tauriBackend: SshBackend = {
 // 和 src-tauri/src/windows.rs、session_windows.rs 对应。几个窗口加载同一个页面，按窗口标签决定显示哪个界面
 // （窗口标签名、事件名的常量在文件开头）
 
-export type WindowKind = 'main' | 'editor' | 'manager' | 'ai' | 'session' | 'lab' | 'lab-probe';
+export type WindowKind = 'main' | 'editor' | 'manager' | 'ai' | 'session';
 
 export function windowKind(): WindowKind {
   const label = getCurrentWebviewWindow().label;
-  // 拖动实验的两种窗口只在调试版里有（src-tauri/src/lab.rs，用完删）；正式版里 DEBUG_BUILD 是常量 false，这两行打包时裁掉
-  if (DEBUG_BUILD && label === 'lab') return 'lab';
-  if (DEBUG_BUILD && label.startsWith('lab-probe-')) return 'lab-probe';
   // 会话小窗（含藏着的备用小窗）：标签名 session-<序号>
   if (label.startsWith(SESSION_PREFIX)) return 'session';
   return label === EDITOR_LABEL ? 'editor' : label === MANAGER_LABEL ? 'manager' : label === AI_LABEL ? 'ai' : 'main';
@@ -1198,8 +1359,7 @@ let packListening: Promise<void> = Promise.resolve();
 
 /**
  * 会话小窗这一头（docs/specs/tab-windows.md，src-tauri/src/session_windows.rs）。包只经 invoke 的回复拿：
- * 现建的小窗加载好自己来取；备用小窗、拖出的小窗早就加载好了，等 session-pack 提醒再取。
- * 拖到主窗口标签栏上松手（onDrop）属于任务 16，Rust 那头还没有，先不响应
+ * 现建的小窗加载好自己来取；备用小窗、拖出的小窗早就加载好了，等 session-pack 提醒再取
  */
 export const sessionWindowHost: SessionWindowHost = {
   // 等提醒的监听登记好了再取：登记之前 Rust 存的包，这次取得到；之后存的，提醒收得到
@@ -1217,7 +1377,11 @@ export const sessionWindowHost: SessionWindowHost = {
   },
   // 主窗口 10 秒没来取包时报「主窗口未响应」；还没答复时 Rust 按 id（后端会话号）查会话实际归谁
   putBack: (pack, slot, ref) => call<boolean>('session_window_return', { pack, slot, id: ref }),
-  onDrop: () => () => {},
+  // 拖到主窗口标签栏上松了手（只有 Rust 发得出 tearoffDrop），slot 是插入位置
+  onDrop: (handler) =>
+    onMail((mail) => {
+      if (mail.kind === 'tearoffDrop' && typeof mail.slot === 'number') handler(mail.slot);
+    }),
   // Rust 不拦小窗的关闭（编辑器窗口同样），由这里问完再决定；要 capabilities/session.json 里的 allow-destroy
   onCloseRequested: (handler) => {
     const off = getCurrentWindow().onCloseRequested(async (e) => {

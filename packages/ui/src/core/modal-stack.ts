@@ -8,16 +8,19 @@ interface Entry {
 
 const stack: Entry[] = [];
 const closedListeners = new Set<() => void>();
+const changeListeners = new Set<() => void>();
 let notifyTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** 模态窗打开时登记，返回关闭时调用的注销函数。close 是 ⌘W 时调用的（和按 Esc 一样） */
 export function pushModal(close: () => void): () => void {
   const entry: Entry = { close };
   stack.push(entry);
+  notifyChange();
   return () => {
     const i = stack.indexOf(entry);
     if (i < 0) return;
     stack.splice(i, 1);
+    notifyChange();
     if (stack.length === 0) scheduleClosedNotice();
   };
 }
@@ -43,6 +46,21 @@ export function onModalsClosed(listener: () => void): () => void {
   return () => {
     closedListeners.delete(listener);
   };
+}
+
+/**
+ * 开一个、关一个都马上通知（同 useSyncExternalStore 的 subscribe，配 hasOpenModal 用）：主窗口有模态窗时
+ * 不接受小窗拖回标签栏（docs/specs/tab-windows.md「拖动」）。返回取消订阅
+ */
+export function onModalsChange(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+function notifyChange(): void {
+  for (const l of [...changeListeners]) l();
 }
 
 function scheduleClosedNotice(): void {

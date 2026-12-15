@@ -1116,6 +1116,20 @@ describe('跨服务器复制（docs/specs/tab-windows.md）', () => {
     expect(web.files.dragPayload('/srv', [])).toBeNull();
   });
 
+  it('accepts_copies_without_payload：别的窗口拖着文件经过时还不知道拖的是什么，按本文件区现在能不能接来画高亮', async () => {
+    const db = await connected('s2', 'db-02', 'db-02:22:root');
+    expect(db.files.acceptsCopies()).toBe(true);
+    db.fake.connected = false;
+    expect(db.files.acceptsCopies()).toBe(false);
+    const gone = await connected('s3', 'db-03', 'db-03:22:root');
+    gone.files.dispose();
+    expect(gone.files.acceptsCopies()).toBe(false);
+    // 平台没有服务器之间复制（网页端）
+    const plain = await ready(new FakeSession(), { self: { server: 'x', hostKey: 'x:22:root', ref: () => null } });
+    expect(plain.files.acceptsCopies()).toBe(false);
+    expect((await ready()).files.acceptsCopies()).toBe(false);
+  });
+
   it('paste_across_sessions_in_same_window：A 里「复制」，B 里「粘贴」走服务器之间复制；A 断开后剪贴板清空', async () => {
     const web = await connected('s1', 'web-01', 'web-01:22:root');
     const db = await connected('s2', 'db-02', 'db-02:22:root');

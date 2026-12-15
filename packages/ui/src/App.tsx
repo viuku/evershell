@@ -23,6 +23,7 @@ import { RdpView } from './components/rdp/RdpView';
 import { EditConnectionDialog, type EditPage } from './components/manager/EditConnectionDialog';
 import { NewTabPage } from './components/newtab/NewTabPage';
 import type { BottomTab } from './components/panels/BottomPanels';
+import { FileDragReceiver } from './components/panels/FileDragReceiver';
 import { SessionView } from './components/SessionView';
 import { SplitView } from './components/SplitView';
 import { MonitorSidebar } from './components/sidebar/MonitorSidebar';
@@ -48,7 +49,7 @@ import { exportConnections } from './core/importers/export';
 import { parentPath } from './core/paths';
 import { ManagerLink } from './core/manager-link';
 import { AiChannelAccess, AiWindowLink } from './core/ai-link';
-import { closeTopModal, hasOpenModal } from './core/modal-stack';
+import { closeTopModal, hasOpenModal, onModalsChange } from './core/modal-stack';
 import { localChannelPair, RemoteEdit } from './core/remote-edit';
 import { pushRecent } from './core/recents-store';
 import { SessionManager, type SessionInfo, type TabPair } from './core/session-manager';
@@ -65,13 +66,14 @@ import {
   tabKeyAction,
   terminalMenuLabels,
 } from './core/platform';
-import { closeConfirm, dropTargets, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
+import type { TabDropLayout, TabTearHost } from './core/tab-drag';
+import { closeConfirm, numberedTab, relativeTab, tabsToClose, type CloseScope } from './core/tab-list';
 import { appearanceClass, appearanceMode, bottomPanelOpen, sidebarOpen } from './core/settings';
 import { onStorageWriteFailure, type StorageFailureKind } from './core/storage';
 import { useStore } from './core/store';
 import { startSync, syncUnavailableReason } from './core/sync';
 import { terminalBgImage } from './core/terminal-appearance';
-import type { SshBackend } from './types';
+import type { SshBackend, TearOff } from './types';
 
 // 编辑器（CodeMirror）按需加载，不拖慢启动
 /** 没有并排时的 pairs，免得每次画都是新数组 */
@@ -490,17 +492,22 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   }, [manager]);
 
   /**
-   * 把会话标签移到新的小窗（右键菜单、菜单栏的「移到新窗口」；AI 标签页、命令正在执行时也可以），docs/specs/tab-windows.md。
-   * 不能移时弹框说明原因；小窗没开出来时会话总表已在原位接回，弹框说明。at：小窗标题栏放在哪（屏幕坐标），不给由平台定
+   * 把会话标签移到新的小窗（右键菜单、菜单栏的「移到新窗口」、把标签拖出标签栏；AI 标签页、命令正在执行时也可以），
+   * docs/specs/tab-windows.md。返回没移成的原因（由调用方弹框说明），移成了为 null：不能移时是原因；
+   * 小窗没开出来时会话总表已在原位接回，是失败的原因。
+   * tear：拖出时平台已经亮出、跟着指针走的小窗，包交给它；不给时开一个新的。没移成时收起它
    */
-  const moveOut = useCallback(
-    async (sessionId: string, at?: { x: number; y: number }) => {
+  const relocate = useCallback(
+    async (sessionId: string, tear?: TearOff): Promise<string | null> => {
       const windows = backend.windows;
-      if (!windows) return;
+      if (!windows) {
+        tear?.cancel();
+        return null;
+      }
       const block = manager.moveBlock(sessionId);
       if (block) {
-        await dialogs.alert('移到新窗口', MOVE_BLOCK_TEXT[block]);
-        return;
+        tear?.cancel();
+        return MOVE_BLOCK_TEXT[block];
       }
       // 移走的是主窗口唯一的会话时，标签栏会补一个新标签页；没移成、原位接回后把它去掉
       const alone = manager.getSnapshot().tabs.every((t) => t.session?.id === sessionId);
@@ -510,10 +517,14 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
       const stablePair = wasPair && { left: registry.stableId(wasPair.left), right: registry.stableId(wasPair.right), ratio: wasPair.ratio };
       manager.unpair(sessionId);
       try {
-        await registry.moveOut(sessionId, (pack) =>
-          windows.open(encodePack(pack), { title: sessionWindowTitle(pack.info), background: contentColor(), at }),
-        );
+        await registry.moveOut(sessionId, async (pack) => {
+          if (!tear) return windows.open(encodePack(pack), { title: sessionWindowTitle(pack.info), background: contentColor() });
+          await tear.drop(encodePack(pack));
+          return tear.label;
+        });
       } catch (err) {
+        // 会话已在原位接回：拖出来的小窗收起（已经关掉的不用管）
+        tear?.cancel();
         const { tabs } = manager.getSnapshot();
         if (alone && tabs.some((t) => t.session?.id)) for (const t of tabs) if (!t.session) manager.closeTab(t.id);
         if (stablePair) {
@@ -521,22 +532,69 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
           const right = registry.localOf(stablePair.right);
           if (left && right) manager.pair(left, right, stablePair.ratio);
         }
-        await dialogs.alert('移到新窗口', `移到新窗口失败：${errorText(err)}`);
+        return `移到新窗口失败：${errorText(err)}`;
       }
+      return null;
     },
-    [backend, manager, registry, dialogs],
+    [backend, manager, registry],
   );
 
-  // 小窗把会话放回来（「放回主窗口」、拖回标签栏）：插到指着的位置（slot 是 dropTargets 的下标，null 放最后），选中它，
-  // 主窗口切到前面。接上了返回 true（小窗随后关掉）；没接上返回 false，会话留在小窗
+  /** 右键菜单、菜单栏的「移到新窗口」：没移成时弹框说明 */
+  const moveOut = useCallback(
+    async (sessionId: string) => {
+      const failure = await relocate(sessionId);
+      if (failure) await dialogs.alert('移到新窗口', failure);
+    },
+    [relocate, dialogs],
+  );
+
+  /**
+   * 标签拖出成小窗（标签栏转来的拖动，core/tab-drag.ts）：松手后走上面的移出流程。平台没有独立窗口、
+   * 或者做不了拖动标签（现在只有 Mac 能做）时没有，标签不响应拖动
+   */
+  const tearHost = useMemo<TabTearHost | undefined>(() => {
+    const windows = backend.windows;
+    if (!windows?.beginTearOff) return undefined;
+    const beginTearOff = windows.beginTearOff.bind(windows);
+    return {
+      block: (id) => manager.moveBlock(id),
+      begin: (id) => {
+        const s = manager.getSnapshot().tabs.find((t) => !t.info && t.session?.id === id)?.session;
+        return beginTearOff({ title: s ? sessionWindowTitle(s) : '', background: contentColor() });
+      },
+      // 移出结束（移成了，或没移成、会话已原位接回）再兑现，标签栏的空位留到这时；说明原因的弹框不用等
+      drop: async (id, tear) => {
+        const failure = await relocate(id, tear);
+        if (failure) void dialogs.alert('移到新窗口', failure);
+      },
+      blocked: (block) => void dialogs.alert('移到新窗口', MOVE_BLOCK_TEXT[block]),
+      failed: (err) => void dialogs.alert('移到新窗口', `移到新窗口失败：${errorText(err)}`),
+    };
+  }, [backend, manager, relocate, dialogs]);
+
+  // 小窗拖回标签栏（docs/specs/tab-windows.md「拖动」）：标签栏量出的插入位置报给平台，全屏的远程桌面（标签栏收起）、
+  // 有模态窗时不接受；平台报指针对着哪个位置，标签栏在那里画蓝线
+  const [tabLayout, setTabLayout] = useState<TabDropLayout | null>(null);
+  const tabLayoutRef = useRef<TabDropLayout | null>(null);
+  tabLayoutRef.current = tabLayout;
+  const modalOpen = useSyncExternalStore(onModalsChange, hasOpenModal);
+  const [dropSlot, setDropSlot] = useState<number | null>(null);
+  useEffect(() => backend.windows?.onReturnHover(setDropSlot), [backend]);
+  const acceptZone = tabLayout && !immersive && !modalOpen ? JSON.stringify(tabLayout.zone) : null;
+  useEffect(() => {
+    backend.windows?.setDropZone(acceptZone === null ? null : JSON.parse(acceptZone));
+  }, [backend, acceptZone]);
+
+  // 小窗把会话放回来（「放回主窗口」、拖回标签栏）：插到指着的位置（slot 是报给平台的插入位置的下标，null 放最后），
+  // 放回来是单独的标签，不进并排；选中它，主窗口切到前面。接上了返回 true（小窗随后关掉）；没接上返回 false，会话留在小窗
   useEffect(() => {
     const windows = backend.windows;
     if (!windows) return;
     return windows.onReturn(async (from, json, slot) => {
       const pack = decodePack(json);
       if (!pack) return false;
-      const { tabs, groups, pairs } = manager.getSnapshot();
-      const before = slot === null ? null : (dropTargets(tabs, groups, pairs)[slot] ?? null);
+      const { tabs } = manager.getSnapshot();
+      const before = slot === null ? null : (tabLayoutRef.current?.befores[slot] ?? null);
       // 主窗口只剩一个新标签页时（多半是会话移走时补上的），放回来以后不再留着它
       const blank = tabs.length === 1 && tabs[0]!.session === null ? tabs[0]!.id : null;
       try {
@@ -914,6 +972,9 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               onToggleFullscreen={toggleFullscreenOf}
               fullscreen={fullscreen}
               onMoveOut={backend.windows ? (id) => void moveOut(id) : undefined}
+              tearOff={tearHost}
+              dropSlot={dropSlot}
+              onDropZone={tearHost ? setTabLayout : undefined}
               pairs={pairs}
               onSplitPick={(id, x, y) => openSplitPicker(id, x, y)}
               onSplitWith={(left, right) => manager.pair(left, right)}
@@ -977,6 +1038,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
             />
           )}
         </div>
+        {/* 别的窗口拖来的文件（服务器之间复制）：高亮和松手后的复制同并排的两块之间 */}
+        <FileDragReceiver fileDrag={backend.fileDrag} />
         {splitMenuState && (
           <ContextMenu
             state={splitMenuState}
