@@ -6,7 +6,8 @@
 //!
 //! 套接字上一行一条 JSON：转接程序写 `{"v":1,"client":…,"tool":…,"args":{…}}`，应用回一行 [`AiReply`] 后关闭。
 //! 一条连接只处理一个请求。转接程序发完请求**不关写的一头**：这边把读到结尾当作转接程序已经退出（AI 客户端取消了调用），
-//! 不再等前端的答复。
+//! 不再等前端的答复，并发 `ai-cancel` 事件告诉主窗口这次调用作废（等答复超时同样）：前端在写进终端之前都能拦下，
+//! 开着的首次确认框一并关掉。
 //!
 //! 文件工具（`ai_files.rs`）：前端只过闸门，回 `{ ok: true, grant: { session } }`，这边用那条会话的连接做 SFTP，
 //! 文件内容不经过前端。`read_file`、`write_file` 仍是一行去一行回。上传、下载要在套接字上搬原始字节：
@@ -37,6 +38,8 @@ pub const SOCKET_ENV: &str = "EVERSHELL_AI_SOCKET";
 pub const WIRE_VERSION: u64 = 1;
 /// 主窗口收请求的事件名（apps/desktop/src/tauri-backend.ts）
 const REQUEST_EVENT: &str = "ai-request";
+/// 请求作废（转接程序断开、等答复超时）时发给主窗口的事件名，负载 `{ id }`：前端不再往终端里写，开着的确认框关掉
+const CANCEL_EVENT: &str = "ai-cancel";
 
 pub const UNSUPPORTED: &str = "当前系统暂不支持 AI 接入";
 pub const VERSION_MISMATCH: &str = "EverShell 与转接程序版本不一致，请重新启动 EverShell";
@@ -149,11 +152,15 @@ pub fn parse_request(line: &[u8]) -> Result<Incoming, String> {
     Ok(Incoming { client, tool, args })
 }
 
+/// 一个请求作废时通知前端（参数是编号）
+type Abandoned = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// 还在等前端答复的请求：编号 → 交还答复的 oneshot
 #[derive(Default)]
 pub struct Pending {
     waiting: Mutex<HashMap<String, oneshot::Sender<AiReply>>>,
     seq: AtomicU64,
+    abandoned: Mutex<Option<Abandoned>>,
 }
 
 /// 登记的一项；丢掉（答复到了、超时、连接断了、通道关了）时把登记清掉
@@ -169,14 +176,27 @@ impl PendingGuard {
 }
 
 impl Drop for PendingGuard {
+    /// 还没答复就丢掉了（转接程序已断开、超时）：这次调用作废，告诉前端，免得前端照样去执行
+    ///（比如首次确认框还开着，所有者之后点了「允许」）。答复到了、关通道时统一回了错误的不通知
     fn drop(&mut self) {
-        self.pending.lock().remove(&self.id);
+        let unanswered = self.pending.lock().remove(&self.id).is_some();
+        if unanswered {
+            let notify = self.pending.abandoned.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(notify) = notify {
+                notify(&self.id);
+            }
+        }
     }
 }
 
 impl Pending {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<AiReply>>> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 请求没等到答复就作废时调 `f`（参数是编号）
+    pub fn on_abandoned(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self.abandoned.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
     /// 登记一个新请求，返回编号（在守卫里）和收答复的一头
@@ -728,6 +748,11 @@ pub async fn ai_channel_set_enabled(window: tauri::WebviewWindow, app: AppHandle
                 return Ok(());
             }
             let sock = socket_path()?;
+            let notify = app.clone();
+            state.pending.on_abandoned(move |id| {
+                use tauri::Emitter;
+                let _ = notify.emit_to(crate::windows::MAIN, CANCEL_EVENT, serde_json::json!({ "id": id }));
+            });
             let listening = listen_with(&sock, tauri_dispatch(app.clone(), state.pending.clone()), tauri_sessions(app)).await?;
             *state.active_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(listening.path().to_path_buf());
             *running = Some(listening);
@@ -825,6 +850,30 @@ mod tests {
         let (_g3, rx3) = pending.register();
         pending.fail_all(CLOSED);
         assert!(rx3.blocking_recv().unwrap() == AiReply::err(CLOSED));
+    }
+
+    /// 没等到答复就丢掉的才通知前端作废；答复到了的、关通道时统一回了错误的不通知
+    #[test]
+    fn abandoned_requests_are_reported() {
+        let pending = Arc::new(Pending::default());
+        let gone = Arc::new(Mutex::new(Vec::<String>::new()));
+        let g = gone.clone();
+        pending.on_abandoned(move |id| g.lock().unwrap().push(id.to_string()));
+
+        let (answered, _rx) = pending.register();
+        assert!(pending.resolve(answered.id(), AiReply::ok("x")));
+        drop(answered);
+        let (closed, _rx) = pending.register();
+        pending.fail_all(CLOSED);
+        drop(closed);
+        assert!(gone.lock().unwrap().is_empty());
+
+        let (dropped, _rx) = pending.register();
+        let id = dropped.id().to_string();
+        drop(dropped);
+        assert_eq!(*gone.lock().unwrap(), vec![id.clone()]);
+        // 作废以后前端晚到的答复不认
+        assert!(!pending.resolve(&id, AiReply::ok("late")));
     }
 
     #[test]
@@ -1003,6 +1052,54 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(pending.is_empty(), "转接程序断开后登记要清掉");
+            l.close().await;
+        }
+
+        /// 转接程序断开（AI 取消了调用、退出了）：通知前端这次调用作废，编号和发给前端的一致
+        #[tokio::test]
+        async fn peer_disconnect_notifies_frontend() {
+            let tmp = TempDir::new("cancel");
+            let sock = private(tmp.0.join("ai.sock"));
+            let pending = Arc::new(Pending::default());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            pending.on_abandoned(move |id| {
+                let _ = tx.send(format!("cancel {id}"));
+            });
+            let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let p = pending.clone();
+            let dispatch: Dispatch = Arc::new(move |_| {
+                let (p, sent_tx) = (p.clone(), sent_tx.clone());
+                Box::pin(async move {
+                    let (guard, rx) = p.register();
+                    // 相当于发 ai-request 给前端
+                    let _ = sent_tx.send(format!("request {}", guard.id()));
+                    let reply = rx.await.unwrap_or_else(|_| AiReply::err(CLOSED));
+                    drop(guard);
+                    reply
+                })
+            });
+            let l = listen(&sock, dispatch).await.unwrap();
+
+            // 答复了的不通知
+            let out = {
+                let mut s = UnixStream::connect(&sock.path).await.unwrap();
+                s.write_all(b"{\"v\":1,\"tool\":\"list_servers\"}\n").await.unwrap();
+                let req = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv()).await.unwrap().unwrap();
+                assert!(pending.resolve(req.trim_start_matches("request "), AiReply::ok("ok")));
+                let mut out = String::new();
+                BufReader::new(s).read_line(&mut out).await.unwrap();
+                out
+            };
+            assert!(out.contains("\"ok\":true"));
+
+            // 等答复的时候断开
+            let mut s = UnixStream::connect(&sock.path).await.unwrap();
+            s.write_all(b"{\"v\":1,\"tool\":\"run_command\"}\n").await.unwrap();
+            let req = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv()).await.unwrap().unwrap();
+            drop(s);
+            let cancel = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            assert_eq!(cancel.trim_start_matches("cancel "), req.trim_start_matches("request "));
+            assert!(rx.try_recv().is_err(), "只通知一次，答复过的那个不通知");
             l.close().await;
         }
 

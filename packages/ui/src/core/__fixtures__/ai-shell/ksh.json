@@ -1,0 +1,171 @@
+{
+ "name": "ksh",
+ "shell": "/bin/ksh",
+ "rc": "PS1='$ '",
+ "mode": "marker",
+ "cols": 80,
+ "rows": 24,
+ "token": "0123456789abcdef",
+ "events": [
+  {
+   "out": "JCA="
+  },
+  {
+   "in": " printf '\\033]7797;0123456789abcdef;S;%s\\007' \"$SHELL\"\r",
+   "step": "probe"
+  },
+  {
+   "out": "IHByaW50ZiAnXDAzM103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7Uzslc1wwMDcnICIkU0hFTEwi"
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7UzsvYmluL2tzaAckIA=="
+  },
+  {
+   "in": " if [ -n \"$BASH_VERSION\" ]; then __es_p() { local r=$?; printf '\\033]7797;0123456789abcdef;P;%s\\007' \"$r\"; return $r; }; PROMPT_COMMAND=\"__es_p${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"; case $BASH_VERSION in [123].*|4.[0123].*) ;; *) PS0=\"${PS0-}\"'\\e]7797;0123456789abcdef;C\\a';; esac; elif [ -n \"$ZSH_VERSION\" ]; then __es_p() { local r=$?; printf '\\033]7797;0123456789abcdef;P;%s\\007' \"$r\"; return $r; }; __es_c() { printf '\\033]7797;0123456789abcdef;C\\007'; }; eval 'precmd_functions=(__es_p $precmd_functions); preexec_functions+=(__es_c)'; else printf '\\033]7797;0123456789abcdef;N\\007'; fi\r",
+   "step": "install"
+  },
+  {
+   "out": "IGlmIFsgLW4gIiRCQVNIIAhfVkVSU0lPTiIgXTsgdGhlbiAgCF8gCF9lcyAIX3AoKSB7IGxvY2FsIHI9JD87IHByaW50ZiAnXDAzM103Nzk3OzAxMjM0NQ=="
+  },
+  {
+   "out": "Njc4OWFiY2RlZjtQOyVzXDAwNycgIiRyIjsgcmV0dXJuICRyOyB9OyBQUk9NUFQgCF9DT01NQU5EPSIgCF8gCF9lcyAIX3Ake1BST01QVCAIX0NPTU1BTkQ6"
+  },
+  {
+   "out": "KzskUFJPTVBUIAhfQ09NTUFORH0iOyBjYXNlICRCQVNIIAhfVkVSU0lPTiBpbiBbMTIzXS4qfDQuWzAxMjNdLiopIDs7ICopIFBTMD0iJHtQUzAt"
+  },
+  {
+   "out": "fSInXGVdNzc5NzswMTIzNDU2Nzg5YWJjZGVmO0NcYSc7OyBlc2FjOyBlbGlmIFsgLW4gIiRaU0ggCF9WRVJTSU9OIiBdOyB0aGVuICAIXyAIX2VzIAhfcA=="
+  },
+  {
+   "out": "KCkgeyBsb2NhbCByPSQ/OyBwcmludGYgJ1wwMzNdNzc5NzswMTIzNDU2Nzg5YWJjZGVmO1A7JXNcMDA3JyAiJHIiOyByZXR1cm4gJHI7IH0="
+  },
+  {
+   "out": "OyAgCF8gCF9lcyAIX2MoKSB7IHByaW50ZiAnXDAzM103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7Q1wwMDcnOyB9OyBldmFsICdwcmVjbWQgCF9mdW5jdGlvbg=="
+  },
+  {
+   "out": "cz0oIAhfIAhfZXMgCF9wICRwcmVjbWQgCF9mdW5jdGlvbnMpOyBwcmVleGVjIAhfZnVuY3Rpb25zKz0oIAhfIAhfZXMgCF9jKSc7IGVsc2UgcHJpbnRmICdcMDMzXTc3"
+  },
+  {
+   "out": "OTc7MDEyMzQ1Njc4OWFiY2RlZjtOXDAwNyc7IGZp"
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7TgckIA=="
+  },
+  {
+   "in": "false; printf '\\033]7797;0123456789abcdef;D;%s\\007' \"$?\"\r",
+   "step": "run",
+   "command": "false"
+  },
+  {
+   "out": "ZmFsc2U7IHByaW50ZiAnXDAzM103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDslc1wwMDcnICIkPyI="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDsxByQg"
+  },
+  {
+   "in": "printf abc; printf '\\033]7797;0123456789abcdef;D;%s\\007' \"$?\"\r",
+   "step": "run",
+   "command": "printf abc"
+  },
+  {
+   "out": "cHJpbnRmIGFiYzsgcHJpbnRmICdcMDMzXTc3OTc7MDEyMzQ1Njc4OWFiY2RlZjtEOyVzXDAwNycgIiQ/Ig=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "YWJj"
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDswBw=="
+  },
+  {
+   "out": "JCA="
+  },
+  {
+   "in": "for i in 1 2 3\rdo\r  echo \"line $i\"\rdone\rprintf '\\033]7797;0123456789abcdef;D;%s\\007' \"$?\"\r",
+   "step": "run",
+   "command": "for i in 1 2 3\ndo\n  echo \"line $i\"\ndone"
+  },
+  {
+   "out": "Zm9yIGkgaW4gMSAyIDMNCg=="
+  },
+  {
+   "out": "MDA3JyAiJD8iDQo+IA=="
+  },
+  {
+   "out": "ZG8NCjAwNycgIiQ/Ig0KPiA="
+  },
+  {
+   "out": "ICBlY2hvICJsaW5lICRpIg0K"
+  },
+  {
+   "out": "MDA3JyAiJD8iDQo+IA=="
+  },
+  {
+   "out": "ZG9uZQ0K"
+  },
+  {
+   "out": "bGluZSAxDQpsaW5lIDINCmxpbmUgMw0KJCA="
+  },
+  {
+   "out": "cHJpbnRmICdcMDMzXTc3OTc7MDEyMzQ1Njc4OWFiY2RlZjtEOyVzXA=="
+  },
+  {
+   "out": "MDA3JyAiJD8i"
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "G103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDswByQg"
+  },
+  {
+   "in": "sleep 30; printf '\\033]7797;0123456789abcdef;D;%s\\007' \"$?\"\r",
+   "step": "run",
+   "command": "sleep 30"
+  },
+  {
+   "out": "c2xlZXAgMzA7IHByaW50ZiAnXDAzM103Nzk3OzAxMjM0NTY3ODlhYmNkZWY7RDslc1wwMDcnICIkPyI="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "in": "\u0003",
+   "step": "key"
+  },
+  {
+   "out": "XkM="
+  },
+  {
+   "out": "JCA="
+  },
+  {
+   "in": "echo after; printf '\\033]7797;0123456789abcdef;D;%s\\007' \"$?\"\r",
+   "step": "run",
+   "command": "echo after"
+  },
+  {
+   "out": "ZWNobyBhZnRlcjsgcHJpbnRmICdcMDMzXTc3OTc7MDEyMzQ1Njc4OWFiY2RlZjtEOyVzXDAwNycgIiQ/Ig=="
+  },
+  {
+   "out": "DQo="
+  },
+  {
+   "out": "YWZ0ZXINChtdNzc5NzswMTIzNDU2Nzg5YWJjZGVmO0Q7MAc="
+  },
+  {
+   "out": "JCA="
+  }
+ ]
+}

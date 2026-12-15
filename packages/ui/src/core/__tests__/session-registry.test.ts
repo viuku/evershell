@@ -1,20 +1,21 @@
 import type { Terminal } from '@xterm/xterm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  AiChannelPlatform,
-  AiReply,
-  AiRequest,
-  ConnectOptions,
-  FileEntry,
-  SecretStore,
-  ShellHandlers,
-  SshBackend,
-  SshSession,
-  TransferProgress,
-  WindowsPlatform,
+import {
+  LegacyAlgorithmsError,
+  type AiChannelPlatform,
+  type AiReply,
+  type AiRequest,
+  type ConnectOptions,
+  type FileEntry,
+  type SecretStore,
+  type ShellHandlers,
+  type SshBackend,
+  type SshSession,
+  type TransferProgress,
+  type WindowsPlatform,
 } from '../../types';
 import { AI_MESSAGES, AiChannel, type AiConfirmPrompt, type AiConfirmRequest } from '../ai-channel';
-import { AI_TIMING, tailLines } from '../ai-shell';
+import { AI_TIMING, AiCancelled, tailLines } from '../ai-shell';
 import { normalizeAiLog, normalizeAiSettings, type AiLogData, type AiSettings } from '../ai-store';
 import { EMPTY_CONNECT_STATUS, type ConnectStatusData } from '../connect-status';
 import { DEFAULT_ADVANCED, type HostsData, type ServerRecord } from '../hosts-store';
@@ -297,9 +298,14 @@ function world(opts: { clock?: ReturnType<typeof manualClock> } = {}) {
       },
     }) as unknown as SshSession;
 
+  /** 这些主机只支持旧加密算法：没允许就报 LegacyAlgorithmsError（docs/specs/legacy-algorithms.md） */
+  const legacyOnly = new Set<string>();
   const backend = {
     secrets: memorySecrets(),
     async connect(o: ConnectOptions, handlers: ShellHandlers): Promise<SshSession> {
+      if (legacyOnly.has(o.host) && !o.legacyAlgorithms) {
+        throw new LegacyAlgorithmsError('无法与服务器协商密钥交换算法：服务器仅支持旧加密算法', 'kex', ['diffie-hellman-group14-sha1']);
+      }
       const conn: Conn = { ref: `b${conns.length + 1}`, host: o.host, handlers, queue: [], written: [], token: null, closed: false };
       conns.push(conn);
       setTimeout(() => emit(conn, 'Welcome\r\n$ '), 1);
@@ -482,6 +488,7 @@ function world(opts: { clock?: ReturnType<typeof manualClock> } = {}) {
   return {
     conns,
     held,
+    legacyOnly,
     fsOf,
     fileAccessCalls,
     connectStatus,
@@ -516,7 +523,7 @@ function controller(w: World) {
   const hosts = new Store<HostsData>({ version: 1, folders: [], servers: [server('srv_a'), server('srv_b')] });
   const settings = new VersionedStore<AiSettings>(`test.reg.ai.${n}`, { version: 1, enabled: true, denied: [], deniedFolders: [] }, normalizeAiSettings, 1);
   const log = new VersionedStore<AiLogData>(`test.reg.log.${n}`, { version: 1, entries: [] }, normalizeAiLog, 1);
-  let handler: ((r: AiRequest) => Promise<AiReply>) | null = null;
+  let handler: ((r: AiRequest, signal: AbortSignal) => Promise<AiReply>) | null = null;
   const platform: AiChannelPlatform = {
     setEnabled: async () => {},
     onRequest(h) {
@@ -548,9 +555,10 @@ function controller(w: World) {
     return w.registry.confirm(request, signal, prompter(mainPrompts));
   });
   channel.start();
-  const call = (tool: string, args: unknown = {}) => {
+  /** signal：平台转来的“这次调用作废” */
+  const call = (tool: string, args: unknown = {}, signal: AbortSignal = new AbortController().signal) => {
     if (!handler) throw new Error('没挂请求处理');
-    return handler({ client: 'Claude Code', tool, args });
+    return handler({ client: 'Claude Code', tool, args }, signal);
   };
   /** 第一次用 srv_a：在主窗口确认，开 AI 标签页，跑一条 echo */
   const first = async () => {
@@ -1200,5 +1208,84 @@ describe('会话总表：编辑器', () => {
     e.post({ type: 'dirty', id: opened.doc.id, dirty: true });
     await flush();
     expect(await win.agent.unsaved()).toEqual(['motd']);
+  });
+});
+
+// ---------- 2026-12-16 评审第 1 条：调用作废时，会话在小窗里同样拦得住 ----------
+
+describe('会话总表：调用作废', () => {
+  const ran = (w: World, text: string) => w.conns.some((conn) => conn.written.some((s) => s.includes(text)));
+
+  it('cancelled_call_is_not_written_in_owning_window：转给小窗的命令、按键在写进终端之前作废，小窗不写', async () => {
+    const w = world();
+    const id = await w.openAi('srv_a');
+    await w.moveOut(id);
+    const shell = w.registry.aiShell(id)!;
+    const ctl = new AbortController();
+    const run = shell.run('echo secret', 2000, undefined, ctl.signal).catch((e: unknown) => e);
+    const input = shell.input('rm -rf x\r', ctl.signal).catch((e: unknown) => e);
+    ctl.abort();
+    expect(await run).toBeInstanceOf(AiCancelled);
+    expect(await input).toBeInstanceOf(AiCancelled);
+    await flush();
+    await sleep(50);
+    expect(ran(w, 'echo secret')).toBe(false);
+    expect(ran(w, 'rm -rf x')).toBe(false);
+    // 不作废的照常转过去执行
+    expect(await shell.run('echo hi', 2000)).toEqual({ kind: 'done', exitCode: 0, output: ['hi'], scrolledOut: false });
+  });
+
+  it('legacy_prompt_allowed_after_call_cancelled：连接时弹「服务器只支持旧算法」，AI 走了以后所有者点允许，照常连上但命令不执行', async () => {
+    const w = world();
+    const c = controller(w);
+    w.legacyOnly.add(HOSTS.srv_a!);
+    let decide: (d: 'once' | 'save' | 'cancel') => void = () => {};
+    let asked = 0;
+    w.main.setLegacyPrompt(
+      () =>
+        new Promise((r) => {
+          asked++;
+          decide = r;
+        }),
+    );
+    const ctl = new AbortController();
+    const reply = c.call('run_command', { server: 'srv_a', command: 'echo secret' }, ctl.signal);
+    await approveIn(c.mainPrompts);
+    await until(() => asked === 1);
+    const tab = w.registry.aiSessionFor('srv_a')!;
+    expect(tab.status).toBe('connecting');
+    ctl.abort();
+    expect(await reply).toEqual(err(new AiCancelled().message));
+    // 所有者之后点「仅本次允许」：照常连上、装好钩子
+    decide('once');
+    await until(() => w.registry.aiSessionFor('srv_a')?.status === 'connected');
+    await until(() => w.registry.aiShell(tab.id)?.mode === 'hook');
+    await flush();
+    expect(ran(w, 'echo secret')).toBe(false);
+    expect(c.entries().filter(([kind]) => kind === 'command')).toEqual([]);
+    // 下一次调用不用再确认，照常执行
+    expect(await c.call('run_command', { server: 'srv_a', command: 'echo ok' })).toEqual(ok('[exit 0]\nok'));
+    expect(ran(w, 'echo secret')).toBe(false);
+  });
+
+  it('confirm_in_window_closes_when_call_cancelled：确认框在小窗弹着时 AI 取消了调用，框关掉，晚到的「允许」不执行命令', async () => {
+    const w = world();
+    const c = controller(w);
+    const id = await w.openAi('srv_a');
+    const win = await w.moveOut(id);
+    const ctl = new AbortController();
+    const reply = c.call('run_command', { server: 'srv_a', command: 'echo secret' }, ctl.signal);
+    await until(() => win.prompts.length === 1);
+    ctl.abort();
+    expect(await reply).toEqual(err(new AiCancelled().message));
+    await until(() => win.prompts[0]!.closed);
+    await flush();
+    expect(ran(w, 'echo secret')).toBe(false);
+    // 再来一次仍要确认
+    const again = c.call('run_command', { server: 'srv_a', command: 'echo ok' });
+    await until(() => win.prompts.length === 2);
+    win.prompts[1]!.answer(true);
+    expect(await again).toEqual(ok('[exit 0]\nok'));
+    expect(ran(w, 'echo secret')).toBe(false);
   });
 });

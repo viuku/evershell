@@ -4,16 +4,22 @@ import { Terminal } from '@xterm/xterm';
 import { describe, expect, it } from 'vitest';
 import {
   AI_TIMING,
+  AiCancelled,
   AiError,
   AiMoved,
   AiShell,
+  HELD_MAX,
+  MarkerScanner,
   displayWidth,
   echoRows,
+  hookGroupInput,
   hookInput,
   installLine,
+  looksLikePrompt,
   markerInput,
   parseMarker,
   probeLine,
+  samePrompt,
   scanMarkers,
   shellProfile,
   tailLines,
@@ -22,7 +28,7 @@ import {
   type RunOutcome,
 } from '../ai-shell';
 
-// 状态机用真实字节流验证：__fixtures__/ai-shell/ 下是在本机 pty 里录的 bash 3.2、zsh、dash、tcsh
+// 状态机用真实字节流验证：__fixtures__/ai-shell/ 下是在本机 pty 里录的 bash 3.2、zsh、dash、ksh、tcsh
 //（录制脚本 record.py，重录方法写在它开头）。xterm 在 node 里不 open 也能解析、取缓冲区，用的是真 xterm。
 
 const TOKEN = '0123456789abcdef';
@@ -90,7 +96,8 @@ interface Fixture {
   cols: number;
   rows: number;
   token: string;
-  events: ({ out: string } | { in: string; step: 'probe' | 'install' | 'run'; command?: string })[];
+  /** key：命令跑起来以后 AI 发的按键（send_input），比如 Ctrl+C */
+  events: ({ out: string } | { in: string; step: 'probe' | 'install' | 'run' | 'key'; command?: string })[];
 }
 
 function load(name: string): Fixture {
@@ -103,10 +110,12 @@ async function replay(name: string) {
   const t = setup({ cols: fx.cols, rows: fx.rows });
   t.shell.attach((s) => t.sent.push(s));
   const results = new Map<string, RunOutcome>();
-  let pending: { command: string; promise: Promise<RunOutcome> } | null = null;
+  let pending: { command: string; promise: Promise<RunOutcome>; keyed: boolean } | null = null;
   let afterInstall: string[] | null = null;
   const settle = async () => {
     if (!pending) return;
+    // 按过 Ctrl+C 的：结束标记可能不来，输出安静下来、回到提示符才算结束
+    if (pending.keyed) t.clock.advance(AI_TIMING.quietDone);
     results.set(pending.command, await pending.promise);
     pending = null;
   };
@@ -120,10 +129,14 @@ async function replay(name: string) {
       expect(await t.nextSent()).toBe(ev.in);
     } else if (ev.step === 'install') {
       expect(await t.nextSent()).toBe(ev.in);
+    } else if (ev.step === 'key') {
+      await t.shell.input(ev.in);
+      expect(await t.nextSent()).toBe(ev.in);
+      if (pending) pending.keyed = true;
     } else {
       await settle();
       afterInstall ??= t.screen();
-      pending = { command: ev.command!, promise: t.shell.run(ev.command!, 60_000) };
+      pending = { command: ev.command!, promise: t.shell.run(ev.command!, 60_000), keyed: false };
       expect(await t.nextSent()).toBe(ev.in);
     }
   }
@@ -153,16 +166,19 @@ describe('录下来的真实 shell', () => {
     // 回显折成两行（readline 在行尾输出「空格 + 回车」），按列数算跳过
     expect(done(r.results.get(`echo ${XS}`)).output).toEqual([XS]);
     expect(done(r.results.get('seq 1 300')).output).toEqual(SEQ);
-    // 没有 C 标记的多行命令：回显一并带上（从提示符后面开始）
+    // 没有 C 标记的多行命令：回显一并带上（从提示符后面开始）。多行命令包成一组 { … } 敲进去
     expect(done(r.results.get('for i in 1 2 3\ndo\n  echo "line $i"\ndone')).output).toEqual([
-      'for i in 1 2 3',
+      '{ for i in 1 2 3',
       '> do',
       '>   echo "line $i"',
       '> done',
+      '> }',
       'line 1',
       'line 2',
       'line 3',
     ]);
+    // 两行各是一条命令：包成一组以后第一行跑完不再来 P，等到第二行跑完才算结束
+    expect(done(r.results.get('sleep 1\necho two'))).toMatchObject({ exitCode: 0, output: ['{ sleep 1', '> echo two', '> }', 'two'] });
     // 提示符里的 $? 照常显示（false 之后是 [1]）
     expect(r.screen().join('\n')).toContain('[1] $ echo "$__seen $?"');
     expect(r.screen().join('\n')).not.toContain('7797');
@@ -179,6 +195,8 @@ describe('录下来的真实 shell', () => {
     expect(done(r.results.get(`echo ${XS}`)).output).toEqual([XS]);
     expect(done(r.results.get('seq 1 300')).output).toEqual(SEQ);
     expect(done(r.results.get('for i in 1 2 3\ndo\n  echo "line $i"\ndone')).output).toEqual(['line 1', 'line 2', 'line 3']);
+    // 两行各是一条命令：一组只有一个 C、一个 P，输出是两行的
+    expect(done(r.results.get('sleep 1\necho two'))).toMatchObject({ exitCode: 0, output: ['two'] });
     expect(r.screen().join('\n')).toContain('[1] % echo "$__seen $?"');
     expect(r.screen().join('\n')).not.toContain('7797');
   });
@@ -196,6 +214,22 @@ describe('录下来的真实 shell', () => {
     expect(loop.exitCode).toBe(0);
     expect(loop.output.slice(0, 4)).toEqual(['for i in 1 2 3', 'do', '  echo "line $i"', 'done']);
     expect(loop.output).toContain('line 3');
+    // 运行中按 Ctrl+C：dash 连后面那句 printf 一起丢掉，结束标记不来。回到提示符算结束（退出码未知），下一条照常执行
+    expect(done(r.results.get('sleep 30'))).toMatchObject({ exitCode: null, output: ['^C'] });
+    expect(done(r.results.get('echo after'))).toMatchObject({ exitCode: 0, output: ['after'] });
+  });
+
+  it('ksh：装不了钩子（回 N），逐条标记；Ctrl+C 后新提示符接在 ^C 后面也认得', async () => {
+    const r = await replay('ksh');
+    expect(r.shell.mode).toBe('marker');
+    expect(r.shell.shell).toBe('/bin/ksh');
+    expect(r.afterInstall).toEqual(['$']);
+    expect(done(r.results.get('false'))).toMatchObject({ exitCode: 1, output: [] });
+    expect(done(r.results.get('printf abc'))).toMatchObject({ exitCode: 0, output: ['abc'] });
+    expect(done(r.results.get('for i in 1 2 3\ndo\n  echo "line $i"\ndone')).output).toContain('line 3');
+    // 「^C$ 」在同一行：那一行是新提示符，不算输出
+    expect(done(r.results.get('sleep 30'))).toMatchObject({ exitCode: null, output: [] });
+    expect(done(r.results.get('echo after'))).toMatchObject({ exitCode: 0, output: ['after'] });
   });
 
   it('tcsh：不装钩子，逐条标记，退出码用 $status', async () => {
@@ -206,10 +240,12 @@ describe('录下来的真实 shell', () => {
     expect(done(r.results.get('echo $status'))).toMatchObject({ exitCode: 0, output: ['0'] });
     expect(done(r.results.get('printf abc'))).toMatchObject({ exitCode: 0, output: ['abc'] });
     expect(done(r.results.get('foreach i (1 2 3)\necho "line $i"\nend')).output).toContain('line 3');
+    expect(done(r.results.get('sleep 30'))).toMatchObject({ exitCode: null, output: ['^C'] });
+    expect(done(r.results.get('echo after'))).toMatchObject({ exitCode: 0, output: ['after'] });
   });
 
   it('命令记录：每条都记成 AI 的，退出码、输出和 run_command 拿到的一样', async () => {
-    for (const name of ['bash-3.2', 'zsh', 'dash', 'tcsh']) {
+    for (const name of ['bash-3.2', 'zsh', 'dash', 'ksh', 'tcsh']) {
       const r = await replay(name);
       const list = await r.shell.listCommands();
       expect(list.map((c) => c.command)).toEqual([...r.results.keys()]);
@@ -786,7 +822,7 @@ async function replayMoving(name: string, moves: (command: string, chunk: number
   const h = harness({ cols: fx.cols, rows: fx.rows });
   h.shell.attach(h.send);
   const results = new Map<string, RunOutcome>();
-  let pending: { command: string; promise: Promise<RunOutcome> } | null = null;
+  let pending: { command: string; promise: Promise<RunOutcome>; keyed: boolean } | null = null;
   let current: string | null = null;
   let chunk = 0;
   let moved = 0;
@@ -796,6 +832,7 @@ async function replayMoving(name: string, moves: (command: string, chunk: number
   const settle = async () => {
     if (!pending) return;
     await h.flush();
+    if (pending.keyed) h.clock.advance(AI_TIMING.quietDone);
     results.set(pending.command, await pending.promise);
     pending = null;
   };
@@ -811,10 +848,15 @@ async function replayMoving(name: string, moves: (command: string, chunk: number
       expect(await h.nextSent()).toBe(ev.in);
     } else if (ev.step === 'install') {
       expect(await h.nextSent()).toBe(ev.in);
+    } else if (ev.step === 'key') {
+      await h.flush();
+      await h.shell.input(ev.in);
+      expect(await h.nextSent()).toBe(ev.in);
+      if (pending) pending.keyed = true;
     } else {
       await settle();
       const command = ev.command!;
-      pending = { command, promise: how === 'run' ? h.shell.run(command, 60_000) : runAcross(h, command, 60_000) };
+      pending = { command, promise: how === 'run' ? h.shell.run(command, 60_000) : runAcross(h, command, 60_000), keyed: false };
       // 搬过家以后下一条命令也是直接发，不重新探测、装钩子
       expect(await h.nextSent()).toBe(ev.in);
       current = ev.command!;
@@ -826,7 +868,7 @@ async function replayMoving(name: string, moves: (command: string, chunk: number
   return { h, results, moved };
 }
 
-const FIXTURES = ['bash-3.2', 'zsh', 'dash', 'tcsh'];
+const FIXTURES = ['bash-3.2', 'zsh', 'dash', 'ksh', 'tcsh'];
 
 /** 录下来的样例每个只跑一次、几个测试共用：不搬家、一口气用 run 跑完的对照组，和不搬家、两步分开调的 */
 const baselines = new Map<string, ReturnType<typeof replayMoving>>();
@@ -1232,5 +1274,342 @@ describe('状态导出和恢复（会话移到另一个窗口）', () => {
     expect(await wait).toBeInstanceOf(AiMoved);
     expect(await read2).toBeInstanceOf(AiMoved);
     expect(h.shell.commandRunning).toBe(true);
+  });
+});
+
+// ---------- 2026-12-16 评审修复（docs/specs/ai-channel.md「判断终端忙不忙」「调用作废」） ----------
+
+describe('“不显示”窗口里大量输出（评审第 5 条）', () => {
+  it('标记一个字节一个字节地来也认得；中间夹了别的转义序列、内容过长的不算', () => {
+    const text = `a\x1b]7797;${TOKEN};S;/bin/zsh\x07b\x1b]7797;${TOKEN};P;3\x1b\\c\x1b]7797;\x1b]7797;${TOKEN};N\x07`;
+    const bytes = enc.encode(text);
+    const sc = new MarkerScanner(TOKEN);
+    const got: { event: string; param: string; end: number }[] = [];
+    for (const b of bytes) got.push(...sc.feed(Uint8Array.of(b)));
+    expect(got).toEqual(scanMarkers(bytes, TOKEN));
+    expect(got.map((m) => [m.event, m.param])).toEqual([
+      ['S', '/bin/zsh'],
+      ['P', '3'],
+      ['N', ''],
+    ]);
+    // end 是标记之后的位置（从第一个字节算）
+    expect(got[0]!.end).toBe(text.indexOf('\x07') + 1);
+    expect(got[2]!.end).toBe(bytes.length);
+    // 内容超过 4096 字节的不是我们的标记，之后的照样找得到
+    const long = enc.encode(`\x1b]7797;${'x'.repeat(5000)}\x07\x1b]7797;${TOKEN};P;0\x07`);
+    expect(scanMarkers(long, TOKEN).map((m) => m.event)).toEqual(['P']);
+  });
+
+  it('攒着的超过 1 MiB：和超时一样放弃窗口，攒着的原样补写；之后照常写进终端、不再攒', async () => {
+    const t = setup();
+    t.shell.attach((s) => t.sent.push(s));
+    await t.out('$ ');
+    t.clock.advance(AI_TIMING.settleQuiet);
+    expect(await t.nextSent()).toBe(probeLine(TOKEN));
+    const line = enc.encode(`${'y'.repeat(1022)}\r\n`);
+    const started = performance.now();
+    let chunks = 0;
+    while (t.shell.phase === 'probing') {
+      t.shell.output(line, () => {});
+      chunks++;
+      if (chunks > 2 * (HELD_MAX / line.length)) break;
+    }
+    // 1 MiB 多一点就放弃：探测还没回应，和探测超时一样按安静判断
+    expect(chunks).toBe(HELD_MAX / line.length + 1);
+    expect(t.shell.phase).toBe('ready');
+    expect(t.shell.mode).toBe('quiet');
+    // 再来的输出直接写进终端
+    for (let i = 0; i < 1024; i++) t.shell.output(line, () => {});
+    await t.flush();
+    // 每块只看新来的字节：以前每块都从头重扫，攒到 1 MiB 左右就要卡上十几秒
+    expect(performance.now() - started).toBeLessThan(5000);
+    // 攒着的、之后来的都写进了终端（回滚区 5000 行，每行折成 13 行，留得下 380 多行）
+    const screen = t.screen();
+    expect(screen.filter((l) => /^y{1022}$/.test(l)).length).toBeGreaterThan(380);
+  });
+
+  it('装钩子时超过 1 MiB：探测已回应，降到逐条标记', async () => {
+    const t = setup();
+    t.shell.attach((s) => t.sent.push(s));
+    await t.out('$ ');
+    t.clock.advance(AI_TIMING.settleQuiet);
+    await t.nextSent();
+    await t.out(`\x1b]7797;${TOKEN};S;/bin/bash\x07`);
+    expect(await t.nextSent()).toBe(installLine(TOKEN));
+    const chunk = new Uint8Array(64 * 1024).fill(0x7a);
+    for (let i = 0; i <= HELD_MAX / chunk.length && t.shell.phase === 'installing'; i++) t.shell.output(chunk, () => {});
+    expect(t.shell.phase).toBe('ready');
+    expect(t.shell.mode).toBe('marker');
+  });
+});
+
+describe('钩子模式的多行命令（评审第 4 条）', () => {
+  it('多行命令包成一组 { … } 敲进去，单行的照旧', () => {
+    expect(hookGroupInput('ls -l')).toBe('ls -l\r');
+    expect(hookGroupInput('sleep 1\necho two\n')).toBe('{ sleep 1\recho two\r}\r');
+    expect(hookGroupInput("cat <<'EOF'\n}\nEOF")).toBe("{ cat <<'EOF'\r}\rEOF\r}\r");
+  });
+
+  it('整组跑完才算结束：第一行的输出、第二行的输出都在，命令记录只记一条', async () => {
+    const h = await ready('hook');
+    const run = h.shell.run('sleep 1\necho two', 60_000);
+    expect(await h.nextSent()).toBe('{ sleep 1\recho two\r}\r');
+    await h.out(`{ sleep 1\r\ncursh> echo two\r\ncursh> }\r\n${CM}one\r\ntwo\r\n${PM(0)}$ `);
+    expect(await run).toEqual({ kind: 'done', exitCode: 0, output: ['one', 'two'], scrolledOut: false });
+    const list = await h.shell.listCommands();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ by: 'ai', command: 'sleep 1\necho two', exitCode: 0, state: 'done' });
+  });
+});
+
+describe('逐条标记模式下 Ctrl+C（评审第 3 条）', () => {
+  it('结束标记被一起丢掉：回到原来的提示符算结束，退出码未知；下一条命令照常执行', async () => {
+    const h = await ready('marker');
+    const run = h.shell.run('sleep 30', 60_000);
+    expect(await h.nextSent()).toBe(markerInput('sleep 30', TOKEN, '?'));
+    await h.out('sleep 30; printf …\r\n');
+    h.shell.ownerInput('\x03');
+    expect(await h.nextSent()).toBe('\x03');
+    await h.out('^C\r\n$ ');
+    h.clock.advance(AI_TIMING.quietDone);
+    expect(await run).toEqual({ kind: 'done', exitCode: null, output: ['^C'], scrolledOut: false });
+    expect(h.shell.busyReason()).toBeNull();
+    const next = h.shell.run('echo ok', 60_000);
+    expect(await h.nextSent()).toBe(markerInput('echo ok', TOKEN, '?'));
+    await h.out(`echo ok; printf …\r\nok\r\n${DM(0)}$ `);
+    expect(await next).toMatchObject({ kind: 'done', exitCode: 0, output: ['ok'] });
+    const list = await h.shell.listCommands();
+    expect(list.map((c) => [c.command, c.exitCode, c.state])).toEqual([
+      ['sleep 30', null, 'done'],
+      ['echo ok', 0, 'done'],
+    ]);
+  });
+
+  it('没回到提示符（程序接住了 Ctrl+C、还在等输入）就接着等；结束标记照样来的照常收', async () => {
+    const h = await ready('marker');
+    const run = h.shell.runStart('python3');
+    await h.nextSent();
+    await h.out('python3; printf …\r\n>>> ');
+    await h.shell.input('\x03');
+    await h.out('\r\nKeyboardInterrupt\r\n>>> ');
+    h.clock.advance(AI_TIMING.quietDone * 3);
+    await h.flush();
+    expect(await run).toEqual({ kind: 'started', run: 1 });
+    expect(h.shell.commandRunning).toBe(true);
+    expect(h.shell.busyReason()).toBe('上一条命令仍在运行');
+    // 退出 python：那句 printf 照常执行
+    await h.shell.input('\x04');
+    await h.out(`\r\n${DM(0)}$ `);
+    expect(h.shell.commandRunning).toBe(false);
+    expect(await h.shell.runWait(1, 0)).toMatchObject({ kind: 'done', exitCode: 0 });
+  });
+
+  it('钩子模式不受影响：Ctrl+C 后照常等提示符标记', async () => {
+    const h = await ready('hook');
+    const run = h.shell.run('sleep 30', 60_000);
+    await h.nextSent();
+    h.shell.ownerInput('\x03');
+    await h.out(`sleep 30\r\n${CM}^C\r\n`);
+    h.clock.advance(AI_TIMING.quietDone * 3);
+    expect(h.shell.commandRunning).toBe(true);
+    await h.out(`${PM(130)}$ `);
+    expect(await run).toMatchObject({ kind: 'done', exitCode: 130 });
+  });
+});
+
+describe('第 2、3 档判断忙不忙（评审第 2 条）', () => {
+  it('认提示符：一样的算；只有中间一段（目录、退出码、时间）不同的也算；结尾符号不同、程序的提示符不算', () => {
+    expect(samePrompt('$', '$')).toBe(true);
+    expect(samePrompt('kai@web:/var/log$', 'kai@web:~$')).toBe(true);
+    expect(samePrompt('[kai@web tmp]$', '[kai@web ~]$')).toBe(true);
+    expect(samePrompt('/tmp $', '~ $')).toBe(true);
+    expect(samePrompt('[130] $', '[0] $')).toBe(true);
+    expect(samePrompt('^C$', '$')).toBe(true);
+    expect(samePrompt('mysql>', 'kai@web:~$')).toBe(false);
+    expect(samePrompt('[sudo] password for kai:', 'kai@web:~$')).toBe(false);
+    expect(samePrompt('>>>', '$')).toBe(false);
+    expect(samePrompt('postgres=#', 'root@web:~#')).toBe(false);
+    expect(samePrompt('', '$')).toBe(false);
+    expect(samePrompt('kai@web:~/my dir$', 'kai@web:~$')).toBe(false);
+    expect(looksLikePrompt('bash-4.2$')).toBe(true);
+    expect(looksLikePrompt('root@web:~#')).toBe(true);
+    expect(looksLikePrompt('>')).toBe(false);
+    expect(looksLikePrompt('    ->')).toBe(false);
+    expect(looksLikePrompt('Current password:')).toBe(false);
+    expect(looksLikePrompt('')).toBe(false);
+  });
+
+  it('第 2 档：开着全屏程序、在等密码、开着 mysql、命令没有输出地在跑都算忙；回到提示符（换了目录也一样）不忙', async () => {
+    const h = await ready('marker');
+    // 先跑一条 AI 命令，提示符带目录
+    const first = h.shell.run('true', 60_000);
+    await h.nextSent();
+    await h.out(`true; printf …\r\n${DM(0)}kai@web:~$ `);
+    expect(await first).toMatchObject({ kind: 'done', exitCode: 0 });
+    h.sent.splice(0);
+    const busy = async (reason: string | null) => {
+      await h.flush();
+      // 所有者的按键照常发给服务器，这里不管
+      h.sent.splice(0);
+      expect(h.shell.busyReason()).toBe(reason);
+      if (reason) expect(await h.shell.run('ls', 1000)).toMatchObject({ kind: 'busy', reason });
+      expect(h.sent).toEqual([]);
+    };
+    // vim：备用屏幕
+    h.shell.ownerInput('vim a.txt\r');
+    await h.out('vim a.txt\r\n\x1b[?1049h\x1b[H\x1b[2J~\r\n~\r\n"a.txt" 0L, 0B');
+    await busy('终端中有全屏程序正在运行');
+    h.shell.ownerInput(':q\r');
+    await h.out('\x1b[?1049lkai@web:~$ ');
+    await busy(null);
+    // sudo 在等密码
+    h.shell.ownerInput('sudo ls\r');
+    await h.out('sudo ls\r\n[sudo] password for kai: ');
+    await busy('终端中可能有程序正在运行或等待输入');
+    h.shell.ownerInput('secret\r');
+    await h.out('\r\nfile\r\nkai@web:~$ ');
+    await busy(null);
+    // mysql
+    h.shell.ownerInput('mysql\r');
+    await h.out('mysql\r\nWelcome to the MySQL monitor.\r\n\r\nmysql> ');
+    await busy('终端中可能有程序正在运行或等待输入');
+    h.shell.ownerInput('exit\r');
+    await h.out('exit\r\nBye\r\nkai@web:~$ ');
+    await busy(null);
+    // 没有输出、一直在跑：光标停在空行开头
+    h.shell.ownerInput('sleep 100\r');
+    await h.out('sleep 100\r\n');
+    await busy('终端中可能有程序正在运行或等待输入');
+    h.shell.ownerInput('\x03');
+    await h.out('^C\r\nkai@web:~$ ');
+    await busy(null);
+    // 换了目录：提示符变了也认得
+    h.shell.ownerInput('cd /var/log\r');
+    await h.out('cd /var/log\r\nkai@web:/var/log$ ');
+    await busy(null);
+    const run = h.shell.run('pwd', 60_000);
+    expect(await h.nextSent()).toBe(markerInput('pwd', TOKEN, '?'));
+    await h.out(`pwd; printf …\r\n/var/log\r\n${DM(0)}kai@web:/var/log$ `);
+    expect(await run).toMatchObject({ kind: 'done', exitCode: 0, output: ['/var/log'] });
+  });
+
+  it('第 2 档：结束标记之后提示符接在输出后面（输出没以换行结尾），只把标记之后的当提示符', async () => {
+    const h = await ready('marker');
+    const run = h.shell.run('printf abc', 60_000);
+    await h.nextSent();
+    await h.out(`printf abc; printf …\r\nabc${DM(0)}$ `);
+    expect(await run).toMatchObject({ kind: 'done', output: ['abc'] });
+    h.shell.ownerInput('ls\r');
+    await h.out('ls\r\na.txt\r\n$ ');
+    expect(h.shell.busyReason()).toBeNull();
+  });
+
+  it('第 3 档：还没认出提示符时看像不像（强制改密码、跳板机菜单算忙）；认出来以后和第 2 档一样比', async () => {
+    const t = setup();
+    t.shell.attach((s) => t.sent.push(s));
+    await t.out('Password expired. Change now.\r\nCurrent password: ');
+    t.clock.advance(AI_TIMING.settleQuiet);
+    await t.nextSent();
+    t.clock.advance(AI_TIMING.markerWait);
+    await t.flush();
+    expect(t.shell.mode).toBe('quiet');
+    expect(await t.shell.run('ls', 1000)).toMatchObject({ kind: 'busy', reason: '终端中可能有程序正在运行或等待输入' });
+    expect(t.sent).toEqual([]);
+    await t.out('\r\nLast login: today\r\nkai@web:~$ ');
+    const run = t.shell.run('uptime', 60_000);
+    expect(await t.nextSent()).toBe('uptime\r');
+    await t.out('uptime\r\n 10:00 up 3 days\r\nkai@web:~$ ');
+    t.clock.advance(AI_TIMING.quietDone);
+    expect(await run).toMatchObject({ kind: 'done', output: [' 10:00 up 3 days'] });
+    t.shell.ownerInput('top\r');
+    await t.out('top\r\n\x1b[?1049h\x1b[Htop - 10:00:01');
+    expect(t.shell.busyReason()).toBe('终端中有全屏程序正在运行');
+    t.shell.ownerInput('q');
+    await t.out('\x1b[?1049lkai@web:~$ ');
+    expect(t.shell.busyReason()).toBeNull();
+    t.shell.ownerInput('mysql\r');
+    await t.out('mysql\r\nmysql> ');
+    expect(t.shell.busyReason()).toBe('终端中可能有程序正在运行或等待输入');
+  });
+
+  it('第 1 档开着全屏程序同样算忙', async () => {
+    const h = await ready('hook');
+    h.shell.ownerInput('vim\r');
+    await h.out(`vim\r\n${CM}\x1b[?1049h~`);
+    expect(h.shell.busyReason()).toBe('终端中有全屏程序正在运行');
+  });
+
+  it('搬家带上认出的提示符和“接下来是提示符”', async () => {
+    const h = await ready('marker');
+    const run = h.shell.run('true', 60_000);
+    await h.nextSent();
+    await h.out(`true; printf …\r\n${DM(0)}kai@web:~$ `);
+    await run;
+    await h.move();
+    expect(h.shell.busyReason()).toBeNull();
+    h.shell.ownerInput('cd /tmp\r');
+    await h.out('cd /tmp\r\nkai@web:/tmp$ ');
+    expect(h.shell.busyReason()).toBeNull();
+    await h.move();
+    h.shell.ownerInput('mysql\r');
+    await h.out('mysql\r\nmysql> ');
+    expect(h.shell.busyReason()).toBe('终端中可能有程序正在运行或等待输入');
+  });
+
+  it('搬家带上“按过 Ctrl+C”：到新窗口里回到提示符照样算结束', async () => {
+    const h = await ready('marker');
+    const run = runAcross(h, 'sleep 30', 60_000);
+    await h.nextSent();
+    await h.out('sleep 30; printf …\r\n');
+    h.shell.ownerInput('\x03');
+    await h.move();
+    await h.out('^C\r\n$ ');
+    h.clock.advance(AI_TIMING.quietDone);
+    expect(await run).toMatchObject({ kind: 'done', exitCode: null, output: ['^C'] });
+  });
+});
+
+describe('调用作废（评审第 1 条，状态机这一层）', () => {
+  it('发命令、送按键之前已作废：不往终端里写，抛 AiCancelled', async () => {
+    const h = await ready('hook');
+    const ctl = new AbortController();
+    ctl.abort();
+    await expect(h.shell.runStart('rm -rf /tmp/x', undefined, ctl.signal)).rejects.toBeInstanceOf(AiCancelled);
+    await expect(h.shell.run('rm -rf /tmp/x', 1000, undefined, ctl.signal)).rejects.toBeInstanceOf(AiCancelled);
+    await expect(h.shell.input('y\r', ctl.signal)).rejects.toBeInstanceOf(AiCancelled);
+    expect(h.sent).toEqual([]);
+    expect(await h.shell.listCommands()).toEqual([]);
+  });
+
+  it('等钩子装好的时候作废：装好以后也不写', async () => {
+    const t = setup();
+    t.shell.attach((s) => t.sent.push(s));
+    await t.out('$ ');
+    t.clock.advance(AI_TIMING.settleQuiet);
+    expect(await t.nextSent()).toBe(probeLine(TOKEN));
+    const ctl = new AbortController();
+    let sent = false;
+    const run = caught(t.shell.run('reboot', 1000, () => (sent = true), ctl.signal));
+    const input = caught(t.shell.input('y', ctl.signal));
+    ctl.abort();
+    await t.out(`\x1b]7797;${TOKEN};S;/bin/bash\x07`);
+    expect(await t.nextSent()).toBe(installLine(TOKEN));
+    await t.out(`\x1b]7797;${TOKEN};P;0\x07$ `);
+    expect(await run).toBeInstanceOf(AiCancelled);
+    expect(await input).toBeInstanceOf(AiCancelled);
+    expect(sent).toBe(false);
+    expect(t.sent).toEqual([]);
+  });
+
+  it('命令已经发出去以后作废：不再等结果，命令照常跑完', async () => {
+    const h = await ready('hook');
+    const ctl = new AbortController();
+    const run = h.shell.run('sleep 5', 60_000, undefined, ctl.signal);
+    expect(await h.nextSent()).toBe('sleep 5\r');
+    ctl.abort();
+    await expect(run).rejects.toBeInstanceOf(AiCancelled);
+    expect(h.shell.commandRunning).toBe(true);
+    await h.out(`sleep 5\r\n${CM}${PM(0)}$ `);
+    expect(h.shell.commandRunning).toBe(false);
   });
 });

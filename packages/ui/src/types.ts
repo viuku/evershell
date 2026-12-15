@@ -878,8 +878,11 @@ export interface AiChannelPlatform {
    * 重复开、重复关都算成功
    */
   setEnabled(enabled: boolean): Promise<void>;
-  /** 收请求，handler 的返回值就是答复；同一时刻可能有好几个请求在等。返回取消函数。只有主窗口挂 */
-  onRequest(handler: (request: AiRequest) => Promise<AiReply>): () => void;
+  /**
+   * 收请求，handler 的返回值就是答复；同一时刻可能有好几个请求在等。返回取消函数。只有主窗口挂。
+   * signal 中止表示这次调用作废（AI 取消了调用、超时或退出了，答复已经没人收）：没写进终端的不再写，开着的确认框关掉
+   */
+  onRequest(handler: (request: AiRequest, signal: AbortSignal) => Promise<AiReply>): () => void;
   /** 「接入提示词」里要写的可执行文件完整路径 */
   helperPath(): Promise<string>;
   /** 要所有者确认时把主窗口带到前面 */
