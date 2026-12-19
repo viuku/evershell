@@ -85,7 +85,7 @@ const rdpPack = (): RdpPack => ({
   options: { ...options, proto: 'rdp', auth: { type: 'password', password: 'pw' } },
   rdp: {
     facts: { fingerprint: 'SHA256:x', subject: 'CN=win', notAfter: null, tlsVersion: 'TLS 1.3', nla: true, width: 1280, height: 800 },
-    tab: { width: 1280, height: 800, fingerprint: 'SHA256:x', tlsVersion: 'TLS 1.3', nla: true, reconnect: null, clipboardShared: true, display: 'fit' },
+    tab: { width: 1280, height: 800, fingerprint: 'SHA256:x', tlsVersion: 'TLS 1.3', nla: true, reconnect: null, clipboardShared: true, display: 'fit', scale: 100, quality: 'smooth', resolution: { size: 'fixed', width: 1920, height: 1080 } },
     pointer: { kind: 'default' },
     toolbar: null,
     trustOnce: '',
@@ -167,6 +167,7 @@ describe('能不能移动', () => {
     expect(MOVE_BLOCK_TEXT).toEqual({
       transfer: '文件传输完成后才能移动该会话',
       connecting: '连接建立后才能移动该会话',
+      stream: '高性能模式下无法移动该会话，请先切换到标准模式',
     });
   });
 });

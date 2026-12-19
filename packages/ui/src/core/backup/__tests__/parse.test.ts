@@ -67,3 +67,30 @@ describe('备份数据的上限', () => {
     expect(parse(hosts([{ ...server('srv_a'), forwards }])).hosts!.servers[0]!.forwards).toHaveLength(MAX_FORWARDS);
   });
 });
+
+describe('远程桌面设置和高性能模式的凭据（2026-12-18 加）', () => {
+  it('远程桌面连接的设置跟着备份走，逐项检查；以前的备份没有时用默认值；旧做法的设置（access）丢掉', async () => {
+    const { DEFAULT_RDP, DEFAULT_STREAM } = await import('../../hosts-store');
+    // 2026-12-19 以前的备份：高性能设置里带着旧做法的「允许访问」
+    const stream = { auto: true, bitrate: 'custom', bitrateMbps: 999, fps: 'custom', customFps: 100, lockOnDisconnect: true, access: 'any', later: 1 };
+    const d = parse(hosts([server('srv_a', { proto: 'rdp', rdp: { ...DEFAULT_RDP, domain: 'CORP', stream } as never }), server('srv_b', { proto: 'rdp' })]));
+    const [a, b] = d.hosts!.servers;
+    // 以前存的高性能设置没有分辨率：与远程显示器相同（C14）
+    expect(a!.rdp).toEqual({
+      ...DEFAULT_RDP,
+      domain: 'CORP',
+      stream: { ...DEFAULT_STREAM, auto: true, bitrate: 'custom', bitrateMbps: 150, fps: 'custom', customFps: 100, lockOnDisconnect: true, resolution: 'display' },
+    });
+    expect(a!.rdp!.stream).not.toHaveProperty('access');
+    expect(b!.rdp).toEqual(DEFAULT_RDP);
+    // SSH 连接没有这一项
+    expect(parse(hosts([server('srv_c')])).hosts!.servers[0]).not.toHaveProperty('rdp');
+  });
+
+  it('保险箱条目认 .stream', async () => {
+    const { isSecretEntryId, splitSecretId } = await import('../parse');
+    expect(isSecretEntryId('srv_a.stream')).toBe(true);
+    expect(splitSecretId('srv_a.stream')).toEqual({ owner: 'srv_a', kind: 'stream' });
+    expect(isSecretEntryId('srv_a.streams')).toBe(false);
+  });
+});

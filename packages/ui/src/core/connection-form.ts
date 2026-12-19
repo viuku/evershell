@@ -6,12 +6,19 @@ import {
   DEFAULT_RDP,
   DEFAULT_RDP_PORT,
   normalizeRdp,
+  STREAM_FPS_MAX,
+  STREAM_FPS_MIN,
+  STREAM_MBPS_MAX,
+  STREAM_MBPS_MIN,
+  withRdpDefaults,
   updateServer,
   type AdvancedOptions,
   type AuthMethod,
   type ForwardRule,
   type Protocol,
   type RdpOptions,
+  type RdpSize,
+  type StreamResolution,
   type ServerInput,
   type ServerRecord,
 } from './hosts-store';
@@ -124,10 +131,20 @@ export function rdpFormFor(target: ConnectionTarget): RdpForm {
   };
 }
 
-export function validateRdpForm(f: RdpForm): string | null {
-  if (!f.host.trim()) return '请填写主机';
-  if (parsePort(f.port) === null) return PORT_ERROR;
-  if (!f.user.trim()) return '请填写用户名';
+/** 校验远程桌面弹窗；不对时返回原因和要切到的页（高性能页的数字在那一页，其余在「常规」页） */
+export function validateRdpForm(f: RdpForm): { page: 'general' | 'stream'; message: string } | null {
+  const general = (message: string) => ({ page: 'general' as const, message });
+  if (!f.host.trim()) return general('请填写主机');
+  if (parsePort(f.port) === null) return general(PORT_ERROR);
+  if (!f.user.trim()) return general('请填写用户名');
+  const s = f.rdp.stream;
+  const intIn = (v: number, min: number, max: number) => Number.isInteger(v) && v >= min && v <= max;
+  if (s.bitrate === 'custom' && !intIn(s.bitrateMbps, STREAM_MBPS_MIN, STREAM_MBPS_MAX)) {
+    return { page: 'stream', message: `自定义码率应为 ${STREAM_MBPS_MIN}～${STREAM_MBPS_MAX} 之间的整数` };
+  }
+  if (s.fps === 'custom' && !intIn(s.customFps, STREAM_FPS_MIN, STREAM_FPS_MAX)) {
+    return { page: 'stream', message: `自定义帧率应为 ${STREAM_FPS_MIN}～${STREAM_FPS_MAX} 之间的整数` };
+  }
   return null;
 }
 
@@ -149,7 +166,12 @@ export function rdpServerInput(f: RdpForm, editing: ServerRecord | null): Server
     keyLabel: null,
     advanced: editing?.advanced ?? { ...DEFAULT_ADVANCED },
     forwards: editing?.forwards ?? [],
-    rdp: { ...(editing?.rdp ?? {}), ...normalizeRdp({ ...f.rdp, domain: f.rdp.domain.trim() }) },
+    rdp: withRdpDefaults({
+      ...(editing?.rdp ?? {}),
+      ...f.rdp,
+      domain: f.rdp.domain.trim(),
+      stream: { ...(editing?.rdp?.stream ?? {}), ...f.rdp.stream },
+    }),
   };
 }
 
@@ -198,6 +220,33 @@ export function rdpSizeOptions(current: { width: number; height: number }): { wi
   const list = known ? [...RDP_FIXED_SIZES] : [...RDP_FIXED_SIZES, { width: current.width, height: current.height }];
   return list.sort((a, b) => a.width * a.height - b.width * b.height || a.width - b.width);
 }
+
+/** 下拉框 option 的值：1920x1080 */
+export function rdpSizeKey(s: { width: number; height: number }): string {
+  return `${s.width}x${s.height}`;
+}
+
+/** rdpSizeKey 的反过来；不是这个格式时为 null */
+export function parseRdpSizeKey(key: string): { width: number; height: number } | null {
+  const m = /^(\d+)x(\d+)$/.exec(key);
+  return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
+}
+
+/**
+ * 远程桌面分辨率的三项，工具栏「画面」菜单和连接设置「显示与设备」页共用名字（所有者 2026-12-18 定，设计稿「7 在工具栏里改分辨率」）。
+ * menuDesc 是菜单里的说明（选了立即生效），formDesc 是连接设置里的说明（下次连接时生效）
+ */
+export const RDP_SIZE_CHOICES: readonly { size: RdpSize; label: string; menuDesc: string | null; formDesc: string | null }[] = [
+  { size: 'fixed', label: '固定', menuDesc: null, formDesc: null },
+  { size: 'window', label: '按窗口大小', menuDesc: '按当前窗口大小设置一次，之后保持不变', formDesc: '连接时按窗口大小确定分辨率，之后保持不变' },
+  { size: 'follow', label: '跟随窗口大小', menuDesc: '调整窗口大小时，分辨率随之更改', formDesc: '调整窗口大小时，分辨率随之更改' },
+];
+
+/** 高性能模式分辨率的两项，「画面」菜单和连接设置「高性能」页共用 */
+export const STREAM_RESOLUTION_LABELS: Record<StreamResolution, string> = {
+  fixed: '固定',
+  display: '与远程显示器相同',
+};
 
 /** 分辨率的写法：1920 × 1080 */
 export function rdpSizeLabel(s: { width: number; height: number }): string {

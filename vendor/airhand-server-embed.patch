@@ -1,0 +1,566 @@
+diff -ruN a/airhand-server/Cargo.toml b/airhand-server/Cargo.toml
+--- a/airhand-server/Cargo.toml	2026-12-18 22:57:05
++++ b/airhand-server/Cargo.toml	2026-12-18 22:57:05
+@@ -1,29 +1,43 @@
+ [package]
+ name = "airhand-server"
+ description = "Airhand signaling and relay server (QUIC)"
+-version.workspace = true
+-edition.workspace = true
+-license.workspace = true
++# EverShell：上游从它的工作区继承这三项，这里不在任何工作区里，写成上游工作区里的值（见 vendor/README.md）
++version = "0.5.1"
++edition = "2024"
++license = "MIT"
+ 
++# EverShell：加了库入口（src/lib.rs），内嵌中继（crates/hp-relay）用；独立的服务器程序要打开 standalone
++[[bin]]
++name = "airhand-server"
++path = "src/main.rs"
++required-features = ["standalone"]
++
++[features]
++default = []
++# 固定控制码的绑定表落盘（SQLite）。不开时 Config::db 只能是 None（内存表）
++sqlite = ["dep:rusqlite"]
++# 独立的服务器程序（src/main.rs）：数据库和日志输出
++standalone = ["sqlite", "dep:tracing-subscriber"]
++
+ [dependencies]
+-airhand-proto = { path = "../crates/airhand-proto" }
++airhand-proto = { path = "../airhand-proto" }
+ # 只用它的 wire 模块（从流里读写长度前缀帧：协议库只做编解码，不碰 IO）。关掉默认的 client：
+ # 服务器不用把 Noise、SPAKE2 这些客户端才用的库编译进去（Docker 构建的 `cargo build -p airhand-server` 也是）
+-airhand-link = { path = "../crates/airhand-link", default-features = false }
++airhand-link = { path = "../airhand-link", default-features = false }
+ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+ rcgen = "0.14"
+ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
+ tracing = "0.1"
+-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
++tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+ anyhow = "1"
+ bytes = "1"
+ rand = "0.9"
+ sha2 = "0.10"
+ # 固定控制码的绑定表（见 src/codes.rs）。bundled：静态编译 SQLite，不依赖系统库（镜像是 distroless）
+-rusqlite = { version = "0.40", features = ["bundled"] }
++rusqlite = { version = "0.40", features = ["bundled"], optional = true }
+ 
+ [dev-dependencies]
+ # 测试用真实的客户端链路（QUIC + 握手）连进程内的服务器。只在编译测试时打开 client（和模拟直连断掉的 test-hooks），
+ # 不影响服务器本身的构建（resolver 2 起 dev-dependencies 的 feature 不带进正常构建）
+-airhand-link = { path = "../crates/airhand-link", features = ["test-hooks"] }
++airhand-link = { path = "../airhand-link", features = ["test-hooks"] }
+diff -ruN a/airhand-server/src/broker/mod.rs b/airhand-server/src/broker/mod.rs
+--- a/airhand-server/src/broker/mod.rs	2026-12-18 22:57:05
++++ b/airhand-server/src/broker/mod.rs	2026-12-18 22:57:05
+@@ -60,7 +60,7 @@
+ 
+ use airhand_link::wire::{read_frame, write_msg};
+ use airhand_proto::framing;
+-use airhand_proto::signal::{ClientHello, ServerHello, ServerMsg};
++use airhand_proto::signal::{ClientHello, ClientMsg, ServerHello, ServerMsg};
+ use airhand_proto::{MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
+ use anyhow::{Context, Result, bail};
+ use quinn::{SendStream, VarInt};
+@@ -124,6 +124,32 @@
+     pub const DEFAULT_FILE_LIMIT: u64 = 50 << 20;
+ }
+ 
++/// EverShell 加的：内嵌时的设置（内嵌中继，见 crates/hp-relay 和 vendor/README.md）。
++/// [`Broker::new`] 用默认值，行为和上游完全一样
++pub struct Embed {
++    /// 给控制码密钥签名的服务器密钥。`None`：照上游（随数据库保存；没有数据库时每次启动随机生成）。
++    /// 内嵌时由调用方保存、每次启动带上：重启之后还认得以前签发的密钥（固定控制码靠它）
++    pub server_key: Option<[u8; 32]>,
++    /// 同一个来源 10 分钟内猜错控制码这么多次之后，不带重连凭证的连接请求一律回答 `RateLimited`
++    /// （上游是 `FAIL_LIMIT`，20 次）
++    pub fail_limit: usize,
++    /// 被控端发来的每条信令先过它：返回 `false` 时拒绝（不处理这条消息、断开这条连接）。`None`：都放行
++    pub host_filter: Option<Box<HostFilter>>,
++}
++
++/// [`Embed::host_filter`]：中继、被控端的来源地址（IPv4 映射的 IPv6 地址已经写成 IPv4）、它发来的消息
++pub type HostFilter = dyn Fn(&Broker, SocketAddr, &ClientMsg) -> bool + Send + Sync;
++
++impl Default for Embed {
++    fn default() -> Self {
++        Self {
++            server_key: None,
++            fail_limit: limits::FAIL_LIMIT,
++            host_filter: None,
++        }
++    }
++}
++
+ /// Bounded signaling output. A non-reading peer is disconnected on overflow,
+ /// rather than retaining arbitrarily many replies or silently losing grants.
+ #[derive(Clone)]
+@@ -143,6 +169,8 @@
+ 
+ pub struct Broker {
+     cfg: Config,
++    /// EverShell 加的（见 [`Embed`]）
++    embed: Embed,
+     /// 给控制码密钥签名的服务器密钥（随数据库保存，见 [`Bindings::server_key`]）
+     key: [u8; 32],
+     // 锁的先后见模块说明的"锁"（按字段的顺序排）
+@@ -194,10 +222,17 @@
+ 
+ impl Broker {
+     pub fn new(cfg: Config) -> Result<Arc<Self>> {
++        Self::with_embed(cfg, Embed::default())
++    }
++
++    /// EverShell 加的：同 [`Broker::new`]，另带内嵌时的设置（[`Embed`]）
++    pub fn with_embed(cfg: Config, embed: Embed) -> Result<Arc<Self>> {
+         let bindings = Bindings::open(cfg.db.as_deref())?;
++        let key = embed.server_key.unwrap_or_else(|| bindings.server_key());
+         Ok(Arc::new(Self {
+             cfg,
+-            key: bindings.server_key(),
++            embed,
++            key,
+             hosts: Ranked::default_with(Rank::Hosts),
+             reserved: Ranked::default_with(Rank::Reserved),
+             sessions: Ranked::default_with(Rank::Sessions),
+@@ -285,6 +320,14 @@
+                 return;
+             }
+         };
++        self.handle_connection(conn).await;
++    }
++
++    /// EverShell 加的：握手已经完成的连接（内嵌中继自己完成握手、按协商出的 ALPN 分流，见 crates/hp-relay）。
++    /// 后面和 [`Broker::handle_incoming`] 一样
++    pub async fn handle_connection(self: Arc<Self>, conn: quinn::Connection) {
++        let remote = conn.remote_address();
++        let peer = SocketAddr::new(remote.ip().to_canonical(), remote.port());
+         // 握手完成之后才算（地址已经验证过，伪造源地址占不了别人的名额）
+         let Some(_slot) = self.admit(limiter_key(peer.ip())) else {
+             info!(%peer, "too many connections from this network, refusing");
+diff -ruN a/airhand-server/src/broker/registry.rs b/airhand-server/src/broker/registry.rs
+--- a/airhand-server/src/broker/registry.rs	2026-12-18 22:57:05
++++ b/airhand-server/src/broker/registry.rs	2026-12-18 22:57:05
+@@ -20,7 +20,7 @@
+ use rand::Rng;
+ use tracing::{debug, info, warn};
+ 
+-use super::limits::{FAIL_LIMIT, SlotGuard, limiter_key, registration_key};
++use super::limits::{SlotGuard, limiter_key, registration_key};
+ use super::relay::Session;
+ use super::tokens::{Secrets, ct_eq};
+ use super::{Broker, SignalTx, close};
+@@ -177,6 +177,15 @@
+         let peer = host.peer;
+         let conn_id = host.conn_id;
+         while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
++            // EverShell：内嵌时只认本机的那一个被控端（见 super::Embed::host_filter）
++            if let Some(filter) = &self.embed.host_filter
++                && !filter(self, peer, &msg)
++            {
++                info!(%peer, conn_id, "host message refused by the embedding filter");
++                host.conn
++                    .close(VarInt::from_u32(close::REGISTER_REFUSED), b"refused");
++                return Ok(());
++            }
+             match (msg, *code) {
+                 (
+                     ClientMsg::Register {
+@@ -558,7 +567,7 @@
+             }
+             None => {
+                 // 先检查限速再查控制码：被限速时不透露控制码是否存在
+-                if self.failure_count(ctrl.ip) >= FAIL_LIMIT {
++                if self.failure_count(ctrl.ip) >= self.embed.fail_limit {
+                     return Err(Denied::Limited);
+                 }
+                 // 还没准备好的被控端（正在注册、正在断开）和不存在的控制码答得一样
+diff -ruN a/airhand-server/src/broker/tokens.rs b/airhand-server/src/broker/tokens.rs
+--- a/airhand-server/src/broker/tokens.rs	2026-12-18 22:57:05
++++ b/airhand-server/src/broker/tokens.rs	2026-12-18 22:57:05
+@@ -112,6 +112,15 @@
+         s
+     }
+ 
++    /// EverShell 加的：同 [`Broker::issue_secret`]，但随机数由调用方给。内嵌中继用固定的随机数，
++    /// 同一把服务器密钥、同一个控制码总是得到同一个密钥（同机的被控端拿它登记，见 crates/hp-relay）
++    pub fn issue_secret_with_nonce(&self, code: u32, nonce: [u8; 8]) -> [u8; 16] {
++        let mut s = [0u8; 16];
++        s[..8].copy_from_slice(&nonce);
++        s[8..].copy_from_slice(&secret_mac(&self.key, code, &nonce));
++        s
++    }
++
+     /// `secret` 是不是本服务器为 `code` 签发的（服务器重启之后也认得）
+     pub(super) fn issued_here(&self, code: u32, secret: &[u8; 16]) -> bool {
+         ct_eq(&secret[8..], &secret_mac(&self.key, code, &secret[..8]))
+diff -ruN a/airhand-server/src/codes.rs b/airhand-server/src/codes.rs
+--- a/airhand-server/src/codes.rs	2026-12-18 22:57:05
++++ b/airhand-server/src/codes.rs	2026-12-18 22:57:05
+@@ -14,6 +14,7 @@
+ //! （控制码和作废的时间）：谁的密钥都不认，[`RETIRED_HOLD`] 之内也不分给别人；之后可以分给新的被控端（作废的记录随之去掉），
+ //! 没分出去的旧密钥照样不认，[`BINDING_TTL`] 之后清理。同一个控制码不会既绑定着、又作废了。
+ use anyhow::{Context, Result, bail};
++#[cfg(feature = "sqlite")]
+ use rusqlite::{Connection, OptionalExtension, params};
+ use sha2::{Digest, Sha256};
+ use std::collections::HashMap;
+@@ -21,11 +22,13 @@
+ use std::sync::{Arc, Condvar, Mutex};
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ use tokio::sync::watch;
++#[cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
+ use tracing::{info, warn};
+ 
+ pub const BINDING_TTL: Duration = Duration::from_secs(180 * 24 * 3600);
+ /// 作废了的控制码（[`Bindings::retire`]）多久之内不分给别人
+ pub const RETIRED_HOLD: Duration = Duration::from_secs(7 * 24 * 3600);
++#[cfg(feature = "sqlite")]
+ const SCHEMA_VERSION: i64 = 3;
+ 
+ /// 绑定（`fixed_codes` 表的一行）：控制码绑定给了持有某个密钥的被控端
+@@ -40,6 +43,7 @@
+ 
+ /// 一个控制码在数据库里的样子（写入队列按控制码合并，只写最新的）
+ #[derive(Clone)]
++#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+ enum Row {
+     /// 绑定着（`fixed_codes` 表）
+     Bound(Binding),
+@@ -61,6 +65,7 @@
+ }
+ 
+ #[derive(Default)]
++#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+ struct Writes {
+     /// `None`：两张表里都没有这个控制码了
+     dirty: HashMap<u32, Option<Row>>,
+@@ -118,6 +123,7 @@
+     h.finalize().to_vec()
+ }
+ 
++#[cfg(feature = "sqlite")]
+ fn open(path: &Path) -> Result<Connection> {
+     if let Some(dir) = path.parent() {
+         std::fs::create_dir_all(dir)?;
+@@ -159,6 +165,7 @@
+ /// 绑定着的控制码，作废了的控制码和作废的时间
+ type Loaded = (HashMap<u32, Binding>, HashMap<u32, i64>);
+ 
++#[cfg(feature = "sqlite")]
+ fn load(db: &Connection) -> Result<Loaded> {
+     let mut stmt = db.prepare("SELECT code, secret_hash, prev_hash, last_seen FROM fixed_codes")?;
+     let bound = stmt
+@@ -181,6 +188,7 @@
+ }
+ 
+ /// 服务器自己的密钥：第一次启动时生成，之后一直用同一个
++#[cfg(feature = "sqlite")]
+ fn load_key(db: &Connection) -> Result<[u8; 32]> {
+     let saved: Option<Vec<u8>> = db
+         .query_row("SELECT value FROM meta WHERE key = 'server_key'", [], |r| {
+@@ -198,6 +206,7 @@
+     Ok(key)
+ }
+ 
++#[cfg(feature = "sqlite")]
+ fn writer(mut db: Connection, store: Arc<Store>) {
+     loop {
+         let (batch, upto) = {
+@@ -270,6 +279,36 @@
+     }
+ }
+ 
++/// EverShell：不开 `sqlite` 时（内嵌中继，见 vendor/README.md）没有数据库，这几个函数和上面的同名，
++/// 只是打开数据库一律失败：`Bindings::open` 只能用内存模式（`None`）
++#[cfg(not(feature = "sqlite"))]
++mod no_sqlite {
++    use super::*;
++
++    pub(super) struct Connection;
++
++    pub(super) fn open(path: &Path) -> Result<Connection> {
++        bail!(
++            "built without the sqlite feature, can't open {}",
++            path.display()
++        )
++    }
++
++    pub(super) fn load(_: &Connection) -> Result<Loaded> {
++        unreachable!("open always fails")
++    }
++
++    pub(super) fn load_key(_: &Connection) -> Result<[u8; 32]> {
++        unreachable!("open always fails")
++    }
++
++    pub(super) fn writer(_: Connection, _: Arc<Store>) {
++        unreachable!("open always fails")
++    }
++}
++#[cfg(not(feature = "sqlite"))]
++use no_sqlite::{load, load_key, open, writer};
++
+ impl Bindings {
+     /// `None` 显式选择内存模式；配置了数据库时，任何初始化错误都必须阻止启动。
+     /// 否则空绑定表会把已有控制码重新分配，新的服务器密钥也会使旧凭证失效。
+@@ -469,7 +508,8 @@
+     }
+ }
+ 
+-#[cfg(test)]
++// EverShell：这些测试都要数据库，不开 sqlite 时不编
++#[cfg(all(test, feature = "sqlite"))]
+ mod tests {
+     use super::*;
+     use std::time::Instant;
+diff -ruN a/airhand-server/src/lib.rs b/airhand-server/src/lib.rs
+--- a/airhand-server/src/lib.rs	1970-01-01 08:00:00
++++ b/airhand-server/src/lib.rs	2026-12-18 22:57:05
+@@ -0,0 +1,27 @@
++//! EverShell 加的库入口：把中转服务器当库用（内嵌中继，见 crates/hp-relay 和 vendor/README.md）。
++//! 模块原样来自上游的 `main.rs`；`transport_config`、`server_config`、`bind_relay` 挪到了 [`quic`]，
++//! `format_size` 挪到了这里（broker 和服务器程序都用）。
++
++pub mod broker;
++mod codes;
++pub mod quic;
++pub mod tls;
++
++pub use quic::{bind_relay, server_config, server_config_with_alpn, transport_config};
++
++/// 日志里的大小（二进制单位，一位小数）
++pub fn format_size(n: u64) -> String {
++    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
++    let mut v = n as f64;
++    let mut unit = 0;
++    while v >= 1024.0 && unit < UNITS.len() - 1 {
++        v /= 1024.0;
++        unit += 1;
++    }
++    if unit == 0 {
++        format!("{n} B")
++    } else {
++        format!("{v:.1} {}", UNITS[unit])
++    }
++}
++
+diff -ruN a/airhand-server/src/main.rs b/airhand-server/src/main.rs
+--- a/airhand-server/src/main.rs	2026-12-18 22:57:05
++++ b/airhand-server/src/main.rs	2026-12-18 22:57:05
+@@ -17,20 +17,14 @@
+ //!   `0`：中转不传文件，只能走直连；`unlimited`：不限）。直连通着时不受它限制（见 `airhand_proto::files`）
+ //! * `RUST_LOG`              日志级别，默认 `info`
+ 
+-mod broker;
+-mod codes;
+-mod tls;
++// EverShell：模块挪进了库入口（lib.rs），这里从库里取
++use airhand_server::{bind_relay, broker, format_size, server_config, tls};
+ 
+-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+ use std::path::PathBuf;
+-use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use airhand_proto::ALPN;
+ use anyhow::{Context, Result};
+-use quinn::crypto::rustls::QuicServerConfig;
+-use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
+-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
++use quinn::{Endpoint, EndpointConfig, VarInt};
+ use tracing::info;
+ 
+ fn env_or(key: &str, default: &str) -> String {
+@@ -60,68 +54,6 @@
+         .unwrap_or(default)
+ }
+ 
+-/// 针对实时画面优化的传输参数（客户端见 `crates/airhand-link/src/net.rs`）。
+-///
+-/// QUIC 的空闲超时取两端中较短的一个：客户端设置的更短（10 秒，2 秒保活），掉线检测以客户端为准；
+-/// 这里的值兜底那些不发保活的连接。
+-pub fn transport_config() -> TransportConfig {
+-    let mut t = TransportConfig::default();
+-    // 双向流只有信令流；会话的通道是单向流，控制和大块通道每端各一条，
+-    // 画面每帧一条（每个会话每端同时开着的不超过 MAX_FRAME_STREAMS 条）
+-    t.max_concurrent_bidi_streams(VarInt::from_u32(1));
+-    t.max_concurrent_uni_streams(VarInt::from_u32(1024));
+-    t.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
+-    t.keep_alive_interval(Some(Duration::from_secs(4)));
+-    // 服务器只转发：收到就转出去，窗口只要盖住一段链路的带宽时延积（100 Mbps × 300 ms ≈ 3.75 MB）。
+-    // 窗口就是服务器肯替一条连接缓存多少：不读数据的一方（或者故意这样做的攻击者）最多让服务器缓存
+-    // 接收 16 MiB + 发送 16 MiB，而不是几百 MiB。在途的画面由应用层 ACK 控制，不靠这里的窗口：
+-    // 每个会话最多 码率 × (RTT + 50 ms)、不超过 4 MiB（airhand_link::flow），画面占不满发送窗口，
+-    // 同一连接上的 Bye 还写得进去
+-    t.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+-    t.receive_window(VarInt::from_u32(16 * 1024 * 1024));
+-    t.send_window(16 * 1024 * 1024);
+-    // 多会话共享一条连接。限制声音及控制数据报的缓存，满时优先发新包。
+-    t.datagram_receive_buffer_size(Some(256 * 1024));
+-    t.datagram_send_buffer_size(256 * 1024);
+-    // BBR：在有随机丢包的网络（Wi-Fi/跨境）上比 Cubic 更能维持吞吐，且排队延迟更低
+-    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+-    t
+-}
+-
+-pub fn server_config(
+-    chain: Vec<CertificateDer<'static>>,
+-    key: PrivateKeyDer<'static>,
+-) -> Result<ServerConfig> {
+-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+-        .with_protocol_versions(&[&rustls::version::TLS13])?
+-        .with_no_client_auth()
+-        .with_single_cert(chain, key)
+-        .context("the certificate and private key don't match")?;
+-    tls.alpn_protocols = vec![ALPN.to_vec()];
+-    tls.max_early_data_size = 0;
+-
+-    let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+-    cfg.transport_config(Arc::new(transport_config()));
+-    Ok(cfg)
+-}
+-
+-/// 两个地址族共用一个 QUIC 端点和一份控制码登记。显式指定的地址绝不改绑到别处。
+-fn bind_relay(configured: &str, default_port: u16) -> Result<UdpSocket> {
+-    use airhand_link::udp::bind;
+-    if !configured.is_empty() {
+-        let addr: SocketAddr = configured.parse().context("invalid AIRHAND_LISTEN")?;
+-        return bind(addr, addr.is_ipv6() && addr.ip().is_unspecified())
+-            .with_context(|| format!("can't listen on {addr}"));
+-    }
+-    bind((Ipv6Addr::UNSPECIFIED, default_port).into(), true)
+-        .or_else(|e| {
+-            tracing::warn!("dual-stack UDP is unavailable ({e}), trying IPv4");
+-            bind((Ipv4Addr::UNSPECIFIED, default_port).into(), false)
+-        })
+-        .with_context(|| format!("can't listen on UDP port {default_port}"))
+-}
+-
+ #[tokio::main]
+ async fn main() -> Result<()> {
+     tracing_subscriber::fmt()
+@@ -276,22 +208,6 @@
+     Ok(Some(n))
+ }
+ 
+-/// 日志里的大小（二进制单位，一位小数）
+-fn format_size(n: u64) -> String {
+-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+-    let mut v = n as f64;
+-    let mut unit = 0;
+-    while v >= 1024.0 && unit < UNITS.len() - 1 {
+-        v /= 1024.0;
+-        unit += 1;
+-    }
+-    if unit == 0 {
+-        format!("{n} B")
+-    } else {
+-        format!("{v:.1} {}", UNITS[unit])
+-    }
+-}
+-
+ async fn shutdown_signal() {
+     #[cfg(unix)]
+     {
+@@ -311,6 +227,8 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    // EverShell：bind_relay 挪进了库，main.rs 不再引入它
++    use std::net::Ipv4Addr;
+ 
+     #[test]
+     fn explicit_relay_bindings_are_respected() {
+diff -ruN a/airhand-server/src/quic.rs b/airhand-server/src/quic.rs
+--- a/airhand-server/src/quic.rs	1970-01-01 08:00:00
++++ b/airhand-server/src/quic.rs	2026-12-18 22:57:05
+@@ -0,0 +1,84 @@
++//! EverShell：从 `main.rs` 原样挪过来的 QUIC 参数和监听（[`transport_config`]、[`server_config`]、[`bind_relay`]），
++//! 库入口（`lib.rs`）和服务器程序共用；另加了 [`server_config_with_alpn`]。见 vendor/README.md。
++
++use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
++use std::sync::Arc;
++use std::time::Duration;
++
++use airhand_proto::ALPN;
++use anyhow::{Context, Result};
++use quinn::crypto::rustls::QuicServerConfig;
++use quinn::{ServerConfig, TransportConfig, VarInt};
++use rustls::pki_types::{CertificateDer, PrivateKeyDer};
++
++/// 针对实时画面优化的传输参数（客户端见 `crates/airhand-link/src/net.rs`）。
++///
++/// QUIC 的空闲超时取两端中较短的一个：客户端设置的更短（10 秒，2 秒保活），掉线检测以客户端为准；
++/// 这里的值兜底那些不发保活的连接。
++pub fn transport_config() -> TransportConfig {
++    let mut t = TransportConfig::default();
++    // 双向流只有信令流；会话的通道是单向流，控制和大块通道每端各一条，
++    // 画面每帧一条（每个会话每端同时开着的不超过 MAX_FRAME_STREAMS 条）
++    t.max_concurrent_bidi_streams(VarInt::from_u32(1));
++    t.max_concurrent_uni_streams(VarInt::from_u32(1024));
++    t.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
++    t.keep_alive_interval(Some(Duration::from_secs(4)));
++    // 服务器只转发：收到就转出去，窗口只要盖住一段链路的带宽时延积（100 Mbps × 300 ms ≈ 3.75 MB）。
++    // 窗口就是服务器肯替一条连接缓存多少：不读数据的一方（或者故意这样做的攻击者）最多让服务器缓存
++    // 接收 16 MiB + 发送 16 MiB，而不是几百 MiB。在途的画面由应用层 ACK 控制，不靠这里的窗口：
++    // 每个会话最多 码率 × (RTT + 50 ms)、不超过 4 MiB（airhand_link::flow），画面占不满发送窗口，
++    // 同一连接上的 Bye 还写得进去
++    t.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
++    t.receive_window(VarInt::from_u32(16 * 1024 * 1024));
++    t.send_window(16 * 1024 * 1024);
++    // 多会话共享一条连接。限制声音及控制数据报的缓存，满时优先发新包。
++    t.datagram_receive_buffer_size(Some(256 * 1024));
++    t.datagram_send_buffer_size(256 * 1024);
++    // BBR：在有随机丢包的网络（Wi-Fi/跨境）上比 Cubic 更能维持吞吐，且排队延迟更低
++    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
++    t
++}
++
++pub fn server_config(
++    chain: Vec<CertificateDer<'static>>,
++    key: PrivateKeyDer<'static>,
++) -> Result<ServerConfig> {
++    server_config_with_alpn(chain, key, vec![ALPN.to_vec()])
++}
++
++/// EverShell 加的：同 [`server_config`]，但同一个端口上声明多个 ALPN（内嵌中继按协商出的 ALPN 分流，
++/// 见 crates/hp-relay）。`alpn` 里要有 [`ALPN`]，中继才认得出 airhand 的客户端
++pub fn server_config_with_alpn(
++    chain: Vec<CertificateDer<'static>>,
++    key: PrivateKeyDer<'static>,
++    alpn: Vec<Vec<u8>>,
++) -> Result<ServerConfig> {
++    let provider = Arc::new(rustls::crypto::ring::default_provider());
++    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
++        .with_protocol_versions(&[&rustls::version::TLS13])?
++        .with_no_client_auth()
++        .with_single_cert(chain, key)
++        .context("the certificate and private key don't match")?;
++    tls.alpn_protocols = alpn;
++    tls.max_early_data_size = 0;
++
++    let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
++    cfg.transport_config(Arc::new(transport_config()));
++    Ok(cfg)
++}
++
++/// 两个地址族共用一个 QUIC 端点和一份控制码登记。显式指定的地址绝不改绑到别处。
++pub fn bind_relay(configured: &str, default_port: u16) -> Result<UdpSocket> {
++    use airhand_link::udp::bind;
++    if !configured.is_empty() {
++        let addr: SocketAddr = configured.parse().context("invalid AIRHAND_LISTEN")?;
++        return bind(addr, addr.is_ipv6() && addr.ip().is_unspecified())
++            .with_context(|| format!("can't listen on {addr}"));
++    }
++    bind((Ipv6Addr::UNSPECIFIED, default_port).into(), true)
++        .or_else(|e| {
++            tracing::warn!("dual-stack UDP is unavailable ({e}), trying IPv4");
++            bind((Ipv4Addr::UNSPECIFIED, default_port).into(), false)
++        })
++        .with_context(|| format!("can't listen on UDP port {default_port}"))
++}

@@ -21,7 +21,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ironrdp_tokio::{TokioFramed, TokioStream};
-use rdp_core::{CertCheck, Command, ConnectError, Event, Exit, ExitKind, InputEvent, Pointer, TlsUpgrade, Upgraded};
+use rdp_core::{
+    CertCheck, Command, ConnectError, DriveError, DriveEvent, DriveFiles, Event, Exit, ExitKind, InputEvent, Pointer, Stats,
+    TlsUpgrade, Upgraded,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -43,6 +46,26 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// 告诉服务器的本机名（Windows 的会话信息里看得到）。不用 Mac 的电脑名，免得把它带到服务器上
 const CLIENT_NAME: &str = "EverShell";
+/// 按下 Win+R 后最多等这么久看「运行」窗口出现
+const RUN_DIALOG_WAIT: Duration = Duration::from_millis(3000);
+/// 等窗口出现时隔多久看一次画面
+const RUN_DIALOG_POLL: Duration = Duration::from_millis(250);
+/// 两次看画面之间隔多久判断画面是否稳定
+const RUN_DIALOG_SETTLE: Duration = Duration::from_millis(300);
+/// 「运行」窗口固定出现在画面左下角。100% 缩放时看左下角这么大一块，缩放比例更大时按比例放大
+const RUN_DIALOG_AREA: (u32, u32) = (520, 320);
+/// 按下 Win+R 后左下角至少变这么多（百分比）才算窗口打开了。2026-12-18 真机上打开时变 18%～37%，没打开几乎不变
+const RUN_DIALOG_OPENED: u32 = 8;
+/// 前后两次看左下角变化不超过这么多（百分比）才算画面稳定：在播放视频、动画时分不清是不是「运行」窗口
+const RUN_DIALOG_STABLE: u32 = 2;
+/// 取一次画面摘要最多等这么久
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 命令键入完、按回车之前再等一会儿（文字是一批键盘事件，Windows 按顺序处理，这里只是留余量）
+const RUN_BEFORE_ENTER: Duration = Duration::from_millis(500);
+/// 以键盘方式输入文字时，每批之间停多久。一批 20 个按键事件，Windows 卡住 0.2 秒以内也不会把缓冲区写满
+const TYPE_BATCH_GAP: Duration = Duration::from_millis(50);
+/// 「运行」窗口最多能输入的字符数（UTF-16 单元，MAX_PATH − 1）
+const RUN_COMMAND_MAX: usize = 259;
 
 /// 推给界面的原始字节，首字节区分种类：画面 `[1][x][y][w][h][RGBA…]`（u16 小端），
 /// 声音 `[2][采样率 u32 小端][声道数 u8][PCM i16 小端…]`
@@ -55,10 +78,45 @@ const AUDIO_HEADER: usize = 6;
 pub enum Error {
     #[error("会话不存在或已关闭")]
     NotFound,
+    #[error("无法放入虚拟盘：{0}")]
+    Drive(#[from] DriveError),
+    #[error("无法输入命令：命令为空")]
+    EmptyCommand,
+    #[error("无法输入命令：超过「运行」窗口的 259 个字符上限")]
+    CommandTooLong,
+    #[error("无法输入命令：命令中不能包含换行等控制字符")]
+    CommandControlChar,
+    #[error("未检测到「运行」窗口，未输入任何内容。可能的原因：有全屏程序、屏幕已锁定，或「运行」窗口已被禁用。")]
+    RunDialogNotOpened,
+    #[error("无法输入命令：远程桌面画面左下角一直在变化，无法确认「运行」窗口是否打开，未输入任何内容。请关闭全屏程序或正在播放的视频后重试")]
+    ScreenBusy,
 }
 
+/// 虚拟盘报给宿主的事（还没有界面，暂只在后端内部用，见 [`RdpManager::drive_share`]）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DriveUpdate {
+    /// Windows 接受了，`\\tsclient\EverShell` 可以用了
+    Accepted,
+    /// Windows 拒绝了驱动器重定向（组策略或远程桌面设置关掉了），盘已撤掉
+    Rejected,
+    /// 这次连接没开虚拟盘通道
+    Unavailable,
+    /// 进度文件的内容，已按不可信文字清洗（rdp_core::drive::progress_lines）
+    Progress { lines: Vec<String> },
+}
+
+/// 收虚拟盘消息的回调
+type DriveSink = Arc<dyn Fn(DriveUpdate) + Send + Sync>;
+/// 会话任务和 [`RdpManager`] 共用：有值时虚拟盘的事交给它，没有就丢掉（不推给界面）
+type DriveSlot = Arc<Mutex<Option<DriveSink>>>;
+/// 等画面摘要的（[`Command::Probe`]），键是请求编号
+type ProbeSlot = Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>;
+/// 桌面现在的宽、高和缩放比例（百分比），看「运行」窗口时按它定区域
+type SizeSlot = Arc<Mutex<(u16, u16, u32)>>;
+
 /// rdp_connect 的参数（camelCase）。域为空时界面传 null；`trust_once` 是界面 `rdpCertLine` 生成的一整行
-/// （「仅本次接受」），只在这次连接里当作已记录；`scale` 是屏幕缩放比例（百分比，devicePixelRatio × 100）。
+/// （「仅本次接受」），只在这次连接里当作已记录；`scale` 是 Windows 的缩放（百分比）；`video` 允许服务器用 H.264 发画面。
 /// 不实现 Debug：里面有密码
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +129,7 @@ pub struct RdpConnectOpts {
     width: u16,
     height: u16,
     scale: u32,
+    pub video: bool,
     clipboard: bool,
     audio: bool,
     known_hosts: String,
@@ -158,10 +217,88 @@ impl From<ConnectError> for RdpConnectError {
     }
 }
 
+/// rdp_stats 的回复（camelCase）：连上以来的累计数，界面隔一秒取一次算速率
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdpStats {
+    pub bytes: u64,
+    pub frames: u64,
+    pub video_frames: u64,
+    /// 网络往返时间；系统给不出时为 None
+    pub latency_ms: Option<u32>,
+}
+
+/// 这条 TCP 连接的往返时间，问系统要：RDP 自己的测量由服务器发起，Windows 默认不开。
+/// 拿着套接字的一个副本，所以必须和会话一起丢掉，不然连接关不掉
+struct Latency(#[cfg(target_os = "macos")] Option<std::os::fd::OwnedFd>);
+
+#[cfg(target_os = "macos")]
+impl Latency {
+    fn of(tcp: &TcpStream) -> Self {
+        use std::os::fd::AsFd as _;
+        Self(tcp.as_fd().try_clone_to_owned().ok())
+    }
+
+    fn millis(&self) -> Option<u32> {
+        use std::os::fd::AsRawFd as _;
+        let fd = self.0.as_ref()?.as_raw_fd();
+        // SAFETY: 这个结构体全是整数，全零是合法值
+        let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::tcp_connection_info>() as libc::socklen_t;
+        // SAFETY: fd 在 self 里还开着；缓冲区是上面的 info，长度如实给出，系统写入不会超过它
+        let ok = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO, (&raw mut info).cast(), &mut len) };
+        (ok == 0 && info.tcpi_srtt > 0).then_some(info.tcpi_srtt)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Latency {
+    fn of(_tcp: &TcpStream) -> Self {
+        Self()
+    }
+
+    fn millis(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// 系统自带的 H.264 解码器；没有的平台返回 None，不向服务器报支持
+fn h264_factory() -> Option<rdp_core::H264Factory> {
+    #[cfg(target_os = "macos")]
+    return Some(Arc::new(crate::h264::decoder));
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 struct Entry {
     commands: mpsc::UnboundedSender<Command>,
+    stats: Arc<Stats>,
+    latency: Latency,
     /// 用户要关闭了：会话任务据此开始计 [`CLOSE_GRACE`]
     closing: Arc<Notify>,
+    drive: DriveSlot,
+    typing: Typing,
+    probes: ProbeSlot,
+    size: SizeSlot,
+}
+
+/// 同一个会话一次只输入一段文字，后来的排队，免得两段混在一起
+type Typing = Arc<tokio::sync::Mutex<()>>;
+
+/// 分批输入一段文字，每批之间停一下，让 Windows 把键盘缓冲区里的取走（rdp_core::input::type_batches）。
+/// 会话关了就停下
+async fn type_paced(commands: &mpsc::UnboundedSender<Command>, typing: &Typing, text: &str) -> Result<(), Error> {
+    let _turn = typing.lock().await;
+    type_batches(commands, text).await
+}
+
+/// 同 [`type_paced`]，调用方已经拿着输入的锁
+async fn type_batches(commands: &mpsc::UnboundedSender<Command>, text: &str) -> Result<(), Error> {
+    for batch in rdp_core::input::type_batches(text) {
+        commands.send(Command::TypeText(batch)).map_err(|_| Error::NotFound)?;
+        tokio::time::sleep(TYPE_BATCH_GAP).await;
+    }
+    Ok(())
 }
 
 /// 远程桌面的会话表和可取消的连接表（照 `session::SessionManager`）
@@ -248,7 +385,7 @@ impl RdpManager {
         F: Fn(InvokeResponseBody) + Send + Sync + 'static,
         G: FnOnce(InvokeResponseBody) + Send + 'static,
     {
-        let RdpConnectOpts { host, port, user, password, domain, width, height, scale, clipboard, audio, known_hosts, trust_once } =
+        let RdpConnectOpts { host, port, user, password, domain, width, height, scale, video, clipboard, audio, known_hosts, trust_once } =
             opts;
         let options = rdp_core::Options {
             server_name: host.clone(),
@@ -262,11 +399,15 @@ impl RdpManager {
             scale,
             clipboard,
             audio,
+            // 通道一直挂着，但不公布任何设备，要装高性能组件时才经 drive_share 公布
+            drive: true,
             known_hosts: with_trust_once(known_hosts, trust_once.as_deref()),
             trust_once: None,
             client_name: CLIENT_NAME.into(),
+            h264: video.then(h264_factory).flatten(),
         };
         let tcp = ssh_core::connect_tcp(&host, port).await.map_err(|e| RdpConnectError::message(e.to_string()))?;
+        let latency = Latency::of(&tcp);
         let tls = Tls(TlsConnector::from(rdp_core::tls::client_config()));
         let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, rdp_core::connect(TokioFramed::new(tcp), tls, options)).await {
             Ok(result) => result?,
@@ -286,7 +427,21 @@ impl RdpManager {
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let closing = Arc::new(Notify::new());
-        self.sessions.lock().unwrap().insert(id.clone(), Entry { commands: tx, closing: closing.clone() });
+        let stats = conn.stats.clone();
+        let drive = DriveSlot::default();
+        let probes = ProbeSlot::default();
+        let size: SizeSlot = Arc::new(Mutex::new((conn.width, conn.height, scale)));
+        let entry = Entry {
+            commands: tx,
+            stats: stats.clone(),
+            latency,
+            closing: closing.clone(),
+            drive: drive.clone(),
+            typing: Typing::default(),
+            probes: probes.clone(),
+            size: size.clone(),
+        };
+        self.sessions.lock().unwrap().insert(id.clone(), entry);
 
         // 会话结束后从表里移除，再推 exit：界面收到 exit 以后的调用一律报会话不存在
         let sessions = self.sessions.clone();
@@ -294,11 +449,34 @@ impl RdpManager {
         tokio::spawn(async move {
             let commands = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
             let exit = {
-                let run = rdp_core::run(conn, commands, |event| on_event(encode(event)));
+                // 虚拟盘的事不推给界面，交给 drive_share 给的回调
+                let run = rdp_core::run(conn, commands, |event| match event {
+                    Event::Drive(event) => drive_update(&drive, event),
+                    // 画面摘要只给等它的 type_run_command，不推给界面
+                    Event::Probe { id, summary } => {
+                        if let Some(reply) = probes.lock().unwrap().remove(&id) {
+                            let _ = reply.send(summary);
+                        }
+                    }
+                    event => {
+                        if let Event::Resized { width, height } = event {
+                            let mut size = size.lock().unwrap();
+                            (size.0, size.1) = (width, height);
+                        }
+                        on_event(encode(event))
+                    }
+                });
                 until_closed(run, &closing, CLOSE_GRACE).await
             };
             sessions.lock().unwrap().remove(&task_id);
-            log::info!("[{task_id}] 远程桌面会话结束：{:?} {:?}", exit.kind, exit.message);
+            log::info!(
+                "[{task_id}] 远程桌面会话结束：{:?} {:?}；收到 {} 字节，画出 {} 帧，其中 H.264 画面 {}",
+                exit.kind,
+                exit.message,
+                stats.bytes(),
+                stats.frames(),
+                stats.video_frames()
+            );
             on_exit(exit_body(&exit));
         });
 
@@ -312,13 +490,24 @@ impl RdpManager {
         self.send(id, Command::Input(parse_input(events)))
     }
 
-    /// 以键盘方式输入一段文字，超过 1000 个字符或为空时推 `typeTextError`
+    /// 以键盘方式输入一段文字，超过 1000 个字符或为空时推 `typeTextError`。分批发（[`type_paced`]），立即返回
     pub fn type_text(&self, id: &str, text: String) -> Result<(), Error> {
-        self.send(id, Command::TypeText(text))
+        let (commands, typing) = self.typist(id)?;
+        tauri::async_runtime::spawn(async move { type_paced(&commands, &typing, &text).await });
+        Ok(())
+    }
+
+    fn typist(&self, id: &str) -> Result<(mpsc::UnboundedSender<Command>, Typing), Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        Ok((entry.commands.clone(), entry.typing.clone()))
     }
 
     /// 改远程分辨率和缩放比例（百分比，同连接参数的 `scale`）
     pub fn resize(&self, id: &str, width: u16, height: u16, scale: u32) -> Result<(), Error> {
+        if let Some(entry) = self.sessions.lock().unwrap().get(id) {
+            entry.size.lock().unwrap().2 = scale;
+        }
         self.send(id, Command::Resize { width, height, scale })
     }
 
@@ -330,6 +519,18 @@ impl RdpManager {
     /// 界面画完了这么多字节的画面
     pub fn ack(&self, id: &str, bytes: usize) -> Result<(), Error> {
         self.send(id, Command::Ack(bytes))
+    }
+
+    /// 性能信息用的累计数
+    pub fn stats(&self, id: &str) -> Result<RdpStats, Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let Entry { stats, latency, .. } = sessions.get(id).ok_or(Error::NotFound)?;
+        Ok(RdpStats {
+            bytes: stats.bytes(),
+            frames: stats.frames(),
+            video_frames: stats.video_frames(),
+            latency_ms: latency.millis(),
+        })
     }
 
     /// 换了接收画面的窗口（session_attach）：先推当前大小，再推一整幅画面
@@ -346,11 +547,180 @@ impl RdpManager {
         Ok(())
     }
 
+    /// 把文件放进虚拟盘并向 Windows 公布（`\\tsclient\EverShell`），之后虚拟盘的状态和进度文件的更新交给 `on_update`。
+    /// 已经公布着的换掉文件内容和回调。还没有界面，先不做成 Tauri 命令
+    pub fn drive_share<F>(&self, id: &str, files: Vec<(String, Vec<u8>)>, on_update: F) -> Result<(), Error>
+    where
+        F: Fn(DriveUpdate) + Send + Sync + 'static,
+    {
+        let files = DriveFiles::new(files)?;
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        *entry.drive.lock().unwrap() = Some(Arc::new(on_update));
+        entry.commands.send(Command::DriveShare(files)).map_err(|_| Error::NotFound)
+    }
+
+    /// 换掉虚拟盘里的文件（撤掉任务文件、放取消标记），回调不变。没公布过时同 [`Self::drive_share`] 但不回调
+    pub fn drive_replace(&self, id: &str, files: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
+        let files = DriveFiles::new(files)?;
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        entry.commands.send(Command::DriveShare(files)).map_err(|_| Error::NotFound)
+    }
+
+    /// 不再回调，盘上的文件留着（高性能模式取消后，取消标记要留到下一次任务）
+    pub fn drive_release(&self, id: &str) -> Result<(), Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        *entry.drive.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// 虚拟盘用完了：清空内容、不再回调，设备留到连接断开（撤掉再公布在真机上会让 Windows 卡住，见 rdp_core::drive）
+    pub fn drive_park(&self, id: &str) -> Result<(), Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        *entry.drive.lock().unwrap() = None;
+        entry.commands.send(Command::DrivePark).map_err(|_| Error::NotFound)
+    }
+
+    /// 撤掉虚拟盘，之后不再回调
+    pub fn drive_unshare(&self, id: &str) -> Result<(), Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let entry = sessions.get(id).ok_or(Error::NotFound)?;
+        *entry.drive.lock().unwrap() = None;
+        entry.commands.send(Command::DriveUnshare).map_err(|_| Error::NotFound)
+    }
+
+    /// 在远程桌面里打开「运行」窗口并执行一条命令：Win+R，**确认窗口真的打开了**，键入 `command`，回车。
+    /// 命令不能为空、不能有控制字符、不超过 259 个字符（「运行」窗口的上限）。
+    ///
+    /// 「运行」窗口固定出现在画面左下角：按下前看一眼左下角（[`RUN_DIALOG_AREA`]，按缩放比例放大），
+    /// 按下后左下角变了至少 [`RUN_DIALOG_OPENED`]% 并且停稳了才输入；没打开（锁屏、有全屏程序挡着）就一个字都不输入、
+    /// 报 [`Error::RunDialogNotOpened`]，免得命令打进当时在最前面的程序里。按下前画面就在变（播放视频）时分不清，
+    /// 报 [`Error::ScreenBusy`]、不按 Win+R。整个过程拿着输入的锁，别的文字插不进来。还没有界面，先不做成 Tauri 命令
+    pub async fn type_run_command(&self, id: &str, command: &str) -> Result<(), Error> {
+        check_run_command(command)?;
+        let (commands, typing) = self.typist(id)?;
+        let _turn = typing.lock().await;
+        let area = self.run_dialog_area(id)?;
+        let before = self.probe(id, area).await?;
+        tokio::time::sleep(RUN_DIALOG_SETTLE).await;
+        let still = self.probe(id, area).await?;
+        if rdp_core::probe::changed_percent(&before, &still) > RUN_DIALOG_STABLE {
+            return Err(Error::ScreenBusy);
+        }
+        let key = |code: &str, down| InputEvent::Key { code: code.into(), down };
+        self.send(
+            id,
+            Command::Input(vec![
+                InputEvent::ReleaseAll,
+                key("MetaLeft", true),
+                key("KeyR", true),
+                key("KeyR", false),
+                key("MetaLeft", false),
+            ]),
+        )?;
+        if !self.run_dialog_opened(id, area, &still).await? {
+            return Err(Error::RunDialogNotOpened);
+        }
+        type_batches(&commands, command).await?;
+        tokio::time::sleep(RUN_BEFORE_ENTER).await;
+        self.send(id, Command::Input(vec![key("Enter", true), key("Enter", false)]))
+    }
+
+    /// 等「运行」窗口出现：左下角比按下前变了足够多，并且隔一会儿再看没再变（窗口停稳了）
+    async fn run_dialog_opened(&self, id: &str, area: (u16, u16, u16, u16), before: &[u8]) -> Result<bool, Error> {
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < RUN_DIALOG_WAIT {
+            tokio::time::sleep(RUN_DIALOG_POLL).await;
+            let now = self.probe(id, area).await?;
+            if rdp_core::probe::changed_percent(before, &now) < RUN_DIALOG_OPENED {
+                continue;
+            }
+            tokio::time::sleep(RUN_DIALOG_SETTLE).await;
+            let settled = self.probe(id, area).await?;
+            if rdp_core::probe::changed_percent(&now, &settled) <= RUN_DIALOG_STABLE
+                && rdp_core::probe::changed_percent(before, &settled) >= RUN_DIALOG_OPENED
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 左下角要看的那块（远程桌面的像素）：宽高按缩放比例放大，不超出桌面
+    fn run_dialog_area(&self, id: &str) -> Result<(u16, u16, u16, u16), Error> {
+        let sessions = self.sessions.lock().unwrap();
+        let (width, height, scale) = *sessions.get(id).ok_or(Error::NotFound)?.size.lock().unwrap();
+        let scale = scale.clamp(100, 500);
+        let w = (RUN_DIALOG_AREA.0 * scale / 100).min(u32::from(width)) as u16;
+        let h = (RUN_DIALOG_AREA.1 * scale / 100).min(u32::from(height)) as u16;
+        Ok((0, height - h, w, h))
+    }
+
+    /// 取画面上一块的摘要（rdp_core::probe）。会话没了报 [`Error::NotFound`]
+    async fn probe(&self, id: &str, (x, y, w, h): (u16, u16, u16, u16)) -> Result<Vec<u8>, Error> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let probe_id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let entry = sessions.get(id).ok_or(Error::NotFound)?;
+            entry.probes.lock().unwrap().insert(probe_id, tx);
+            entry.commands.send(Command::Probe { id: probe_id, x, y, w, h }).map_err(|_| Error::NotFound)?;
+        }
+        match tokio::time::timeout(PROBE_TIMEOUT, rx).await {
+            Ok(Ok(summary)) => Ok(summary),
+            _ => {
+                if let Some(entry) = self.sessions.lock().unwrap().get(id) {
+                    entry.probes.lock().unwrap().remove(&probe_id);
+                }
+                Err(Error::NotFound)
+            }
+        }
+    }
+
     fn send(&self, id: &str, command: Command) -> Result<(), Error> {
         let sessions = self.sessions.lock().unwrap();
         let entry = sessions.get(id).ok_or(Error::NotFound)?;
         entry.commands.send(command).map_err(|_| Error::NotFound)
     }
+}
+
+/// 「运行」窗口的命令：非空、没有控制字符（换行会提前回车）、不超过 [`RUN_COMMAND_MAX`] 个 UTF-16 单元
+fn check_run_command(command: &str) -> Result<(), Error> {
+    if command.trim().is_empty() {
+        return Err(Error::EmptyCommand);
+    }
+    if command.chars().any(char::is_control) {
+        return Err(Error::CommandControlChar);
+    }
+    if command.encode_utf16().count() > RUN_COMMAND_MAX {
+        return Err(Error::CommandTooLong);
+    }
+    Ok(())
+}
+
+/// 虚拟盘的事交给 drive_share 给的回调；进度文件是 Windows 那边写的，不可信，清洗后再交出去
+fn drive_update(slot: &DriveSlot, event: DriveEvent) {
+    log::debug!(
+        "虚拟盘事件：{}，{}",
+        match &event {
+            DriveEvent::Accepted => "已接受",
+            DriveEvent::Rejected => "被拒绝",
+            DriveEvent::Unavailable => "没有通道",
+            DriveEvent::Progress(_) => "进度",
+        },
+        if slot.lock().unwrap().is_some() { "有人在等" } else { "没有人在等，丢掉" }
+    );
+    let Some(sink) = slot.lock().unwrap().clone() else { return };
+    sink(match event {
+        DriveEvent::Accepted => DriveUpdate::Accepted,
+        DriveEvent::Rejected => DriveUpdate::Rejected,
+        DriveEvent::Unavailable => DriveUpdate::Unavailable,
+        DriveEvent::Progress(bytes) => DriveUpdate::Progress { lines: rdp_core::drive::progress_lines(&bytes) },
+    });
 }
 
 /// 跑到会话结束；用户要求关闭后最多再等 `grace`，到时按关闭处理（丢掉会话，连接随之关掉）
@@ -419,6 +789,8 @@ fn encode(event: Event) -> InvokeResponseBody {
         // 远程的文字 rdp-core 已去掉控制字符、限长；界面只当纯文本写进剪贴板
         Event::Clipboard(text) => json_body(json!({ "clipboard": text })),
         Event::TypeTextError(e) => json_body(json!({ "typeTextError": e })),
+        // 不会走到：会话任务已把虚拟盘的事分给 drive_update。真走到了也只推一个界面会忽略的空对象，不带进度内容
+        Event::Drive(_) | Event::Probe { .. } => json_body(json!({})),
     }
 }
 
@@ -543,6 +915,12 @@ pub fn rdp_ack(state: State<'_, RdpManager>, id: String, bytes: usize) -> Result
     state.ack(&id, bytes).map_err(|e| e.to_string())
 }
 
+/// 性能信息。不核对窗口：只读几个数
+#[tauri::command]
+pub fn rdp_stats(state: State<'_, RdpManager>, id: String) -> Result<RdpStats, String> {
+    state.stats(&id).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn rdp_close(
     window: WebviewWindow,
@@ -657,6 +1035,34 @@ mod tests {
         assert_eq!(
             parse_input(events),
             [InputEvent::Key { code: "ControlLeft".into(), down: false }, InputEvent::ReleaseAll]
+        );
+    }
+
+    #[test]
+    fn run_command_limits() {
+        assert!(check_run_command(r"powershell -File \\tsclient\EverShell\install.ps1").is_ok());
+        assert!(matches!(check_run_command(""), Err(Error::EmptyCommand)));
+        assert!(matches!(check_run_command("   "), Err(Error::EmptyCommand)));
+        assert!(matches!(check_run_command("cmd\nexit"), Err(Error::CommandControlChar)));
+        assert!(matches!(check_run_command("a\tb"), Err(Error::CommandControlChar)));
+        assert!(check_run_command(&"a".repeat(RUN_COMMAND_MAX)).is_ok());
+        assert!(matches!(check_run_command(&"a".repeat(RUN_COMMAND_MAX + 1)), Err(Error::CommandTooLong)));
+        // 按 UTF-16 单元数：一个表情占两个
+        assert!(matches!(check_run_command(&"😀".repeat(130)), Err(Error::CommandTooLong)));
+    }
+
+    #[test]
+    fn drive_updates_are_sanitized_and_dropped_without_sink() {
+        let slot = DriveSlot::default();
+        drive_update(&slot, DriveEvent::Accepted);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        *slot.lock().unwrap() = Some(Arc::new(move |u| sink.lock().unwrap().push(u)));
+        drive_update(&slot, DriveEvent::Progress(b"50%\r\n\x1b[2Jdone".to_vec()));
+        assert_eq!(*seen.lock().unwrap(), [DriveUpdate::Progress { lines: vec!["50%".into(), "\\u{1b}[2Jdone".into()] }]);
+        assert_eq!(
+            serde_json::to_value(DriveUpdate::Progress { lines: vec!["a".into()] }).unwrap(),
+            serde_json::json!({ "kind": "progress", "lines": ["a"] })
         );
     }
 

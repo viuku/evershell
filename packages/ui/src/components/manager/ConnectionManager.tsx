@@ -204,7 +204,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
   };
 
   /** 删除或恢复几项，已经是那个状态的跳过 */
-  const setRowsDeleted = (targets: Row[], deleted: boolean) => {
+  const setRowsDeleted = async (targets: Row[], deleted: boolean) => {
     if (targets.length === 0 || blockedByReadOnly()) return;
     for (const r of targets) {
       if (isDeleted(r) === deleted) continue;
@@ -307,7 +307,7 @@ export function ConnectionManager({ backend, onClose, onConnect, openImport = fa
       setSel((s) => selectAll(s, order));
     } else if (isDeleteSelectedKey(e)) {
       e.preventDefault();
-      setRowsDeleted(selectedRows, true);
+      void setRowsDeleted(selectedRows, true);
     }
   };
 

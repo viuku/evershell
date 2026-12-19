@@ -56,6 +56,7 @@ FinalShell 风格的 SSH 客户端：终端、文件管理、服务器监控在�
 | 桌面端 Rust `apps/desktop/src-tauri/src` | `scripts/test-sshd.sh start`，再 `scripts/check.sh desktop` | 增量 30 秒 |
 | 窗口外观、`tauri*.conf.json`、`capabilities/` | `scripts/mac-preview.sh` 截图看（[quality.md B](docs/handbook/quality.md#b-原生窗口只截图不操作)）；交互请所有者试 | 20 秒 |
 | 网页端 `apps/web`、`crates/ssh-wasm`、`services/relay-*` | `scripts/test-sshd.sh start`，再 `scripts/check.sh web` | 20 秒 |
+| Windows 被控端 `apps/host`、`vendor/airhand/airhand-host`、`crates/hp-*` | Mac 上 `scripts/check.sh core`；Windows 上照 [quality.md F](docs/handbook/quality.md#f-windows-被控端) 编译、测试，改了服务或安装再在真机上装一遍 | Windows 增量 1～3 分钟 |
 | 同步服务 `services/sync` | `scripts/check.sh sync`；部署前再用 `wrangler dev --local` 跑一遍（[sync-service.md](docs/handbook/sync-service.md#本机开发和测试)） | 5 秒 |
 | 规范体系的文档 | `scripts/check.sh docs` | 1 秒 |
 | 依赖（`Cargo.toml`、`Cargo.lock`）或 `deny.toml` | `scripts/check.sh deny`（先装 cargo-deny），再按改到的代码跑上面对应的档 | 1～2 分钟 |

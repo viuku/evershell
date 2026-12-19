@@ -569,10 +569,12 @@ export interface RdpConnectOptions {
   width: number;
   height: number;
   /**
-   * 本机屏幕的缩放比例，百分比整数（devicePixelRatio × 100，Mac 的 Retina 屏是 200）。Windows 按它放大文字和界面，
-   * 不然按物理像素要的分辨率下字只有本机的一半大。不在 100～500 之间时后端按 100
+   * Windows 的缩放比例，百分比整数（工具栏「画面」里选的）。Windows 按它放大文字和界面。
+   * 不在 100～500 之间时后端按 100
    */
   scale: number;
+  /** 允许 Windows 用视频方式（H.264）发画面；后端没有解码器时忽略。「画质优先」时为 false */
+  video: boolean;
   /** 打开文字剪贴板通道（连接设置「与本机共享文字」） */
   clipboard: boolean;
   /** 打开声音通道，声音经 onAudio 交给界面播放 */
@@ -643,6 +645,18 @@ export interface RdpHandlers {
   onExit(exit: RdpExit): void;
 }
 
+/** 连上以来的累计数（RdpSession.stats），界面隔一会儿取一次算速率 */
+export interface RdpStats {
+  /** 收到的字节数 */
+  bytes: number;
+  /** 画出的帧数 */
+  frames: number;
+  /** 其中用视频方式（H.264）发来的画面数 */
+  videoFrames: number;
+  /** 网络往返时间（毫秒）；量不到时为 null */
+  latencyMs: number | null;
+}
+
 export interface RdpSession {
   /** 服务器证书的指纹（SHA256: 开头）、证书上的名字（已清洗）、到期日（YYYY-MM-DD，解析不了时为 null） */
   readonly fingerprint: string;
@@ -660,7 +674,7 @@ export interface RdpSession {
   /** 以键盘方式输入一段文字（换行按 Enter、制表符按 Tab），超过 1000 个字符或为空时经 onTypeTextError 告知 */
   typeText(text: string): void;
   /**
-   * 请求改远程分辨率（「跟随窗口大小」），scale 同 RdpConnectOptions.scale（拖到另一块屏幕时会变）；
+   * 请求改远程分辨率（「跟随窗口大小」），scale 同 RdpConnectOptions.scale；
    * 服务器不支持时没有反应，界面退回缩放
    */
   resize(width: number, height: number, scale: number): void;
@@ -668,6 +682,8 @@ export interface RdpSession {
   setClipboard(text: string): void;
   /** 回执已经画完的画面字节数（onFrame 的 rgba.byteLength）。不用排队，可以随时调 */
   ack(bytes: number): void;
+  /** 性能信息用的累计数；平台不提供时界面不显示性能信息 */
+  stats?(): Promise<RdpStats>;
   /** 断开。之后会收到一次 kind 为 closed 的 onExit */
   close(): void;
   /**
@@ -744,6 +760,297 @@ export class RdpAuthError extends Error {
   }
 }
 
+// ---------- 高性能模式（docs/specs/high-performance-v2.md） ----------
+// 那台电脑上装 EverShell 自己的高性能组件，用该连接的 Windows 账户验证一次，之后按地址直接连。
+// 桌面端实现在 apps/desktop/src/tauri-backend.ts 和 src-tauri/src/stream/，假后端在 mock/mock-stream.ts
+
+/**
+ * 远程指针（StreamHandlers.onPointer），本机按它画指针。前三种同远程桌面；
+ * hidden：对方藏起了指针（游戏、全屏视频），本机也藏起来，照常发绝对坐标（以后在这时改用指针锁定和 moveBy）；
+ * inFrame：指针已经画在画面里（对方的软件光标），本机不画
+ */
+export type StreamPointer = RdpPointer | { kind: 'inFrame' };
+
+/** 本机窗口所在显示器的刷新率（每秒多少次）和物理像素 */
+export interface LocalDisplay {
+  refreshRate: number;
+  width: number;
+  height: number;
+}
+
+/** 视频在网页里的位置（CSS 像素，相对网页左上角）。视频画在网页下面的原生图层上，网页这块要透明 */
+export interface StreamViewRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** 切到别的标签、窗口最小化时为 false：后端停掉渲染 */
+  visible: boolean;
+}
+
+/** 连着改的画质（StreamSession.applySettings），各项含义同 StreamConnectOptions 里的同名项 */
+export type StreamSettings = Pick<StreamConnectOptions, 'width' | 'height' | 'fps' | 'bitrateKbps'>;
+
+export interface StreamConnectOptions {
+  host: string;
+  /** 保险箱里 secretKeys.stream(id) 那一条的原文。界面不看里面的内容，只管存取 */
+  credential: string;
+  /**
+   * 要多大的画面（像素）；都为 null 表示和远程显示器一样大。高度当短边上限把画面按比例缩小；
+   * 能改那台显示器时界面另外调 StreamSession.setRemoteDisplay，连接期间把显示器调成这个分辨率，断开后还原
+   */
+  width: number | null;
+  height: number | null;
+  /** 每秒多少帧；跟随本机显示器时就是它的刷新率，自定义最高 480（后端按高性能组件的上限 120 收）。界面按本机显示器或用户填的算好 */
+  fps: number;
+  /** 码率上限（kbps）；null 表示「自动」（30 Mbps 上限），定下的值在 StreamSession.bitrateKbps。实际码率随网络自动调整 */
+  bitrateKbps: number | null;
+  /** 播放声音（后端直接播放，不经界面） */
+  audio: boolean;
+  /** 断开时锁定那台计算机 */
+  lockOnDisconnect: boolean;
+  /** 与本机共享文字（远程桌面的同名设置） */
+  clipboard?: boolean;
+  signal?: AbortSignal;
+}
+
+/** 输入事件和远程桌面共用一套（code 是按键的物理位置，后端换算）；moveBy 是锁定鼠标后的相对移动 */
+export type StreamInputEvent = RdpInputEvent | { t: 'moveBy'; dx: number; dy: number };
+
+export interface StreamExit {
+  /** closed：自己断开的；host：对方结束了；network：网络断了、长时间收不到数据。closed 以外 retry 为 true 时界面自动重连 */
+  kind: 'closed' | 'host' | 'network';
+  /** 后端知道的具体原因（给用户看的话），不知道时为 null。界面不拿别的话顶替它 */
+  message: string | null;
+  /** 值不值得自动重连。对方让使用者决定的几种（远程计算机上的用户断开了所有连接、身份变了）、本机无法解码，为 false */
+  retry: boolean;
+}
+
+export interface StreamHandlers {
+  /** 远程画面大小变了 */
+  onResized(width: number, height: number): void;
+  onExit(exit: StreamExit): void;
+  /**
+   * 远程指针变了。scale 是视频一个像素对应指针图像的几个像素
+   * （视频比远程显示器小时小于 1），界面按它和画面缩放一起算指针的大小
+   */
+  onPointer?(pointer: StreamPointer, scale: number): void;
+  /** 远程复制了文字（只在连接时 clipboard 为 true 时报）。后端已清掉控制字符、限长，界面只当纯文本写进本机剪贴板 */
+  onClipboard?(text: string): void;
+  /** 连接还没完成、在等什么。在 connect 兑现之前报；兑现、失败后不再报 */
+  onWaiting?(what: StreamWaiting): void;
+}
+
+/** 连接期间在等什么：firstFrame 已连上高性能组件、在等第一帧画面。以后高性能组件能说清原因时再加（如正在唤醒屏幕） */
+export type StreamWaiting = 'firstFrame';
+
+/** 连上以来的累计数，界面隔一会儿取一次算速率。frames 是真正显示到屏幕上的帧数 */
+export interface StreamStats {
+  bytes: number;
+  frames: number;
+  latencyMs: number | null;
+}
+
+export interface StreamSession {
+  readonly width: number;
+  readonly height: number;
+  readonly bitrateKbps: number;
+  /** 本机剪贴板的文字有变化，交给远程（防止来回同步的判断由界面做，同 RdpSession.setClipboard）。连接时没开共享文字的会话没有这项 */
+  setClipboard?(text: string): void;
+  /**
+   * 连着改画质、帧率、分辨率，不断开重连。兑现定下的码率（kbps）；画面大小变了另经 onResized 通知。
+   * 失败时 reject，界面退回重连
+   */
+  applySettings(settings: StreamSettings): Promise<number>;
+  /**
+   * 读那台电脑显示器现在的缩放、分辨率（经高性能组件给已授权设备的控制通道）。连上后界面读一次。
+   * 没有这项的会话不能改缩放：「画面」菜单的缩放一组置灰
+   */
+  remoteDisplay?(): Promise<StreamRemoteDisplay>;
+  /**
+   * 连接期间临时改那台电脑显示器的缩放（百分比）和分辨率（null 表示还原成连接前的），断开后由高性能组件还原。
+   * 只给要改的项；兑现改完的现状。失败时 reject（界面保持原样，不重连）
+   */
+  setRemoteDisplay?(change: StreamRemoteDisplayChange): Promise<StreamRemoteDisplay>;
+  input(events: StreamInputEvent[]): void;
+  /** 以键盘方式输入一段文字，限制同 RdpSession.typeText；不能输入时抛 Error */
+  typeText(text: string): Promise<void>;
+  /** 摆放视频。窗口大小、工具栏布局、标签切换时都要调 */
+  setView(rect: StreamViewRect): void;
+  stats(): Promise<StreamStats>;
+  close(): void;
+}
+
+/** 那台电脑显示器的现状（StreamSession.remoteDisplay） */
+export interface StreamRemoteDisplay {
+  /** 现在的显示缩放（百分比，如 125） */
+  scale: number;
+  /** 这块显示器可选的缩放（Windows 按显示器大小限定，如 100、125、150、175）；界面只让选这里面的 */
+  scales: number[];
+  /** 现在的分辨率 */
+  width: number;
+  height: number;
+  /** 连接前原来的分辨率（「与远程显示器相同」写的就是它） */
+  native: { width: number; height: number };
+}
+
+/** StreamSession.setRemoteDisplay 的参数：只给要改的项。resolution 为 null 表示还原成连接前的分辨率 */
+export interface StreamRemoteDisplayChange {
+  scale?: number;
+  resolution?: { width: number; height: number } | null;
+}
+
+export type StreamErrorReason =
+  /** 连不上那台电脑上的高性能组件（关机、未联网，或组件未运行） */
+  | 'unreachable'
+  /** 本机已有一路高性能会话：同一时间只支持一路 */
+  | 'busy'
+  /** 高性能组件不认识本机（授权已被撤销），需要重新验证 */
+  | 'revoked'
+  /** 高性能组件的身份和登记时记下的不同（重装过，或有人冒充），需要重新验证 */
+  | 'hostChanged'
+  /** 高性能组件和本机版本不一致，双方版本在 StreamError.versions */
+  | 'mismatch'
+  | 'other';
+
+/** 版本不一致时双方的版本；对方的不知道时为 null */
+export interface StreamVersions {
+  host: string | null;
+  ours: string;
+}
+
+export class StreamError extends Error {
+  constructor(
+    readonly reason: StreamErrorReason,
+    message: string,
+    /** 只有 mismatch 带 */
+    readonly versions: StreamVersions | null = null,
+  ) {
+    super(message);
+    this.name = 'StreamError';
+  }
+}
+
+// ---------- 那台电脑上的高性能组件（docs/specs/high-performance-v2.md「EverShell 这边」） ----------
+
+/** 高性能组件的默认端口（UDP，登记和连接共用），同 Rust 的 hp_enroll::DEFAULT_PORT */
+export const STREAM_HOST_PORT = 33895;
+
+/**
+ * 探测结果。present：有我们的被控端；other：端口上有程序回应，但不是我们的被控端（对方不支持）；
+ * absent：主机可达（远程桌面端口有回应），被控端端口没有回应：没装、服务没运行，或防火墙没放行，分不出是哪一种；
+ * unreachable：两个端口都没有回应（没开机、地址不对、网络不通）
+ */
+export type StreamHostProbe = 'present' | 'other' | 'absent' | 'unreachable';
+
+/** 用 Windows 账户登记的参数。密码只在这份参数里，用完即丢 */
+export interface StreamEnrollRequest {
+  host: string;
+  /** 被控端端口 */
+  port: number;
+  user: string;
+  /** 单独填的域，没有时为空字符串 */
+  domain: string;
+  password: string;
+}
+
+/**
+ * 登记失败的种类。denied：用户名或密码不正确（不细分，不泄露账户是否存在）；
+ * notAllowed：密码正确，但账户不允许远程登录（不在管理员组、「远程桌面用户」组）；rateLimited：尝试过于频繁（retryAfterSecs 秒后重试）；
+ * notSupported：对方不支持用 Windows 账户登记；mismatch：版本不一致（versions）；unavailable：对方暂时无法完成登记（已配对的设备已满、
+ * 禁用了 NTLM 验证等）；unverified：无法验证对方身份（可能有中间人）；full：已授权的设备已达上限（32 台，要先在那台电脑上撤销不用的；
+ * 后端细分出这一种之前报 unavailable）
+ */
+export type StreamEnrollFailure =
+  | 'denied'
+  | 'full'
+  | 'notAllowed'
+  | 'rateLimited'
+  | 'notSupported'
+  | 'mismatch'
+  | 'unreachable'
+  | 'timeout'
+  | 'unavailable'
+  | 'unverified'
+  | 'cancelled'
+  | 'other';
+
+export class StreamEnrollError extends Error {
+  constructor(
+    readonly kind: StreamEnrollFailure,
+    /** 只有 rateLimited 带 */
+    readonly retryAfterSecs: number | null = null,
+    /** 只有 mismatch 带 */
+    readonly versions: StreamVersions | null = null,
+  ) {
+    super(kind);
+    this.name = 'StreamEnrollError';
+  }
+}
+
+/** 要在那台电脑上做的事：经已连着的远程桌面把安装包送过去并启动（install、update），或卸载高性能组件 */
+export type StreamHostJob = 'install' | 'update' | 'uninstall';
+
+/**
+ * StreamPlatform.hostJob 的进度。launch：正在远程桌面里启动安装程序（这几秒界面不把本机的键盘鼠标转给远程）；
+ * confirm：等使用者在「用户账户控制」里单击「是」；install：安装程序正在安装（卸载时是正在卸载）
+ */
+export type StreamHostStep = 'launch' | 'confirm' | 'install';
+
+/** 在那台电脑上执行操作的通道：已连着的远程桌面（ref 是 RdpSession.ref） */
+export type StreamVia = { kind: 'rdp'; ref: string };
+
+/** 凭据里界面用得到的几项（界面不解析凭据原文） */
+export interface StreamCredentialInfo {
+  /** 登记所用的账户（「域\用户名」或邮箱），仅供显示 */
+  account: string;
+  /** 登记时间（毫秒） */
+  enrolledAt: number;
+  /** 登记时高性能组件的程序版本 */
+  hostVersion: string;
+  /** 高性能组件的端口 */
+  port: number;
+}
+
+export interface StreamPlatform {
+  localDisplay(): Promise<LocalDisplay>;
+  /** 屏幕换了、刷新率变了时调，返回取消函数 */
+  onLocalDisplayChange(cb: () => void): () => void;
+  /** 失败抛 StreamError */
+  connect(opts: StreamConnectOptions, handlers: StreamHandlers): Promise<StreamSession>;
+  /** 读凭据；读不出来（没有、旧做法留下的、坏了）返回 null，当作没有凭据 */
+  describeCredential(credential: string): StreamCredentialInfo | null;
+  /**
+   * 看这台主机上有没有高性能组件。port 是组件的端口，reachPort 是这条连接的远程桌面端口（分「主机可达」和「主机不可达」）。
+   * 总时限约 6 秒；取消时 reject
+   */
+  probeHost(host: string, port: number, reachPort: number, signal?: AbortSignal): Promise<StreamHostProbe>;
+  /**
+   * 用 Windows 账户登记，兑现新的凭据原文（界面存进保险箱，连接时照常放进 StreamConnectOptions.credential）。
+   * existing 是这条连接现有的凭据（读得出来时沿用本机身份，没有时为 null）。失败抛 StreamEnrollError，取消时 kind 为 cancelled
+   */
+  enroll(request: StreamEnrollRequest, existing: string | null, signal?: AbortSignal): Promise<string>;
+  /**
+   * 本机这一版 EverShell 要的高性能组件版本。设置页写「与 EverShell 一致」、版本一致时「更新」变灰；没有这项时不比较
+   */
+  readonly hostVersion?: string;
+  /**
+   * 经已连着的远程桌面在那台电脑上安装、更新、卸载高性能组件。装完、卸完才兑现；
+   * 失败抛 Error（文案直接给用户看），取消时 reject。没有这项的平台界面写「此功能尚未提供」
+   */
+  hostJob?(host: string, via: StreamVia, job: StreamHostJob, handlers: { onStep(step: StreamHostStep): void }, signal?: AbortSignal): Promise<void>;
+  /**
+   * 把高性能组件的安装包存进本机的「下载」文件夹，兑现完整路径（「在访达中显示」用 SshBackend.revealInFolder）。
+   * 失败抛 Error（文案直接给用户看）。没有这项的平台界面写「此功能尚未提供」
+   */
+  saveInstaller?(signal?: AbortSignal): Promise<string>;
+  /**
+   * 请那台电脑上的高性能组件删掉本机的授权（经控制通道，凭该连接的凭据）。连不上、对方没有这项功能时 reject；
+   * 界面无论成败都删掉本机保存的凭据。没有这项的平台只删本机的凭据
+   */
+  revokeSelf?(host: string, credential: string): Promise<void>;
+}
+
 export interface SshBackend {
   connect(opts: ConnectOptions, handlers: ShellHandlers): Promise<SshSession>;
   /**
@@ -766,6 +1073,8 @@ export interface SshBackend {
    * 远程桌面（docs/specs/remote-desktop.md）。网页端 M3 才有：没有这项时界面不显示远程桌面的入口
    */
   readonly rdp?: RdpPlatform;
+  /** 高性能模式。没有这项时工具栏不显示「标准 | 高性能」，连接设置不显示「高性能」页 */
+  readonly stream?: StreamPlatform;
   /**
    * 当前窗口进入或退出全屏（远程桌面用）。桌面端是窗口全屏（Mac 上是系统的全屏，独占一个桌面空间）；
    * 网页端以后用浏览器全屏。没有这几项的平台不显示全屏入口

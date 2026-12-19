@@ -106,6 +106,16 @@
   color: var(--muted);
 }
 
+/* 远程桌面标签下面的页面固定是黑的（styles/rdp.css），选中时跟着用黑色；文字、「AI」徽标用深色底的那组（和 use-session-host.ts 里深色终端的取值一致） */
+.tab--on.tab--rdp {
+  --tab-fill: #000;
+  --tab-edge: var(--tab-fill);
+  --tab-on-fg: #ececee;
+  --tab-on-dim: #a3a3aa;
+  --tab-on-ai: #bf5af2;
+  --tab-on-ai-fg: #1c1c1e;
+}
+
 /* 在最后一行：上圆角，向下长到标签栏底边，底部两侧向外弯，和页面连成一体 */
 .tab--on:not(.tab--upper) {
   border-radius: 8px 8px 0 0;
@@ -753,6 +763,27 @@
 
 .dialog-error {
   color: var(--danger);
+}
+
+/* 远程桌面重新登录：标签在左、输入框在右 */
+.dialog-login {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.dialog-login > label:not(.check) {
+  color: var(--muted);
+  text-align: right;
+}
+
+.dialog-login > .field {
+  width: 100%;
+}
+
+.dialog-login__remember {
+  grid-column: 2;
 }
 
 .dialog-detail {

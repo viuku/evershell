@@ -9,6 +9,7 @@ import '../../styles/commands.css';
 import '../../styles/manager.css';
 import '../../styles/ai.css';
 import '../../styles/rdp.css';
+import '../../styles/stream.css';
 import '../../styles/session-window.css';
 import { menuIsId, menuOwnsKey, menuState, type MenuId } from '../../core/app-menu';
 import { getServer, hostsStore, type ServerRecord } from '../../core/hosts-store';
@@ -28,6 +29,7 @@ import { EditConnectionDialog, type EditPage } from '../manager/EditConnectionDi
 import type { BottomTab } from '../panels/BottomPanels';
 import { FileDragReceiver } from '../panels/FileDragReceiver';
 import { RdpView } from '../rdp/RdpView';
+import { MODE_OPTIONS } from '../stream/stream-text';
 import { SessionView } from '../SessionView';
 import { MonitorSidebar } from '../sidebar/MonitorSidebar';
 import { SidebarToggle } from '../sidebar/SidebarToggle';
@@ -48,6 +50,13 @@ export interface SessionWindowAppProps {
  * 下面是完整的会话界面。终端会话：终端、文件区、状态条，左侧状态栏默认收起；远程桌面：画面和藏起来的工具栏。
  * 逻辑在 core/session-window.ts
  */
+/** 小窗里的「标准 | 高性能」：「高性能」不可选 */
+const WINDOW_MODE = {
+  value: 'standard' as const,
+  options: MODE_OPTIONS.map((o) => (o.id === 'performance' ? { ...o, disabled: true, tip: '会话小窗中无法使用高性能模式，请将该标签移回主窗口' } : o)),
+  onChange: () => {},
+};
+
 export function SessionWindowApp(props: SessionWindowAppProps) {
   const mode = useStore(appearanceMode);
   return (
@@ -83,7 +92,9 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
   const lookRef = useRef(look);
   lookRef.current = look;
 
-  const manager = useMemo(() => new SessionManager(backend, lookRef.current), [backend]);
+  // 小窗里不能用高性能模式：视频画在主窗口的原生图层上（docs/specs/high-performance-v2.md）。工具栏上照样显示切换，
+  // 「高性能」不可选并写明原因；高性能模式下的标签也不能移进小窗（core/session-move.ts 的 MOVE_BLOCK_TEXT.stream）
+  const manager = useMemo(() => new SessionManager(backend, lookRef.current, { stream: false }), [backend]);
   const keyLibrary = useMemo(() => KeyLibrary.of(backend), [backend]);
   const win = useMemo(() => new SessionWindow(manager, host, { whenVisible }), [manager, host]);
   useEffect(() => manager.applyLook(look), [manager, look]);
@@ -322,6 +333,7 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
               onToggleFullscreen={toggleFullscreen}
               onReconnect={() => void reconnect(session)}
               onEditConnection={editableServer ? () => setEditing(editableServer) : null}
+              mode={backend.stream ? WINDOW_MODE : undefined}
             />
           ) : ssh ? (
             <>
@@ -344,6 +356,7 @@ function SessionWindowInner({ backend, host, windowButtonsInset, preview }: Sess
               <StatusBar
                 session={ssh}
                 monitor={monitor}
+                rates={ssh ? (manager.rdp(ssh.id)?.rates ?? null) : null}
                 onStopAi={(id) => win.stopAi(id)}
                 onEditConnection={
                   editableServer

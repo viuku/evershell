@@ -11,7 +11,8 @@ import {
   validateRdpForm,
   type RdpForm,
 } from '../connection-form';
-import { DEFAULT_ADVANCED, DEFAULT_RDP, hostsStore, updateServer, type ServerRecord } from '../hosts-store';
+import { DEFAULT_ADVANCED, DEFAULT_RDP,
+  DEFAULT_STREAM, hostsStore, updateServer, type ServerRecord } from '../hosts-store';
 
 const T = 1_800_000_000_000;
 
@@ -81,13 +82,41 @@ describe('远程桌面弹窗的表单', () => {
     expect(f.remember).toBe(true);
   });
 
+  it('分辨率：新建默认固定 1920 × 1080（高性能模式同样）；编辑已有的「按窗口大小」「跟随窗口大小」原样保存', async () => {
+    const f = rdpFormFor({ mode: 'new', parentId: null, proto: 'rdp' });
+    expect(f.rdp).toMatchObject({ size: 'fixed', width: 1920, height: 1080 });
+    expect(f.rdp.stream).toMatchObject({ resolution: 'fixed', width: 1920, height: 1080 });
+    for (const size of ['window', 'follow'] as const) {
+      const old = record({ id: 'w', proto: 'rdp', rdp: { ...DEFAULT_RDP, size, width: 1440, height: 900 } });
+      hostsStore.set({ version: 1, folders: [], servers: [old] });
+      const form = rdpFormFor({ mode: 'edit', server: old });
+      expect(form.rdp).toMatchObject({ size, width: 1440, height: 900 });
+      await saveRdpConnection({ ...form, rdp: { ...form.rdp, stream: { ...form.rdp.stream, resolution: 'display' } } }, old, memorySecrets());
+      expect(byId('w').rdp).toMatchObject({ size, width: 1440, height: 900, stream: { resolution: 'display', width: 1920, height: 1080 } });
+    }
+  });
+
   it('校验：主机、端口、用户名', () => {
     const ok: RdpForm = { ...rdpFormFor({ mode: 'new', parentId: null, proto: 'rdp' }), host: '10.1.0.50', user: 'Administrator' };
     expect(validateRdpForm(ok)).toBeNull();
-    expect(validateRdpForm({ ...ok, host: ' ' })).toBe('请填写主机');
-    expect(validateRdpForm({ ...ok, port: '70000' })).toBe('端口必须为 1–65535 之间的整数');
-    expect(validateRdpForm({ ...ok, port: '33.5' })).toBe('端口必须为 1–65535 之间的整数');
-    expect(validateRdpForm({ ...ok, user: '' })).toBe('请填写用户名');
+    const general = (message: string) => ({ page: 'general', message });
+    expect(validateRdpForm({ ...ok, host: ' ' })).toEqual(general('请填写主机'));
+    expect(validateRdpForm({ ...ok, port: '70000' })).toEqual(general('端口必须为 1–65535 之间的整数'));
+    expect(validateRdpForm({ ...ok, port: '33.5' })).toEqual(general('端口必须为 1–65535 之间的整数'));
+    expect(validateRdpForm({ ...ok, user: '' })).toEqual(general('请填写用户名'));
+  });
+
+  it('校验：高性能页自定义的码率、帧率只在选了自定义时查，错了留在那一页', () => {
+    const ok: RdpForm = { ...rdpFormFor({ mode: 'new', parentId: null, proto: 'rdp' }), host: '10.1.0.50', user: 'Administrator' };
+    const withStream = (p: Partial<RdpForm['rdp']['stream']>): RdpForm => ({ ...ok, rdp: { ...ok.rdp, stream: { ...ok.rdp.stream, ...p } } });
+    // 没选自定义时，填坏的数字不管（保存时按默认值）
+    expect(validateRdpForm(withStream({ bitrateMbps: Number.NaN, customFps: 3 }))).toBeNull();
+    expect(validateRdpForm(withStream({ bitrate: 'custom', bitrateMbps: 150 }))).toBeNull();
+    expect(validateRdpForm(withStream({ bitrate: 'custom', bitrateMbps: 151 }))).toEqual({ page: 'stream', message: '自定义码率应为 5～150 之间的整数' });
+    expect(validateRdpForm(withStream({ bitrate: 'custom', bitrateMbps: 4.5 }))?.page).toBe('stream');
+    expect(validateRdpForm(withStream({ fps: 'custom', customFps: 120 }))).toBeNull();
+    expect(validateRdpForm(withStream({ fps: 'custom', customFps: 121 }))?.page).toBe('stream');
+    expect(validateRdpForm(withStream({ fps: 'custom', customFps: Number.NaN }))).toEqual({ page: 'stream', message: '自定义帧率应为 10～120 之间的整数' });
   });
 
   it('固定分辨率的下拉：记录里的尺寸不在常见尺寸中时也列上', () => {
@@ -106,7 +135,7 @@ describe('保存远程桌面连接', () => {
       host: ' 10.1.0.50 ',
       user: 'Administrator',
       password: 'pw',
-      rdp: { ...DEFAULT_RDP, domain: ' CORP ', size: 'fixed', width: 1600, height: 900, clipboard: false, audio: 'off', cmdAsCtrl: false },
+      rdp: { ...DEFAULT_RDP, domain: ' CORP ', size: 'fixed', width: 1600, height: 900, clipboard: false, audio: 'off', cmdAsCtrl: false, scale: 125, quality: 'quality' },
     };
     const id = await saveRdpConnection(form, null, secrets);
     const s = byId(id);
@@ -116,7 +145,18 @@ describe('保存远程桌面连接', () => {
     expect(s.host).toBe('10.1.0.50');
     expect(s.port).toBe(3389);
     expect(s.keyId).toBeNull();
-    expect(s.rdp).toEqual({ domain: 'CORP', size: 'fixed', width: 1600, height: 900, clipboard: false, audio: 'off', cmdAsCtrl: false });
+    expect(s.rdp).toEqual({
+      domain: 'CORP',
+      size: 'fixed',
+      width: 1600,
+      height: 900,
+      clipboard: false,
+      audio: 'off',
+      cmdAsCtrl: false,
+      scale: 125,
+      quality: 'quality',
+      stream: DEFAULT_STREAM,
+    });
     expect(secrets.map.get(`${id}.password`)).toBe('pw');
   });
 

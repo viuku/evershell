@@ -1,0 +1,45 @@
+diff -ruN a/airhand-host/src/host/capture/dxgi.rs b/airhand-host/src/host/capture/dxgi.rs
+--- a/airhand-host/src/host/capture/dxgi.rs	2026-12-19 01:29:30
++++ b/airhand-host/src/host/capture/dxgi.rs	2026-12-19 01:29:30
+@@ -644,14 +644,34 @@
+         }
+         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+         let mut res: Option<IDXGIResource> = None;
+-        if let Err(e) = unsafe {
+-            self.dup
+-                .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res)
+-        } {
+-            if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+-                return Ok(CaptureUpdate::default());
++        // EverShell：AcquireNextFrame 等新画面的整段时间里都占着 D3D 设备的锁（开了多线程保护），编码器和采集共用这个设备。
++        // 画面静止时采集线程一轮接一轮地等，编码器几乎拿不到锁，建一个硬件编码器要 5～9 秒（第一帧就这么慢）。
++        // 上一次没等到新画面（静止）时改成不等待地查、查不到就在锁外睡一会儿；画面在动时照原样等（不多一点延迟）
++        thread_local! {
++            static IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++        }
++        let deadline = Instant::now() + timeout;
++        loop {
++            let wait = if IDLE.get() {
++                0
++            } else {
++                timeout.as_millis() as u32
++            };
++            match unsafe { self.dup.AcquireNextFrame(wait, &mut info, &mut res) } {
++                Ok(()) => {
++                    IDLE.set(false);
++                    break;
++                }
++                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
++                    IDLE.set(true);
++                    let now = Instant::now();
++                    if now >= deadline {
++                        return Ok(CaptureUpdate::default());
++                    }
++                    std::thread::sleep(Duration::from_millis(2).min(deadline - now));
++                }
++                Err(e) => return Err(anyhow!("AcquireNextFrame: {e}")),
+             }
+-            return Err(anyhow!("AcquireNextFrame: {e}"));
+         }
+         let mut update = CaptureUpdate::default();
+ 

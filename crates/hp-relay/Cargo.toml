@@ -1,0 +1,32 @@
+# 高性能模式的内嵌中继（docs/specs/high-performance-v2.md「第三步的施工图」）：把 airhand 的中转服务器
+# （vendor/airhand/airhand-server，打了补丁，见 vendor/README.md）当库用，被控端程序在一个固定的 UDP 端口上自带一个中继，
+# 同机的被控端用固定的控制码登记，EverShell 只填地址。
+# 不依赖 Tauri、不进 WASM（直接开 UDP 套接字）；跨平台，Mac 上编译和测试，将来在 Windows 的系统服务里用。
+[package]
+name = "hp-relay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 默认特性关着：不带 SQLite（固定控制码只记在内存里）、不带独立服务器程序的日志输出
+airhand-server = { path = "../../vendor/airhand/airhand-server" }
+airhand-proto = { path = "../../vendor/airhand/airhand-proto" }
+# 只用 udp::bind（收发缓冲区调大了的 UDP 套接字，和上游服务器一样）
+airhand-link = { path = "../../vendor/airhand/airhand-link", default-features = false }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
+rand = "0.9"
+zeroize = "1"
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+# 集成测试：被控端一侧（host::run、serve）和主控端（airhand-ctl）都用真的 airhand 链路连进程内的中继
+airhand-link = { path = "../../vendor/airhand/airhand-link", features = ["client"] }
+airhand-ctl = { path = "../airhand-ctl" }
+anyhow = "1"
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }

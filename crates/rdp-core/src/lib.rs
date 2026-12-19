@@ -7,26 +7,32 @@
 //! - [`cert`]、[`known`]：服务器证书的指纹和首次信任记录，在发出密码之前校验；
 //! - [`keymap`]、[`input`]：浏览器的按键、鼠标事件换成 RDP 的快速路径输入事件；
 //! - [`tls`]：宿主跑 TLS 用的 rustls 配置（只认指纹，但握手签名照常校验）；
-//! - [`session`]：连接和连上之后的收发循环，[`exit`]：会话为什么结束、该不该重连。
+//! - [`session`]：连接和连上之后的收发循环，[`exit`]：会话为什么结束、该不该重连；
+//! - [`drive`]：给自动安装用的内存虚拟盘（设备重定向通道），默认不公布；[`probe`]：自动安装确认「运行」窗口打开用的画面摘要。
 
 mod audio;
 pub mod cert;
 mod clipboard;
+pub mod drive;
 pub mod exit;
 mod frames;
 pub mod input;
 pub mod keymap;
 pub mod known;
+pub mod probe;
 pub mod session;
 pub mod tls;
 
 pub use cert::CertInfo;
+pub use drive::{DriveError, DriveEvent, DriveFiles};
 pub use exit::{Exit, ExitKind};
 pub use input::{Input, InputEvent, TypeTextError};
 // 宿主要实现这几个 trait 把自己的字节流接进来（tokio 下直接用 ironrdp-tokio 的 TokioStream）
 pub use ironrdp_async::{Framed, FramedRead, FramedWrite, StreamWrapper};
 pub use known::CertCheck;
-pub use session::{Command, ConnectError, Connected, Event, Options, Pointer, TlsUpgrade, Upgraded, connect, run};
+pub use session::{
+    Command, ConnectError, Connected, Event, H264Factory, Options, Pointer, Stats, TlsUpgrade, Upgraded, connect, run,
+};
 
 /// 服务器给的文字（证书上的名字、断开原因、剪贴板之外要显示的东西）是不可信输入（docs/handbook/security.md 红线）：
 /// 控制字符和改变文字方向、零宽的字符换成转义写法，超过 `max` 个字符的截断。

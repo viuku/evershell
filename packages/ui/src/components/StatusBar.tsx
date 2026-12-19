@@ -1,9 +1,12 @@
 import type { MonitorStore, SessionInfo, SessionStatus } from '../core/session-manager';
-import { useMaybeStore } from '../core/store';
+import { useMaybeStore, type Store } from '../core/store';
 import { AiBadge } from './ai/AiBadge';
 import { LegacyAlgorithmsBadge } from './LegacyAlgorithmsBadge';
 import { RdpLockPopover } from './rdp/RdpLockPopover';
 import { rdpFooter } from './rdp/rdp-text';
+import { rdpRatesText, type RdpRates } from '../core/rdp/stats';
+import type { StreamController } from '../core/stream/controller';
+import { streamFooter } from './stream/stream-text';
 
 const STATUS_TEXT: Record<SessionStatus, string> = {
   connecting: '正在连接…',
@@ -20,11 +23,17 @@ const STATUS_TEXT: Record<SessionStatus, string> = {
 export function StatusBar({
   session,
   monitor,
+  rates = null,
+  stream = null,
   onStopAi,
   onEditConnection,
 }: {
   session: SessionInfo | null;
   monitor: MonitorStore | null;
+  /** 远程桌面标签的性能信息（RdpController.rates） */
+  rates?: Store<RdpRates | null> | null;
+  /** 远程桌面标签的高性能模式（manager.stream）；高性能模式下状态条换成串流的 */
+  stream?: StreamController | null;
   onStopAi?: (sessionId: string) => void;
   onEditConnection?: (() => void) | null;
 }) {
@@ -42,7 +51,7 @@ export function StatusBar({
     );
   }
 
-  if (session.kind === 'rdp') return <RdpStatus session={session} />;
+  if (session.kind === 'rdp') return <RdpStatus session={session} rates={rates} stream={stream} />;
 
   const where = `${session.user}@${session.host}${session.port === 22 ? '' : `:${session.port}`}`;
   // 用户取消的连接（主机密钥、密码框点了取消）写“未连接”，不是“连接已断开”；圆点照样是断开的红色
@@ -90,10 +99,30 @@ export function StatusBar({
 }
 
 /**
- * 远程桌面标签的状态条（设计稿「状态栏」）：锁 · 圆点 · 已连接 · 用户名@主机 · 分辨率 · 剪贴板已共享。
+ * 远程桌面标签的状态条（设计稿「状态栏」）：锁 · 圆点 · 已连接 · 用户名@主机 · 分辨率 · 剪贴板已共享，右边是帧率、网速、延迟。
  * 单击锁或将指针悬停在锁上显示连接安全信息；自动重连等待时只写「正在等待重新连接…」
  */
-function RdpStatus({ session }: { session: SessionInfo }) {
+function RdpStatus({ session, rates, stream }: { session: SessionInfo; rates: Store<RdpRates | null> | null; stream: StreamController | null }) {
+  const r = useMaybeStore(rates);
+  const st = useMaybeStore(stream?.state ?? null);
+  const sr = useMaybeStore(stream?.rates ?? null);
+  if (st?.mode === 'performance') {
+    // 高性能模式：「已连接 · 高性能 · 主机 · 宽 × 高」，右边是「帧率 · 速度 · 延迟」
+    const f = streamFooter(session, st);
+    const failed = (session.status === 'error' || session.status === 'closed') && session.error;
+    return (
+      <footer className="footer">
+        <span className="footer__status">
+          <span className={`footer__dot footer__dot--${f.dot}`} />
+          {f.parts.join(' · ')}
+          {failed && <span className="muted ellipsis footer__detail" data-tip={session.error ?? undefined}>{` · ${session.error}`}</span>}
+        </span>
+        <span className="footer__right stream-footer__right">
+          {sr && <span data-tip="仅统计实际显示到屏幕上的帧">{rdpRatesText(sr)}</span>}
+        </span>
+      </footer>
+    );
+  }
   const f = rdpFooter(session);
   const rdp = session.rdp;
   return (
@@ -104,6 +133,11 @@ function RdpStatus({ session }: { session: SessionInfo }) {
         {f.parts.join(' · ')}
         {f.detail && <span className="muted ellipsis footer__detail" data-tip={f.detail}>{` · ${f.detail}`}</span>}
       </span>
+      {r && (
+        <span className="footer__right" data-tip={`画面静止时不传输，帧率为 0${r.video ? '；画面以 H.264 传输' : ''}`}>
+          {rdpRatesText(r)}
+        </span>
+      )}
     </footer>
   );
 }

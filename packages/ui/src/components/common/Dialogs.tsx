@@ -1,11 +1,12 @@
-import { createContext, Fragment, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { AiConfirmRequest } from '../../core/ai-channel';
 import { serverTextBlock } from '../../core/keyboard-interactive';
 import { hostKeyTypes, uniqueFingerprints, type AskableHostKeyProblem, type HostKeyDecision } from '../../core/known-hosts';
 import { legacyQuestionText, type LegacyDecision, type LegacyQuestion } from '../../core/legacy-algorithms';
-import { rdpCertText, type RdpCertDecision, type RdpCertQuestion } from '../../core/rdp/controller';
+import { rdpCertText, type RdpCertDecision, type RdpCertQuestion, type RdpLoginAnswer, type RdpLoginQuestion } from '../../core/rdp/controller';
 import type { KeyboardInteractiveRequest, LocalTextFile } from '../../types';
 import { CautionIcon } from './Icons';
+import { WindowsLoginDialog } from './WindowsLoginDialog';
 import { Modal } from './Modal';
 
 // 全局的小对话框：输入一个值、确认、问密码。用 Promise 包起来，调用处写成同步流程。
@@ -90,6 +91,8 @@ interface DialogsApi {
   hostKey(problem: AskableHostKeyProblem): Promise<HostKeyDecision>;
   /** 远程桌面证书没通过校验时的「安全警告」，同主机密钥：第一次连接给接受并保存 / 仅本次接受，证书变了只给更新 */
   rdpCert(question: RdpCertQuestion): Promise<RdpCertDecision>;
+  /** 远程桌面的用户名或密码不对时重新填写；取消返回 null */
+  rdpLogin(question: RdpLoginQuestion): Promise<RdpLoginAnswer | null>;
   /** 服务器只支持旧加密算法时的「安全警告」（docs/specs/legacy-algorithms.md）：允许并保存 / 仅本次允许，快速连接没有保存 */
   legacyAlgorithms(question: LegacyQuestion): Promise<LegacyDecision>;
   /** 二次验证：服务器问几项就几个输入框，返回每项的回答；取消、signal 中止返回 null。回答不保存 */
@@ -107,6 +110,7 @@ type PendingBody =
   | { kind: 'alert'; title: string; message: string; resolve(): void }
   | { kind: 'hostKey'; problem: AskableHostKeyProblem; resolve(v: HostKeyDecision): void }
   | { kind: 'rdpCert'; question: RdpCertQuestion; resolve(v: RdpCertDecision): void }
+  | { kind: 'rdpLogin'; question: RdpLoginQuestion; resolve(v: RdpLoginAnswer | null): void }
   | { kind: 'legacy'; question: LegacyQuestion; resolve(v: LegacyDecision): void }
   | { kind: 'verify'; opts: KeyboardInteractiveOptions; resolve(v: string[] | null): void }
   | { kind: 'aiConfirm'; request: AiConfirmRequest; resolve(v: boolean): void };
@@ -150,6 +154,7 @@ export function DialogsProvider({
       alert: (title, message) => new Promise((resolve) => push({ kind: 'alert', title, message, resolve })),
       hostKey: (problem) => new Promise((resolve) => push({ kind: 'hostKey', problem, resolve })),
       rdpCert: (question) => new Promise((resolve) => push({ kind: 'rdpCert', question, resolve })),
+      rdpLogin: (question) => new Promise((resolve) => push({ kind: 'rdpLogin', question, resolve })),
       legacyAlgorithms: (question) => new Promise((resolve) => push({ kind: 'legacy', question, resolve })),
       keyboardInteractive: (opts) =>
         new Promise((resolve) => {
@@ -204,6 +209,7 @@ export function DialogsProvider({
       {current?.kind === 'alert' && <AlertDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'hostKey' && <HostKeyDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'rdpCert' && <RdpCertDialog key={current.id} pending={current} done={pop} />}
+      {current?.kind === 'rdpLogin' && <RdpLoginDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'legacy' && <LegacyAlgorithmsDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'verify' && <VerifyDialog key={current.id} pending={current} done={pop} />}
       {current?.kind === 'aiConfirm' && <AiConfirmDialog key={current.id} pending={current} done={pop} />}
@@ -565,6 +571,29 @@ function PasswordDialog({ pending, done }: { pending: Extract<Pending, { kind: '
         </div>
       </form>
     </Modal>
+  );
+}
+
+/** 远程桌面用户名或密码不对时重新填写（所有者 2026-12-17 选的方案 A）；框和高性能模式的「验证 Windows 账户」共用 */
+function RdpLoginDialog({ pending, done }: { pending: Extract<Pending, { kind: 'rdpLogin' }>; done(): void }) {
+  const { question } = pending;
+  const finish = (v: RdpLoginAnswer | null) => {
+    pending.resolve(v);
+    done();
+  };
+  return (
+    <WindowsLoginDialog
+      name={question.name}
+      user={question.user}
+      canRemember={question.canRemember}
+      message="用户名或密码不正确，请重新输入"
+      error
+      rememberLabel="登录成功后记住"
+      note="使用 Microsoft 账户时，请输入账户密码，不能使用 PIN 码。多次输错可能导致账户暂时锁定。"
+      submitText="连接"
+      onSubmit={finish}
+      onCancel={() => finish(null)}
+    />
   );
 }
 

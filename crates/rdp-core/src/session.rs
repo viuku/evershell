@@ -12,6 +12,8 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::future::{Either, FutureExt as _, select};
 use futures_util::stream::{Stream, StreamExt as _};
@@ -29,6 +31,13 @@ use ironrdp_connector::{
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::{DeviceScaleFactor, DisplayControlMonitorLayout, MonitorLayoutEntry, MonitorOrientation};
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_egfx::CHANNEL_NAME as GRAPHICS_CHANNEL;
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::H264Decoder;
+use ironrdp_egfx::pdu::{
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+    CapabilitySet as GraphicsCapabilitySet, Codec1Type,
+};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::Action;
@@ -38,18 +47,21 @@ use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::write_buf::WriteBuf;
-use ironrdp_rdpsnd::client::{DVC_CHANNEL_NAME, Rdpsnd, RdpsndDvcState};
+use ironrdp_rdpsnd::client::{DVC_CHANNEL_NAME, NoopRdpsndBackend, Rdpsnd, RdpsndDvcState};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, SessionError};
+use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
 use zeroize::Zeroizing;
 
 use crate::audio::{self, Player};
 use crate::cert::{self, CertInfo};
 use crate::clipboard::{self, TextClipboard};
+use crate::drive::{DriveChannel, DriveEvent, DriveFiles};
 use crate::exit::{self, Exit, ExitKind};
 use crate::frames::{Frames, Rect};
 use crate::input::{Input, InputEvent, TypeTextError};
 use crate::known::{self, CertCheck};
+use crate::probe;
 use crate::untrusted;
 
 /// 报错里夹带的英文细节最多留这么多个字符
@@ -67,6 +79,38 @@ const CLIENT_NAME_MAX: usize = 15;
 /// 屏幕缩放比例（百分比）的有效范围，MS-RDPBCGR 和 MS-RDPEDISP 都规定超出时服务器忽略
 const SCALE_MIN: u32 = 100;
 const SCALE_MAX: u32 = 500;
+
+/// 造一个 H.264 解码器；造不出来返回 None。解码要用各平台系统自带的（自带解码库有专利和体积问题），所以由宿主给
+pub type H264Factory = Arc<dyn Fn() -> Option<Box<dyn H264Decoder>> + Send + Sync>;
+
+/// 会话跑起来以后的累计数，宿主随时可以读，隔一会儿读一次就能算出速率
+#[derive(Debug, Default)]
+pub struct Stats {
+    bytes: AtomicU64,
+    frames: AtomicU64,
+    video_frames: AtomicU64,
+}
+
+impl Stats {
+    /// 收到的字节数（TLS 解密后的）
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// 交给宿主的画面批数：一批是同一时刻画上去的，宿主那里就是一帧
+    pub fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    /// 服务器用 H.264 发来的画面数
+    pub fn video_frames(&self) -> u64 {
+        self.video_frames.load(Ordering::Relaxed)
+    }
+
+    fn add(counter: &AtomicU64, n: usize) {
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
 
 /// 连接参数。不实现 Debug：里面有密码
 pub struct Options {
@@ -89,10 +133,15 @@ pub struct Options {
     pub clipboard: bool,
     /// 开声音通道，在本机播放
     pub audio: bool,
+    /// 挂上设备重定向通道，以后可以用 [`Command::DriveShare`] 公布虚拟盘（[`crate::drive`]）。
+    /// 只挂通道、只报“支持驱动器”，不公布任何设备
+    pub drive: bool,
     /// known_hosts 全文，证书比对用
     pub known_hosts: String,
     /// 用户选了“仅本次接受”的证书指纹（`SHA256:…`），不写进记录
     pub trust_once: Option<String>,
+    /// 有它才向服务器报支持 H.264
+    pub h264: Option<H264Factory>,
     /// 告诉服务器的本机名，超过 15 个字符截断
     pub client_name: String,
 }
@@ -149,6 +198,7 @@ pub struct Connected<T> {
     stage: ActiveStage,
     factory: ConnectionActivationFactory,
     audio: Option<audio::Queue>,
+    pub stats: Arc<Stats>,
 }
 
 /// 宿主发给会话的指令
@@ -162,12 +212,22 @@ pub enum Command {
     Resize { width: u16, height: u16, scale: u32 },
     /// 本机剪贴板有新文字
     Clipboard(String),
+    /// 把这些文件放进虚拟盘并向 Windows 公布（`\\tsclient\EverShell`）；已经公布着的换掉内容。
+    /// 结果经 [`Event::Drive`] 报回：接受、拒绝，或这次连接没开虚拟盘
+    DriveShare(DriveFiles),
+    /// 虚拟盘用完了：清空内容，设备留着（[`crate::drive`] 说了为什么不撤）
+    DrivePark,
+    /// 撤掉虚拟盘，清空内容
+    DriveUnshare,
     /// 宿主画完了这么多字节的画面（[`Event::Frame`] 的 `rgba` 长度之和）
     Ack(usize),
     /// 换了接收画面的宿主（会话搬到别的窗口），要从头画：之前发出去的画面不再等回执，压着没发的作废，
     /// 先发 [`Event::Resized`]（当前大小，没变也发），再发一幅盖住整个桌面的 [`Event::Frame`]。
     /// 回压从这一幅重新算，之后的回执只算新宿主的
     Refresh,
+    /// 取画面上一块矩形的摘要（[`crate::probe::summarize`]，坐标是远程桌面的像素），经 [`Event::Probe`] 带着同一个 `id` 报回。
+    /// 自动安装用它确认「运行」窗口打开了再输入命令
+    Probe { id: u64, x: u16, y: u16, w: u16, h: u16 },
     Close,
 }
 
@@ -179,8 +239,12 @@ impl fmt::Debug for Command {
             Self::TypeText(text) => write!(f, "TypeText(<{} 个字符>)", text.chars().count()),
             Self::Resize { width, height, scale } => write!(f, "Resize({width} × {height}, {scale}%)"),
             Self::Clipboard(text) => write!(f, "Clipboard(<{} 个字符>)", text.chars().count()),
+            Self::DriveShare(files) => write!(f, "DriveShare(<{} 个文件>)", files.len()),
+            Self::DriveUnshare => f.write_str("DriveUnshare"),
+            Self::DrivePark => f.write_str("DrivePark"),
             Self::Ack(bytes) => write!(f, "Ack({bytes})"),
             Self::Refresh => f.write_str("Refresh"),
+            Self::Probe { id, x, y, w, h } => write!(f, "Probe({id}: {x},{y} {w} × {h})"),
             Self::Close => f.write_str("Close"),
         }
     }
@@ -191,7 +255,7 @@ impl fmt::Debug for Command {
 pub enum Event {
     /// 画面的一块，RGBA、不透明、行间无填充。宿主画完后回 [`Command::Ack`]
     Frame { x: u16, y: u16, w: u16, h: u16, rgba: Vec<u8> },
-    /// 桌面大小变了（或宿主发了 [`Command::Refresh`]），之后紧跟一幅整图
+    /// 桌面大小变了（或宿主发了 [`Command::Refresh`]），之后的第一块画面是整幅
     Resized { width: u16, height: u16 },
     Pointer(Pointer),
     /// 远程复制的文字，已去掉控制字符、换行统一成 `\n`
@@ -199,6 +263,10 @@ pub enum Event {
     /// 一段声音，交错的 16 位 PCM
     Audio { rate: u32, channels: u8, pcm: Vec<i16> },
     TypeTextError(TypeTextError),
+    /// 虚拟盘的状态和进度文件（进度是原始字节、不可信，见 [`DriveEvent::Progress`]）
+    Drive(DriveEvent),
+    /// [`Command::Probe`] 的结果
+    Probe { id: u64, summary: Vec<u8> },
 }
 
 /// 远程的鼠标指针
@@ -221,10 +289,13 @@ where
 {
     let mut framed = framed;
     let audio = opts.audio.then(audio::Queue::default);
+    let stats = Arc::new(Stats::default());
     let mut connector = channels(
         ClientConnector::new(connector_config(&opts, &opts.password), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
         opts.clipboard,
         audio.as_ref(),
+        opts.drive.then(|| opts.client_name.chars().take(CLIENT_NAME_MAX).collect()),
+        Graphics { h264: opts.h264.clone(), stats: stats.clone() },
     );
 
     let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector).await.map_err(|e| connect_error(&e))?;
@@ -297,6 +368,7 @@ where
         stage,
         factory,
         audio,
+        stats,
     })
 }
 
@@ -317,7 +389,9 @@ where
         frames: Frames::default(),
         dirty: Vec::new(),
         audio: conn.audio,
+        stats: conn.stats,
         sink,
+        size: (conn.width, conn.height),
         wanted: None,
         sent: Some((u32::from(conn.width), u32::from(conn.height), conn.scale)),
         closing: false,
@@ -338,7 +412,10 @@ struct Session<T, F> {
     /// 这一批画面更新的脏区，批末一起切块发出
     dirty: Vec<Rect>,
     audio: Option<audio::Queue>,
+    stats: Arc<Stats>,
     sink: F,
+    /// 宿主知道的桌面大小
+    size: (u16, u16),
     /// 宿主最近要的窗口大小和缩放比例，等调分辨率通道就绪后发
     wanted: Option<(u16, u16, u32)>,
     /// 上次发给服务器的桌面大小和缩放比例（已规整），同样的不重复发
@@ -404,13 +481,27 @@ where
                     backend.set_local(text);
                 }
             }
+            Command::DriveShare(files) => self.with_drive(|channel| channel.share(files)).await?,
+            Command::DriveUnshare => self.with_drive(DriveChannel::unshare).await?,
+            Command::DrivePark => {
+                self.with_drive(|channel| {
+                    channel.park();
+                    Vec::new()
+                })
+                .await?;
+            }
             Command::Ack(bytes) => {
                 let (w, h) = (self.image.width(), self.image.height());
                 if let Some((r, rgba)) = self.frames.ack(bytes, self.image.data(), w, h) {
+                    Stats::add(&self.stats.frames, 1);
                     (self.sink)(Event::Frame { x: r.x, y: r.y, w: r.w, h: r.h, rgba });
                 }
             }
             Command::Refresh => self.refresh(),
+            Command::Probe { id, x, y, w, h } => {
+                let summary = probe::summarize(self.image.data(), self.image.width(), self.image.height(), x, y, w, h);
+                (self.sink)(Event::Probe { id, summary });
+            }
             Command::Close => return Err(self.close().await),
         }
         Ok(())
@@ -421,23 +512,32 @@ where
             return Ok(());
         }
         let outputs = self.stage.process_fastpath_input(&mut self.image, events).map_err(|e| session_error(&e))?;
+        self.take_damage();
         self.outputs(outputs).await
     }
 
     async fn pdu(&mut self, action: Action, frame: &[u8]) -> Result<(), Exit> {
+        Stats::add(&self.stats.bytes, frame.len());
         let received_at = self.framed.last_read_at();
         let outputs = self
             .stage
             .process(&mut self.image, action, frame, received_at)
             .map_err(|e| session_error(&e))?;
+        self.take_damage();
         self.outputs(outputs).await
+    }
+
+    /// 记下这次处理改了哪些块。不用 [`ActiveStageOutput::GraphicsUpdate`]：图形通道的一帧只报一个外接矩形，
+    /// 左上角和右下角各变一点就成了整屏
+    fn take_damage(&mut self) {
+        let regions = self.stage.take_damage_regions();
+        self.dirty.extend(regions.iter().map(|r| Rect::inclusive(r.left, r.top, r.right, r.bottom)));
     }
 
     async fn outputs(&mut self, outputs: Vec<ActiveStageOutput>) -> Result<(), Exit> {
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(bytes) => self.write(&bytes).await?,
-                ActiveStageOutput::GraphicsUpdate(r) => self.dirty.push(Rect::inclusive(r.left, r.top, r.right, r.bottom)),
                 ActiveStageOutput::PointerDefault => (self.sink)(Event::Pointer(Pointer::Default)),
                 ActiveStageOutput::PointerHidden => (self.sink)(Event::Pointer(Pointer::Hidden)),
                 ActiveStageOutput::PointerBitmap(p) => (self.sink)(Event::Pointer(pointer(&p))),
@@ -449,7 +549,7 @@ where
                         message: Some("服务器要求转到其他计算机（负载均衡重定向），暂不支持".into()),
                     });
                 }
-                // 其余（服务器移动指针、会话信息、自动重连票据、网络探测结果等）用不上
+                // 其余（画面更新已由 take_damage 记下；服务器移动指针、会话信息、自动重连票据、网络探测结果等）用不上
                 _ => {}
             }
         }
@@ -487,6 +587,7 @@ where
                     self.frames.resized();
                     self.dirty.clear();
                     self.dirty.push(self.full_rect());
+                    self.size = (desktop_size.width, desktop_size.height);
                     (self.sink)(Event::Resized { width: desktop_size.width, height: desktop_size.height });
                     return Ok(());
                 }
@@ -503,25 +604,59 @@ where
     fn refresh(&mut self) {
         let (width, height) = (self.image.width(), self.image.height());
         self.dirty.clear();
+        self.size = (width, height);
         (self.sink)(Event::Resized { width, height });
         if let Some((r, rgba)) = self.frames.refresh(self.image.data(), width, height) {
             (self.sink)(Event::Frame { x: r.x, y: r.y, w: r.w, h: r.h, rgba });
         }
     }
 
-    /// 一批处理完：剪贴板、声音、调分辨率，最后出画面
+    /// 对虚拟盘通道做一件事，发出它要发的消息。这次连接没开虚拟盘时报 [`DriveEvent::Unavailable`]
+    async fn with_drive(&mut self, f: impl FnOnce(&mut DriveChannel) -> Vec<SvcMessage>) -> Result<(), Exit> {
+        let Some(channel) = self.stage.get_svc_processor_mut::<DriveChannel>() else {
+            (self.sink)(Event::Drive(DriveEvent::Unavailable));
+            return Ok(());
+        };
+        let messages = f(channel);
+        if !messages.is_empty() {
+            let bytes = self
+                .stage
+                .process_svc_processor_messages(SvcProcessorMessages::<DriveChannel>::new(messages))
+                .map_err(|e| session_error(&e))?;
+            self.write(&bytes).await?;
+        }
+        Ok(())
+    }
+
+    /// 一批处理完：剪贴板、虚拟盘、声音、调分辨率，最后出画面
     async fn after_batch(&mut self) -> Result<(), Exit> {
         self.clipboard().await?;
+        if let Some(channel) = self.stage.get_svc_processor_mut::<DriveChannel>() {
+            for event in channel.take_events() {
+                (self.sink)(Event::Drive(event));
+            }
+        }
         if let Some(queue) = &self.audio {
             for chunk in audio::drain(queue) {
                 (self.sink)(Event::Audio { rate: chunk.rate, channels: chunk.channels, pcm: chunk.pcm });
             }
         }
         self.resize().await?;
+        // 走图形通道时，换桌面大小不停用会话，只在通道里重置一下，整幅图跟着变了大小
+        let size = (self.image.width(), self.image.height());
+        if size != self.size {
+            self.size = size;
+            self.frames.resized();
+            (self.sink)(Event::Resized { width: size.0, height: size.1 });
+        }
         if !self.dirty.is_empty() {
             let dirty = std::mem::take(&mut self.dirty);
             let (w, h) = (self.image.width(), self.image.height());
-            for (r, rgba) in self.frames.flush(self.image.data(), w, h, &dirty) {
+            let blocks = self.frames.flush(self.image.data(), w, h, &dirty);
+            if !blocks.is_empty() {
+                Stats::add(&self.stats.frames, 1);
+            }
+            for (r, rgba) in blocks {
                 (self.sink)(Event::Frame { x: r.x, y: r.y, w: r.w, h: r.h, rgba });
             }
         }
@@ -667,7 +802,8 @@ fn connector_config(opts: &Options, password: &str) -> Config {
         // 声音放在本机，或者哪儿都不放（不留在远程计算机上）
         audio_playback_mode: Some(if opts.audio { AudioPlaybackMode::Client } else { AudioPlaybackMode::Disabled }),
         enable_audio_capture: false,
-        performance_flags: PerformanceFlags::default(),
+        // 默认值会关掉菜单动画和“拖动时显示窗口内容”。有了图形通道，这些动起来也不费多少流量
+        performance_flags: PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         // 批量压缩不开：xrdp 压缩后的数据 IronRDP 解不对（meatshell 踩过），局域网也用不着
@@ -676,8 +812,8 @@ fn connector_config(opts: &Options, password: &str) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        // 不开图形管线（EGFX / H.264）：要另带视频解码器
-        support_dyn_vc_gfx_protocol: false,
+        // 图形通道（EGFX）。不报的话 Windows 当成 RDP 7.1 以前的老客户端，退回一小块一小块的无损位图
+        support_dyn_vc_gfx_protocol: true,
         // 报 RDP 5 以上（IronRDP 0.12 及以前的固定值）；相对鼠标不开，用不着报更高的版本
         rdp_version: gcc::RdpVersion::V5_PLUS,
     }
@@ -719,9 +855,18 @@ fn platform() -> MajorPlatformType {
     }
 }
 
-/// 挂上通道：动态通道（调分辨率、声音）、剪贴板、声音的静态通道
-fn channels(connector: ClientConnector, clipboard: bool, audio: Option<&audio::Queue>) -> ClientConnector {
-    let mut drdynvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+/// 挂上通道：动态通道（调分辨率、声音）、剪贴板、声音的静态通道，和虚拟盘（`drive` 是告诉服务器的本机名）
+fn channels(
+    connector: ClientConnector,
+    clipboard: bool,
+    audio: Option<&audio::Queue>,
+    drive: Option<String>,
+    graphics: Graphics,
+) -> ClientConnector {
+    let mut drdynvc = DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
+        // 服务器可能关掉再开（重新激活、登录前后），每次从头来
+        .with_dynamic_channel_factory(GRAPHICS_CHANNEL, move || graphics.client());
     let mut connector = connector;
     if let Some(queue) = audio {
         // Windows 8 起先试动态通道，不行再走静态的 RDPSND；两个都挂上，共用一个队列
@@ -733,7 +878,55 @@ fn channels(connector: ClientConnector, clipboard: bool, audio: Option<&audio::Q
     if clipboard {
         connector = connector.with_static_channel(CliprdrClient::new(Box::new(TextClipboard::default())));
     }
+    if let Some(computer_name) = drive {
+        // Windows 只在客户端也报了静态声音通道 RDPSND 时才在设备重定向通道上说话（MS-RDPEFS 附录 A <1>）。
+        // 没开声音时挂一个什么都不放的：声音去向报的是“不放”，服务器也不会发声音过来
+        if audio.is_none() {
+            connector = connector.with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        }
+        connector = connector.with_static_channel(DriveChannel::new(computer_name));
+    }
     connector
+}
+
+/// 图形通道。解出来的画面由 ironrdp-session 合成到整幅图上，这里管报能力、记视频帧数
+#[derive(Clone)]
+struct Graphics {
+    h264: Option<H264Factory>,
+    stats: Arc<Stats>,
+}
+
+impl Graphics {
+    /// 通道每次打开都从头来。每个绘图面各用一个解码器：它们是各自独立的 H.264 流
+    fn client(&self) -> GraphicsPipelineClient {
+        let handler = Box::new(self.clone());
+        let Some(h264) = self.h264.clone() else {
+            return GraphicsPipelineClient::new(handler, None);
+        };
+        GraphicsPipelineClient::new(handler, h264()).with_h264_decoder_factory(Box::new(move || h264()))
+    }
+}
+
+impl GraphicsPipelineHandler for Graphics {
+    /// 从新到旧都报上，服务器挑它认识的最新的。要 H.264 的那几个，没有解码器时 ironrdp-egfx 会自己去掉，
+    /// 剩下的由 Windows 用 RemoteFX 渐进编码和 ClearCodec 发。都不报“小缓存”：缓存 100 MB，滚动、切换窗口时旧内容不用重传
+    fn capabilities(&self) -> Vec<GraphicsCapabilitySet> {
+        let v81 = if self.h264.is_some() { CapabilitiesV81Flags::AVC420_ENABLED } else { CapabilitiesV81Flags::empty() };
+        vec![
+            GraphicsCapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() },
+            GraphicsCapabilitySet::V10_6 { flags: CapabilitiesV104Flags::empty() },
+            GraphicsCapabilitySet::V10_5 { flags: CapabilitiesV104Flags::empty() },
+            GraphicsCapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() },
+            GraphicsCapabilitySet::V8_1 { flags: v81 },
+            GraphicsCapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
+        ]
+    }
+
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        if matches!(update.codec_id, Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2) {
+            Stats::add(&self.stats.video_frames, 1);
+        }
+    }
 }
 
 /// NLA：自己跑 CredSSP（而不是交给 connect_finalize），这样这一段的错误能单独归类
@@ -990,8 +1183,10 @@ mod tests {
             scale: 200,
             clipboard: true,
             audio: true,
+            drive: true,
             known_hosts: known_hosts.into(),
             trust_once,
+            h264: None,
             client_name: "evershell-test".into(),
         }
     }
@@ -1158,6 +1353,48 @@ mod tests {
         let text = format!("{:?}", Command::Clipboard("hunter2".into()));
         assert!(!text.contains("hunter2"), "{text}");
         assert_eq!(format!("{:?}", Command::Refresh), "Refresh");
+        let files = DriveFiles::new(vec![("install.ps1".into(), b"hunter2".to_vec())]).unwrap();
+        let text = format!("{:?}", Command::DriveShare(files));
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// 没挂虚拟盘通道的会话收到公布指令时报“不可用”，不出错、不断开
+    #[test]
+    fn drive_share_without_channel_is_unavailable() {
+        let files = DriveFiles::new(vec![("install.ps1".into(), b"x".to_vec())]).unwrap();
+        let mut events = Vec::new();
+        let commands = futures_util::stream::iter([Command::DriveShare(files), Command::DriveUnshare, Command::Close]);
+        let exit = run(connected(16, 16), commands, |event| events.push(event)).now_or_never().expect("内存流不会挂起");
+        assert_eq!(exit.kind, ExitKind::Closed);
+        assert_eq!(events, [Event::Drive(DriveEvent::Unavailable), Event::Drive(DriveEvent::Unavailable)]);
+    }
+
+    /// 开了虚拟盘时挂上设备重定向通道；没开声音也要挂一个静态声音通道（Windows 要求）
+    #[test]
+    fn drive_option_adds_rdpdr_and_rdpsnd() {
+        let names = |drive: bool, audio: bool| {
+            let opts = Options { drive, audio, ..options("", None) };
+            let queue = audio.then(audio::Queue::default);
+            let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            let graphics = Graphics { h264: None, stats: Arc::default() };
+            let connector = channels(
+                ClientConnector::new(connector_config(&opts, ""), client_addr),
+                false,
+                queue.as_ref(),
+                drive.then(|| "evershell-test".to_owned()),
+                graphics,
+            );
+            let mut names: Vec<String> = connector
+                .static_channels
+                .values()
+                .map(|c| String::from_utf8_lossy(c.channel_name().as_bytes()).trim_end_matches('\0').to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(false, false), ["drdynvc"]);
+        assert_eq!(names(true, false), ["drdynvc", "rdpdr", "rdpsnd"]);
+        assert_eq!(names(true, true), ["drdynvc", "rdpdr", "rdpsnd"]);
     }
 
     /// 不走连接流程，直接搭一个连好的会话：读的是空的内存流，写出的字节丢掉
@@ -1187,6 +1424,7 @@ mod tests {
             stage,
             factory: ConnectionActivationFactory::new(connector_config(&opts, ""), io_channel_id, user_channel_id),
             audio: None,
+            stats: Arc::default(),
         }
     }
 

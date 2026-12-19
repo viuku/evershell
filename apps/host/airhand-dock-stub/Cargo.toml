@@ -1,0 +1,16 @@
+# airhand-dock 的同名替身（高性能模式的被控端 apps/host，见 vendor/README.md「airhand 的被控端」）。
+# 上游的 airhand-dock（https://github.com/sqlpxc/airhand-dock）是本机回环的 USB/IP 服务器，经 usbip-win2
+# 把虚拟的 USB 键鼠、手柄、麦克风、摄像头插进系统。我们第一版不装 usbip-win2、不带这些虚拟设备，
+# 但 airhand 被控端的键鼠注入代码（vendor/airhand/airhand-host/src/host/input/）直接引用它的几个类型，
+# 所以给一个同名、同接口的空实现：打开一律失败、设备一律「没准备好」，注入自动走 SendInput。
+# 包名和库名与上游相同，被引用的源文件不用改一个字。
+[package]
+name = "airhand-dock"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "airhand_dock"
+path = "src/lib.rs"

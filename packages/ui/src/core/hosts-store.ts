@@ -53,9 +53,16 @@ export interface AdvancedOptions {
 export interface RdpOptions {
   /** 域，选填；空字符串表示不填 */
   domain: string;
-  /** 分辨率：跟随窗口大小，或固定 */
-  size: 'window' | 'fixed';
-  /** 固定分辨率时的宽高，200～8192 */
+  /**
+   * 分辨率：fixed 固定（width × height）；window 按窗口大小，连接时按当时的画面区域定、之后不变；
+   * follow 跟随窗口大小，调整窗口大小时跟着改（2026-12-18 从工具栏的「显示方式」挪过来）。
+   * 新建的连接默认固定 1920 × 1080（所有者 2026-12-18 定），以前默认 window
+   */
+  size: RdpSize;
+  /**
+   * 固定分辨率时的宽高，200～8192。工具栏里选「按窗口大小」时也记下当时定的宽高（size 仍为 window，
+   * 下次连接照样按那时的窗口定），切回「固定」时下拉框里先显示它
+   */
   width: number;
   height: number;
   /** 和本机共享文字剪贴板 */
@@ -64,23 +71,124 @@ export interface RdpOptions {
   audio: 'local' | 'off';
   /** ⌘ 键当作 Ctrl 键（只在 Mac 上有意义） */
   cmdAsCtrl: boolean;
+  /** Windows 的缩放（百分比），RDP_SCALES 里的一个。分辨率按屏幕的物理像素要，100 时同样大的窗口里能放下最多内容 */
+  scale: number;
+  /** 画质：smooth 流畅优先（用视频压缩）、quality 画质优先（不用）。都不动分辨率 */
+  quality: RdpQuality;
+  /** 高性能模式的设置（docs/specs/high-performance-v2.md）。后来加的；旧记录没有这一项时用 DEFAULT_STREAM */
+  stream: StreamOptions;
 }
+
+export type RdpQuality = 'smooth' | 'quality';
+export type RdpSize = 'fixed' | 'window' | 'follow';
+const RDP_SIZES: readonly RdpSize[] = ['fixed', 'window', 'follow'];
+
+/** 高性能模式的码率上限：default「自动」（30 Mbps），smooth 15 Mbps，high 80 Mbps，custom 用 bitrateMbps */
+export type StreamBitrate = 'default' | 'smooth' | 'high' | 'custom';
+
+export interface StreamOptions {
+  /** 默认启用：打开连接时直接进入高性能模式，不连远程桌面 */
+  auto: boolean;
+  bitrate: StreamBitrate;
+  /** 自定义码率（Mbps），整数，5～150 */
+  bitrateMbps: number;
+  /** 帧率：display 跟随本机显示器的刷新率，custom 用 customFps */
+  fps: 'display' | 'custom';
+  /** 自定义帧率（每秒多少帧），整数，10～120（高性能组件的协议上限是 120，2026-12-19 改；界面、数据校验一致） */
+  customFps: number;
+  /** 断开时锁定那台计算机 */
+  lockOnDisconnect: boolean;
+  /**
+   * 分辨率（2026-12-18 加）：fixed 固定为 width × height，display 与远程显示器相同。
+   * 连接期间把那台显示器临时调成这个分辨率、断开后还原（高性能组件不能改时只把画面缩放到这么大）。
+   * 新建的默认固定 1920 × 1080；以前存的 stream 没有这一项，读成 display（已有的连接不变）
+   */
+  resolution: StreamResolution;
+  /** 固定分辨率时的宽高，200～8192（同远程桌面） */
+  width: number;
+  height: number;
+  /**
+   * 缩放（2026-12-19 加）：连接期间把那台电脑的显示缩放临时调成这个百分比，断开后还原。RDP_SCALES 里的一个，默认 100。
+   * 以前存的没有这一项，读成 100（就是不改）
+   */
+  scale: number;
+}
+
+export type StreamResolution = 'fixed' | 'display';
+
+export const STREAM_MBPS_MIN = 5;
+export const STREAM_MBPS_MAX = 150;
+export const STREAM_FPS_MIN = 10;
+export const STREAM_FPS_MAX = 120;
+/** 分辨率的范围（远程桌面、高性能模式一样） */
+export const RDP_MIN_SIZE = 200;
+export const RDP_MAX_SIZE = 8192;
+
+export const DEFAULT_STREAM: StreamOptions = {
+  auto: false,
+  bitrate: 'default',
+  bitrateMbps: 50,
+  fps: 'display',
+  customFps: 120,
+  lockOnDisconnect: false,
+  resolution: 'fixed',
+  width: 1920,
+  height: 1080,
+  scale: 100,
+};
+
+function intIn(v: unknown, min: number, max: number, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(v)));
+}
+
+/**
+ * 高性能模式以前有、现在不用的设置（2026-12-19 旧做法退役时去掉）：读到时丢掉，不当成「以后版本加的字段」留着。
+ * access 是旧做法里「允许访问串流端口的范围」
+ */
+export const RETIRED_STREAM_FIELDS: readonly string[] = ['access'];
+
+/**
+ * 高性能模式的设置逐项检查：类型不对的用默认值，数字取整并限在范围内。只返回认识的字段（RETIRED_STREAM_FIELDS 也就丢了）；
+ * 不是对象时整份用默认值
+ */
+export function normalizeStream(raw: unknown): StreamOptions {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const d = DEFAULT_STREAM;
+  return {
+    // 只认 true：拿不准时按标准模式打开
+    auto: r.auto === true,
+    bitrate: r.bitrate === 'default' || r.bitrate === 'smooth' || r.bitrate === 'high' || r.bitrate === 'custom' ? r.bitrate : d.bitrate,
+    bitrateMbps: intIn(r.bitrateMbps, STREAM_MBPS_MIN, STREAM_MBPS_MAX, d.bitrateMbps),
+    fps: r.fps === 'display' || r.fps === 'custom' ? r.fps : d.fps,
+    customFps: intIn(r.customFps, STREAM_FPS_MIN, STREAM_FPS_MAX, d.customFps),
+    lockOnDisconnect: r.lockOnDisconnect === true,
+    // 已有的高性能设置（2026-12-18 以前存的，没有 resolution）照旧用远程显示器的分辨率；新的默认固定
+    resolution: r.resolution === 'fixed' || r.resolution === 'display' ? r.resolution : raw && typeof raw === 'object' && !Array.isArray(raw) && !('resolution' in r) ? 'display' : d.resolution,
+    width: intIn(r.width, RDP_MIN_SIZE, RDP_MAX_SIZE, d.width),
+    height: intIn(r.height, RDP_MIN_SIZE, RDP_MAX_SIZE, d.height),
+    scale: RDP_SCALES.includes(r.scale as number) ? (r.scale as number) : d.scale,
+  };
+}
+
+export const RDP_SCALES: readonly number[] = [100, 125, 150, 175, 200];
 
 export const DEFAULT_RDP: RdpOptions = {
   domain: '',
-  size: 'window',
+  size: 'fixed',
   width: 1920,
   height: 1080,
   clipboard: true,
   audio: 'local',
   cmdAsCtrl: true,
+  scale: 100,
+  quality: 'smooth',
+  stream: DEFAULT_STREAM,
 };
 
 /** 远程桌面的默认端口 */
 export const DEFAULT_RDP_PORT = 3389;
 
-const RDP_MIN_SIZE = 200;
-const RDP_MAX_SIZE = 8192;
 const RDP_DOMAIN_MAX = 255;
 /** 控制字符和会改变显示方向、看不见的格式字符 */
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
@@ -92,19 +200,22 @@ function rdpSize(v: unknown, fallback: number): number {
 
 /**
  * 远程桌面设置逐项检查：类型不对的用默认值，宽高取整并限制在 200～8192，域去掉控制字符、最长 255 个字符。
- * 只返回认识的 7 个字段（导入文件用它做白名单）；不是对象时整份用默认值
+ * 只返回认识的字段（导入文件用它做白名单），stream 也逐项检查（normalizeStream）；不是对象时整份用默认值
  */
 export function normalizeRdp(raw: unknown): RdpOptions {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const d = DEFAULT_RDP;
   return {
     domain: typeof r.domain === 'string' ? Array.from(r.domain.replace(CONTROL_CHARS, '')).slice(0, RDP_DOMAIN_MAX).join('') : d.domain,
-    size: r.size === 'window' || r.size === 'fixed' ? r.size : d.size,
+    size: RDP_SIZES.includes(r.size as RdpSize) ? (r.size as RdpSize) : d.size,
     width: rdpSize(r.width, d.width),
     height: rdpSize(r.height, d.height),
     clipboard: typeof r.clipboard === 'boolean' ? r.clipboard : d.clipboard,
     audio: r.audio === 'local' || r.audio === 'off' ? r.audio : d.audio,
     cmdAsCtrl: typeof r.cmdAsCtrl === 'boolean' ? r.cmdAsCtrl : d.cmdAsCtrl,
+    scale: RDP_SCALES.includes(r.scale as number) ? (r.scale as number) : d.scale,
+    quality: r.quality === 'smooth' || r.quality === 'quality' ? r.quality : d.quality,
+    stream: normalizeStream(r.stream),
   };
 }
 
@@ -222,10 +333,20 @@ export function normalizeHosts(raw: unknown, fallback: HostsData): HostsData {
   };
 }
 
-/** 连接清单里的远程桌面设置：认识的字段逐项检查；以后版本加的字段原样留着，免得写回时丢掉 */
-function withRdpDefaults(raw: unknown): RdpOptions {
-  const extra = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  return { ...extra, ...normalizeRdp(raw) };
+/**
+ * 连接清单里的远程桌面设置：认识的字段逐项检查；以后版本加的字段原样留着（stream 里的也是），免得写回时丢掉。
+ * stream 里退役的字段（RETIRED_STREAM_FIELDS）不算「以后版本加的」，丢掉
+ */
+export function withRdpDefaults(raw: unknown): RdpOptions {
+  const extra = isPlainObject(raw) ? raw : {};
+  const rdp = normalizeRdp(raw);
+  const streamExtra = isPlainObject(extra.stream) ? { ...extra.stream } : {};
+  for (const k of RETIRED_STREAM_FIELDS) delete streamExtra[k];
+  return { ...extra, ...rdp, stream: { ...streamExtra, ...rdp.stream } };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
 export const hostsStore = new VersionedStore<HostsData>('evershell.hosts.v1', EMPTY, normalizeHosts, HOSTS_VERSION);
@@ -262,6 +383,20 @@ export function updateServer(id: string, patch: Partial<ServerInput>): void {
     ...d,
     servers: d.servers.map((s) => (s.id === id ? { ...s, ...patch, updatedAt: Date.now() } : s)),
   }));
+}
+
+/**
+ * 改一台远程桌面连接的高性能模式设置（工具栏「画面」菜单、卸载组件后取消「默认启用」）。记录上别的字段、
+ * 以后版本加的字段都不动；不是远程桌面连接、记录不在时不改
+ */
+export function updateStreamSettings(id: string, patch: Partial<StreamOptions>): void {
+  if (hostsStore.readOnly) return;
+  const server = hostsStore.get().servers.find((s) => s.id === id);
+  if (!server || server.proto !== 'rdp') return;
+  const rdp = withRdpDefaults(server.rdp);
+  // rdp.stream 上以后版本加的字段原样留着，认识的逐项检查
+  const stream = { ...rdp.stream, ...normalizeStream({ ...rdp.stream, ...patch }) };
+  updateServer(id, { rdp: { ...rdp, stream } });
 }
 
 // ---------- 回收站 ----------
@@ -385,11 +520,11 @@ export function setFolderDeleted(id: string, deleted: boolean): void {
 
 /** 服务器在保险箱里的机密条目，和 core/connect.ts 的 secretKeys 一致（测试里核对） */
 export function serverSecretIds(id: string): string[] {
-  return [`${id}.password`, `${id}.privateKey`, `${id}.passphrase`];
+  return [`${id}.password`, `${id}.privateKey`, `${id}.passphrase`, `${id}.stream`];
 }
 
 /**
- * 清理回收站：进回收站满 30 天的服务器，删掉它在保险箱里保存的密码、私钥、口令。
+ * 清理回收站：进回收站满 30 天的服务器，删掉它在保险箱里保存的密码、私钥、口令、高性能模式的凭据。
  * 记录本身保留（deletedAt 是墓碑，同步靠它把删除传给其他设备），只是不再列出、不能恢复；文件夹没有机密，只隐藏。
  * 连接管理器打开时和之后每小时调用一次；主窗口启动时也可以调。返回删掉的机密条数。
  * 连接清单是更新版本写的（只读）时不清理：看不懂新版本的规则，不动它的机密。

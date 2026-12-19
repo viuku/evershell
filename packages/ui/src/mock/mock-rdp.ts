@@ -11,6 +11,7 @@ import {
   type RdpInputEvent,
   type RdpPlatform,
   type RdpSession,
+  type RdpStats,
 } from '../types';
 
 // 假的远程桌面，网页端 ?mock 预览用：画一张假桌面（蓝色渐变背景、一个标题为「此电脑」的普通窗口、底部任务栏），
@@ -325,6 +326,8 @@ class MockRdpSession implements RdpSession {
   private readonly held = new Set<string>();
   private caps = false;
   private ended = false;
+  private statsAt = Date.now();
+  private readonly totals = { bytes: 0, frames: 0, videoFrames: 0 };
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   /** 推送给谁；暂停（detach）之后为 null，小消息排进 paused */
   private handlers: RdpHandlers | null;
@@ -336,6 +339,7 @@ class MockRdpSession implements RdpSession {
     handlers: RdpHandlers,
     /** 本页所有还在的假会话，按 ref 找（adopt 用） */
     private readonly registry: Map<string, MockRdpSession>,
+    private readonly video: boolean,
   ) {
     this.handlers = handlers;
     registry.set(this.ref, this);
@@ -398,6 +402,18 @@ class MockRdpSession implements RdpSession {
 
   // 假桌面不积压，不用回执
   ack(): void {}
+
+  /** 编一组会变的累计数，看性能信息的样子 */
+  async stats(): Promise<RdpStats> {
+    const now = Date.now();
+    const secs = (now - this.statsAt) / 1000;
+    this.statsAt = now;
+    const wave = Math.sin(now / 3000);
+    this.totals.frames += Math.round((26 + 4 * wave) * secs);
+    this.totals.bytes += Math.round((3.2 + wave) * 1024 * 1024 * secs);
+    if (this.video) this.totals.videoFrames = this.totals.frames;
+    return { ...this.totals, latencyMs: 32 + 6 * wave };
+  }
 
   close(): void {
     if (this.ended) return;
@@ -500,7 +516,7 @@ export function createMockRdp(): RdpPlatform {
       const cert = checkCert(opts);
       await wait(200, opts.signal);
       if (!opts.user || !opts.password || opts.password === 'wrong') throw new RdpAuthError();
-      return new MockRdpSession(cert, opts.host, handlers, sessions);
+      return new MockRdpSession(cert, opts.host, handlers, sessions, opts.video);
     },
     async adopt(ref: string, _facts: RdpFacts, handlers: RdpHandlers): Promise<RdpSession> {
       await wait(30);

@@ -74,10 +74,11 @@ export function useTerminalLook(): { look: TerminalLook; resolved: ResolvedSchem
   return { look, resolved, scheme, style };
 }
 
-/** 会话连接时要问人的弹框（主机密钥、远程桌面证书、旧加密算法、密码、二次验证）都在本窗口弹；模态窗全部关掉后焦点还给当前终端 */
+/** 会话连接时要问人的弹框（主机密钥、远程桌面证书、远程桌面重新登录、旧加密算法、密码、二次验证）都在本窗口弹；模态窗全部关掉后焦点还给当前终端 */
 export function useSessionPrompts(manager: SessionManager, backend: SshBackend, dialogs: Dialogs): void {
   useEffect(() => manager.setHostKeyPrompt((problem) => dialogs.hostKey(problem)), [manager, dialogs]);
   useEffect(() => manager.setRdpCertPrompt((question) => dialogs.rdpCert(question)), [manager, dialogs]);
+  useEffect(() => manager.setRdpLoginPrompt((question) => dialogs.rdpLogin(question)), [manager, dialogs]);
   // 服务器只支持旧加密算法时的确认框（docs/specs/legacy-algorithms.md）
   useEffect(() => manager.setLegacyPrompt((question) => dialogs.legacyAlgorithms(question)), [manager, dialogs]);
   useEffect(() => manager.setPasswordPrompt((target) => askServerPassword(target, backend.secrets, dialogs)), [manager, backend, dialogs]);

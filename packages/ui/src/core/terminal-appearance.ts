@@ -89,8 +89,9 @@ export interface TerminalAppearance {
   fontFamily: string | null;
 }
 
+/** 默认背景是「深海蓝」（所有者 2026-12-19 定，原来是「跟随系统」）；只影响没保存过外观的使用者 */
 const DEFAULT_APPEARANCE: TerminalAppearance = {
-  preset: 'system',
+  preset: 'navy',
   custom: { bg: '#1E2B24', fg: '#D5E4D9' },
   fontSize: 12.5,
   fontFamily: null,

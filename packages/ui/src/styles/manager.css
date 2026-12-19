@@ -299,6 +299,12 @@
   min-width: 0;
 }
 
+/* 远程桌面连接的「高性能」页：下拉框不撑满一行 */
+.stream-settings .edit__stack > .edit__select,
+.stream-settings .edit__stack > .edit__hostRow {
+  align-self: flex-start;
+}
+
 .edit__inlineLabel {
   display: flex;
   align-items: center;

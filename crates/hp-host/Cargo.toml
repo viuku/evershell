@@ -1,0 +1,38 @@
+# 高性能模式的被控端一侧，与平台无关的组装（docs/specs/high-performance-v2.md「整条链路」）：
+# 内嵌中继（hp-relay）+ 同一端口上的登记通道（hp-enroll 的服务端）+ 已配对列表 + 只放行已配对公钥的准入（Gate）。
+# Windows 上的服务、会话进程、采集编码、DPAPI、Windows 验证以后在别处接进来，这里不依赖 Tauri、不碰平台接口。
+# 不进 WASM（开 UDP 套接字）；Mac 上编译和测试。
+[package]
+name = "hp-host"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+hp-relay = { path = "../hp-relay" }
+hp-enroll = { path = "../hp-enroll" }
+hp-control = { path = "../hp-control" }
+# 只用被控端准入（Gate、Identity）；和 hp-relay、airhand-ctl 用的是同一份
+airhand-link = { path = "../../vendor/airhand/airhand-link", default-features = false, features = ["client"] }
+airhand-proto = { path = "../../vendor/airhand/airhand-proto" }
+# 已配对列表的文件格式（JSON）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+zeroize = "1"
+tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "macros"] }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+# 整条链路的集成测试：主控端用 airhand-ctl（登记 + 连接），被控端的 Windows 验证用 hp-enroll 的测试替身
+hp-enroll = { path = "../hp-enroll", features = ["test-util"] }
+airhand-ctl = { path = "../airhand-ctl" }
+airhand-link = { path = "../../vendor/airhand/airhand-link", features = ["client"] }
+# 测试里的中间人代理：自己出一张证书终结 TLS，再转发内层的字节
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
+anyhow = "1"
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }

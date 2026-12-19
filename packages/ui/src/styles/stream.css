@@ -1,0 +1,294 @@
+/* 高性能模式（components/stream/，设计稿第 8 节，docs/specs/high-performance-v2.md「界面」）：
+   视频占位、画面中间的卡片、右下角的进度卡、各个说明框 */
+
+/* 远程桌面标签的外壳：里面是远程桌面或高性能模式的画面，右下角的卡片以它为准定位 */
+.remote-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* ---------- 视频 ---------- */
+
+.stream-area {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+/* 视频的占位：后端把视频画在网页下面的原生图层上，有画面时这一块透明，周围用阴影涂上底色 */
+.stream-hole {
+  position: absolute;
+  outline: none;
+  background: #000;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.stream-hole--live {
+  background: transparent;
+  box-shadow: 0 0 0 9999px #000;
+  /* 远程指针按高性能组件发来的形状设成本机指针（StreamView 写在 style.cursor 上），还没收到时用默认箭头 */
+  cursor: default;
+}
+
+/* 视频显示时，占位往上的每一层祖先都透明（components/stream/stream-layout.ts 的 seeThrough 加、撤），其他标签不受影响 */
+.stream-see-through {
+  background: transparent !important;
+}
+
+/* 工具栏上的「标准 | 高性能」 */
+.rdp-tb__mode {
+  flex: none;
+  margin: 0 1px;
+}
+
+/* ---------- 画面中间的卡片 ---------- */
+
+.stream-card {
+  width: 300px;
+}
+
+.stream-card__detail {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* ---------- 「画面」菜单里的码率滑块 ---------- */
+
+.stream-picture {
+  width: 270px;
+}
+
+.stream-picture__hint {
+  padding: 0 8px 5px 24px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* ---------- 右下角的卡片：进度（不挡 Windows 弹出的窗口） ---------- */
+
+.stream-corner {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 8;
+  width: 292px;
+  max-width: calc(100% - 28px);
+  box-sizing: border-box;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sheet);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  /* 可以拖到别处；触屏上也不让浏览器拿去滚动 */
+  cursor: default;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.stream-corner__title {
+  margin: 0 0 9px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.stream-corner__status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.stream-corner__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.stream-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--field);
+  list-style: none;
+}
+
+.stream-steps__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stream-steps__item--todo {
+  color: var(--muted);
+}
+
+.stream-steps__mark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.stream-steps__item--done .stream-steps__mark {
+  color: var(--ok);
+}
+
+.stream-steps__item--now .stream-steps__mark {
+  color: var(--accent);
+}
+
+.stream-steps__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fieldline);
+}
+
+.stream-steps__hint {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* ---------- 弹窗 ---------- */
+
+.stream-dialog .dialog-body {
+  gap: 11px;
+  font-size: 12.5px;
+}
+
+.stream-dialog__note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.stream-dialog__actions {
+  align-items: center;
+}
+
+.stream-dialog__aside {
+  margin-right: auto;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+/* ---------- 状态条：网络停顿 ---------- */
+
+.stream-footer__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 正在远程桌面里输入命令时的「请勿操作键盘和鼠标」 */
+.stream-steps__hint--warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+/* ---------- 说明框、卡片、菜单的细节（设计稿第 8 节） ---------- */
+
+/* 进度卡步骤下面的一行说明：「使用该连接保存的账户「user」，仅首次需要」 */
+.stream-corner__note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 说明框（8.3）里加粗的第一句 */
+.stream-dialog .hostkey__text p.stream-alert__lead {
+  font-weight: 600;
+}
+
+/* 安装框左下角的「获取安装包…」：次要的文字链接（8.2a 方案二） */
+.stream-dialog__link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+}
+
+.stream-dialog__link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.stream-dialog__link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.stream-dialog__link:disabled {
+  color: var(--muted);
+}
+
+/* 画面中间卡片的标题前的警告图标（8.4b、8.4c） */
+.stream-card__caution {
+  flex: none;
+}
+
+/* 失败卡片比「正在连接」宽一些，放得下两行说明 */
+.stream-card--wide {
+  width: 380px;
+}
+
+/* 「画面」菜单里缩放一组不能用时（会话还不能改那台电脑的显示器）：按钮变灰，下面一行说明原因 */
+.rdp-display__scale:disabled {
+  border-color: var(--line);
+  color: var(--muted);
+  opacity: 0.6;
+}
+
+.rdp-display__scale--on:disabled {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: #fff;
+}
+
+/* 「画面」菜单最下面一句「更改后立即生效，画面不中断」 */
+.stream-picture__foot {
+  margin-top: 4px;
+  padding: 6px 8px 2px 24px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* 连接设置「高性能」页里授权、组件两块的说明行 */
+.stream-settings__line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.stream-corner--wide {
+  width: 344px;
+}

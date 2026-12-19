@@ -185,11 +185,13 @@ function isMonitor(x: unknown): boolean {
 // ---------- 能不能移、确认框的文字 ----------
 
 /** 暂时不能移动的原因：connecting 正在连接（含远程桌面等自动重连的倒计时）；transfer 该会话的文件传输还没完成 */
-export type MoveBlock = 'transfer' | 'connecting';
+export type MoveBlock = 'transfer' | 'connecting' | 'stream';
 
 export const MOVE_BLOCK_TEXT: Record<MoveBlock, string> = {
   transfer: '文件传输完成后才能移动该会话',
   connecting: '连接建立后才能移动该会话',
+  // 视频画在主窗口的原生图层上，小窗里没有
+  stream: '高性能模式下无法移动该会话，请先切换到标准模式',
 };
 
 /** 能移动返回 null。两样都占着时先说正在连接 */

@@ -12,6 +12,7 @@ import './styles/monitor.css';
 import './styles/sync.css';
 import './styles/ai.css';
 import './styles/rdp.css';
+import './styles/stream.css';
 import { AiAccessDialog } from './components/ai/AiAccessDialog';
 import { DialogsProvider, useDialogs } from './components/common/Dialogs';
 import { TooltipLayer } from './components/common/Tooltip';
@@ -19,7 +20,7 @@ import { ContextMenu, type ContextMenuState, type MenuItem } from './components/
 import { RemoteEditContext, type RemoteEditApi } from './components/editor/remote-edit-context';
 import { ConnectionManager } from './components/manager/ConnectionManager';
 import { InfoTabView } from './components/monitor/InfoTabView';
-import { RdpView } from './components/rdp/RdpView';
+import { RemoteTab } from './components/stream/RemoteTab';
 import { EditConnectionDialog, type EditPage } from './components/manager/EditConnectionDialog';
 import { NewTabPage } from './components/newtab/NewTabPage';
 import type { BottomTab } from './components/panels/BottomPanels';
@@ -279,7 +280,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
   }, [manager, activeId, pairIds]);
   const [editing, setEditing] = useState<ServerRecord | null>(null);
   /** 连接设置先显示哪一页：状态栏旧算法说明框里的「连接设置…」直接到「高级」页 */
-  const [editPage, setEditPage] = useState<EditPage | undefined>();
+  const [editPage, setEditPage] = useState<EditPage | 'stream' | undefined>();
   const [aiOpen, setAiOpen] = useState(false);
   const hosts = useStore(hostsStore);
   const savedServer = getServer(hosts, session?.serverId);
@@ -998,7 +999,7 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
               onReconnect={() => void reconnect(session)}
             />
           ) : session && activeRdp ? (
-            <RdpView
+            <RemoteTab
               key={session.id}
               manager={manager}
               session={session}
@@ -1026,6 +1027,8 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
             <StatusBar
               session={session}
               monitor={monitor}
+              rates={session ? (manager.rdp(session.id)?.rates ?? null) : null}
+              stream={session ? manager.stream(session.id) : null}
               onStopAi={stopAi}
               onEditConnection={
                 editableServer
@@ -1067,11 +1070,23 @@ function AppInner({ backend, menuExtras, windowButtonsInset }: AppProps) {
             backend={backend}
             target={{ mode: 'edit', server: editing }}
             initialPage={editPage}
+            streamTab={manager.rdpTabOf(editing.id) !== null}
             onClose={() => {
               setEditing(null);
               setEditPage(undefined);
             }}
             onSaved={() => {}}
+            onStreamTool={(serverId, action) => {
+              // 更新、卸载高性能组件（设计稿 8.5）要经这台电脑开着的远程桌面标签做（没开着时设置页里按钮不可用，这里只是兜底）
+              const tab = manager.rdpTabOf(serverId);
+              const ctl = manager.stream(tab);
+              if (!tab || !ctl) {
+                void dialogs.alert('无法完成操作', '需先打开该连接，再进行此操作。');
+                return;
+              }
+              manager.activate(tab);
+              ctl.enroll.maintain(action === 'hostUpdate' ? 'update' : 'uninstall');
+            }}
           />
         )}
         {syncOpen && <SyncDialog onClose={() => setSyncOpen(false)} />}

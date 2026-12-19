@@ -103,9 +103,91 @@ wasm32 下 getrandom 不开浏览器后端就编不过。2026-12-09 的情况：
 
 `crates/rdp-core` 自己不调 tokio（运行时无关，由宿主驱动），但 `cargo tree -p rdp-core --target aarch64-apple-darwin -i tokio` 能看到 tokio：IronRDP 依赖的 sspi 在 macOS、iOS 上无条件依赖 async-dnssd（苹果的 DNS 服务发现，Kerberos 找域控用）和 tokio。WASM、Windows、Linux 上没有。对桌面端没影响（本来就用 tokio）；手机版开工时要留意 iOS 上多出来的这两个包。`scripts/check-guards.sh` 查的是 rdp-core 自己的代码，不受它影响。
 
+### 远程桌面不报支持图形通道，Windows 就一小块一小块地刷（2026-12-17）
+
+- **症状**：连真机（Windows 11，2574 × 1544）时画面从上往下一格一格出来，没有动画。延迟几十毫秒、带宽约 5 MB/s，网络不算差。
+- **原因**：`support_dyn_vc_gfx_protocol: false`，而且 `bitmap: None`（也就没报 RemoteFX）。Windows 把我们当成老客户端，退回一小块一小块的无损位图，流量大，也没有“一帧”的概念，收到多少画多少。
+- **怎么看出来的**：Windows 的事件日志 `Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational`，连接后的 163 号事件写着“客户端支持 RDP 7.1 或更低版本的协议”。
+- **处理**：报上这一项，并在动态通道里注册 `ironrdp-egfx` 的 `GraphicsPipelineClient`（两样缺一不可：只报不注册会黑屏）。解码、合成由 ironrdp-session 做。走图形通道时有两点和位图不同：换桌面大小不停用会话，只是整幅图变了大小，要自己比对后报给界面；`GraphicsUpdate` 一帧只给一个外接矩形，改用 `take_damage_regions()` 拿准确的块。
+- **速度**（2026-12-17 在所有者的 Mac 上量，数据是合成的，画面约 2574 × 1544）：RemoteFX 渐进编码整屏解码加合成约 50 毫秒，800 × 600 的窗口约 6 毫秒；H.264 整屏解码约 1.5 毫秒，转成 RGBA 约 6 毫秒。把整屏 RGBA 送进网页并画出来，每秒能到 150 帧以上，界面这头不是瓶颈。
+- **H.264 的范围标记**：MS-RDPEGFX 规定全范围，但码流里不一定写。VideoToolbox 的输出格式要跟着码流声明的选（`420f` / `420v`），选错了系统会自己换算一遍，黑白都偏。`h264.rs` 的测试守着这一点。
+
+### 远程桌面刚连上就被抢回本机屏幕（2026-12-18）
+
+在一台装着 UU 远程的 Windows 11 上，远程桌面连上不到半秒就断开，报「该会话已在其他连接中登录」。Windows 的事件日志（TerminalServices-LocalSessionManager）里，同一个会话先接到远程桌面，0.2～0.3 秒后又「重新连接成功」，来源写「本地」：有程序把会话切回了本机屏幕。当时 UU 远程正连着；断开它以后再连两次，都一直连着没被抢走。碰到这个提示先查有没有别的远程控制软件连着，不是密码错，也不是 EverShell 断的。
+
+### 一口气输入超过 50 个字符，前面的字会被后面的盖掉（2026-12-18）
+
+Windows 的键盘缓冲区放得下 100 个按键事件，一个字符是按下、松开两个。「以键盘方式输入」原来把整段文字一次发出去，第 51 个字符起就从头覆盖：真机上 82 个字符的命令，第 7～32 个变成了第 57～82 个，两次结果一样。现在每批 10 个字符、停 50 毫秒（`rdp_core::input::type_batches` 和桌面端的 `type_paced`）。假服务器照单全收，测不出这个问题。
+
+### 直接加在元素上的类名会被重新渲染冲掉（2026-12-18）
+
+高性能模式要让视频占位往上的每一层都透明，类名是用 `classList.add` 加的。祖先里有一层的 `className` 跟着全屏状态变，React 重新渲染时整个覆盖，透明的类名没了，底色盖住下面的原生画面：进全屏后一片白，退出也不恢复。现在用 MutationObserver 盯着这些祖先，被冲掉就补回去（`components/stream/stream-layout.ts` 的 `seeThrough`）。网页版 `?mock` 里切一下全屏就能看出来。
+
+### 经远程桌面在 Windows 上跑的脚本：先自己在真 Windows 上跑，再请所有者试（2026-12-18）
+
+2026-12-18 旧做法的安装脚本，所有者陪着试了五轮，每轮只暴露一个问题，其中三个不需要远程桌面就能发现。以后改经远程桌面跑的脚本（现在是高性能组件的启动器 `apps/desktop/src-tauri/src/stream/host/host-setup.ps1`）和它的调度代码，先做这几件，都经 SSH、不用人点：
+
+- 语法：把脚本传到 Windows，用 `[Management.Automation.Language.Parser]::ParseInput` 解析，看错误数。
+- 流程：把脚本和它要的文件放进一个本地目录、把脚本里的虚拟盘路径指过去，以管理员 SSH 会话运行，跑一遍每种动作，最后核对服务、目录、防火墙规则、注册表有没有残留（SSH 会话里请求提升会直接以管理员令牌运行，不出确认框）。
+
+只有「运行」窗口、「用户账户控制」、提升后能不能读虚拟盘这几样必须有人在远程桌面里配合。
+
+- **PowerShell 里函数名别用单个字母。** `r`、`h` 是自带的别名（`Invoke-History`、`Get-History`），别名比函数优先。旧做法的引导程序里叫 `R`、`H` 的两个函数实际没被调用，提升后的那一半一启动就退出。
+- **经 SSH 给 PowerShell 传数据，要从 `$input` 取，不能自己读 `[Console]::In`**（2026-12-18 真机）。PowerShell 带着命令启动、标准输入又被接管时，宿主自己有一个线程在读标准输入；内容比它晚到一点，自己读的那一方就永远等不到，脚本一行都不输出。马上传大约十次卡一两次，晚 2 秒传必卡（网络慢时就是这样），系统自带的 ssh 客户端也一样，`-InputFormat None` 不管用。改成 `$l=@($input)`（要等标准输入关掉才给齐，所以写完必须发 EOF）后，各种延迟 73 次全成。卡住的进程不会自己退出，试验后要清掉。
+- **Windows 的 sshd 在连接断开后不结束子进程**（2026-12-18 真机），脚本往标准输出写也不报错，所以「断开 SSH」取消不了任何事。要能取消，得在同一条连接上另跑一条命令去通知它（例如置位一个只有管理员能打开的信号）。
+- **从 SSH 里查不到显示器当前的分辨率**（2026-12-18）：`Win32_VideoController` 在 SSH 的会话里一直报原来的值。
+
+### 虚拟盘：Windows 开着文件时别作废它的文件号，重新公布要换设备号（2026-12-18）
+
+2026-12-18 真机上经远程桌面跑安装脚本时碰到的两件事，假服务器都测不出来：
+
+- 脚本刚往进度文件里写了第一行，EverShell 就换文件（撤掉其中一个文件）并把所有打开着的文件号作废了。Windows 接着拿那个文件号来问，得到「无效」之后就再没有任何请求，脚本卡死，界面等 60 秒后报「没有回应」。现在已经公布着时换文件是就地更新，文件号不动（`MemDrive::set_files`）。真机上已验证。
+- **撤掉设备以后别在同一次连接里再公布。** 用同一个设备号，Windows 不回复；换一个新号，Windows 回「成功」，但 `\\tsclient\EverShell` 仍然指着撤掉的那个，访问它的 PowerShell 卡在系统调用里，连 `Stop-Process` 都结束不了，要等远程桌面断开才退出。所以公布过就留到连接断开，一件事做完只清空内容（`DriveChannel::park`），下一件事就地放文件。
+- Windows 11 默认用「终端」开命令行窗口，`-WindowStyle Minimized` 对它无效，画面中间会开一个大黑窗口。「运行」里的命令前面加 `conhost`，用老的控制台窗口（`stream/host/installer.rs` 的 `RUN_COMMAND`）。【待实测】
+
+排查办法：启动 EverShell 时设 `RUST_LOG=info,rdp_core=debug,ironrdp_rdpdr=debug`，日志里有通道上收到的每条请求（不含我们发出去的内容）。
+
+### 远程桌面的虚拟盘：设备重定向通道（RDPDR）的几处规矩（2026-12-18）
+
+经远程桌面安装高性能组件要在远程桌面会话里把启动器和安装包交给 Windows，用的是 `crates/rdp-core/src/drive.rs` 的内存虚拟盘（`\\tsclient\EverShell`）。查协议和 ironrdp-rdpdr 0.9.1 源码时碰到的：
+
+- **必须同时报静态声音通道 RDPSND**，不然 Windows 在 RDPDR 上一句话都不说（MS-RDPEFS 附录 A 的 <1>）。没开声音时挂一个 `NoopRdpsndBackend`，声音去向仍报“不放”。
+- **会话中途公布可以**：客户端“在新的文件系统出现时随时可以”发 Client Device List Announce（MS-RDPEFS 3.2.5.2.1，只能带之前没公布过的设备，规则在 3.2.5.1.9）；撤掉发 Client Drive Device List Remove（3.2.5.2.2），只能在收到服务器对该设备的回复之后发。ironrdp-rdpdr 的 `add_dynamic_drive`、`remove_drive` 已按这个时序处理（登录前先记着，登录后再公布；回复没到就等回复再撤）。但“支持驱动器”这项能力**只能在连接时报**，中途补不上，所以通道要一开始就挂着（`with_drives(None)`：报能力、不带设备）。
+- **IronRDP 的静态通道一报错，整个会话就以协议错误结束**（ironrdp-session 把通道的错误原样往上抛）。虚拟盘的通道包了一层，错误吞掉、那条消息不回复，远程桌面照常。
+- **静态通道默认不限消息大小**：ironrdp-svc 按服务器声明的总长度一片片攒，不设上限。包的那层用 `max_message_size` 设了 4 MB，超了在拼包前拒绝（这时会话会断，所以取得宽松）。
+- **写请求的偏移全是 1 表示追加**（MS-RDPEFS 2.2.1.4.4，客户端报的版本是 13 时）。
+- **目录变化通知不回复**：和 FreeRDP 一样，让 Windows 一直挂着，盘撤掉时作废。
+- **盘名**：Windows 11、Server 2022 起把公布里的盘名按 8 位字符读，ironrdp-rdpdr 已经按 UTF-8 写；我们的盘名是纯 ASCII，不受影响。
+- **还没在真 Windows 上验证的**【待实测】：通道挂着但不公布设备时，资源管理器的“此电脑”里是否完全看不出来；组策略或远程桌面设置里关掉“驱动器重定向”时，是公布被拒绝（预期报 `DriveEvent::Rejected`）还是连通道都不开（预期没有任何回音，界面要设超时）；Windows 在 `\\tsclient\EverShell` 上实际发哪些请求（我们没实现的信息类型回“不支持”，PowerShell 读脚本、写进度会不会因此失败）。
+- **换盘上的文件不清进度**（2026-12-18）：取消、超时时要撤掉安装包、放取消标记，都是再发一次 `DriveShare`。第一次公布才清空进度文件，已经公布着的只换文件、进度留着。每次新的一件事开始先 `DrivePark`（清空文件和进度，设备留着）再 `DriveShare`（`stream/host/drive.rs` 的 `RdpDrive::begin`）；已经接受过的设备再放文件时马上再报一次「已接受」。上一次超时后还在跑的启动器可能接着往进度文件里写，靠每行的编号筛掉。
+
+### 「运行」窗口出没出现，看画面左下角（2026-12-18）
+
+按 Win+R 不一定打开「运行」窗口（锁屏、全屏程序挡着时），这时键入的命令会进当时在最前面的程序。`RdpManager::type_run_command` 按下前后各取一次左下角的摘要（`rdp_core::probe`：每 2 × 2 像素一格取平均色），变了 8% 以上、再隔 0.3 秒看没再变，才输入；按下前左下角就在变（视频、动画）时报错、不按。区域在 100% 缩放时是 520 × 320，按缩放比例放大。阈值来自 2026-12-18 一台 Windows 11 上的两次实测（打开时变 18%～37%，没打开几乎不变），换了主题、缩放比例、壁纸后是否还准【待实测】。
+
+### Windows PowerShell 5.1 写脚本的几个坑（2026-12-18）
+
+经远程桌面在 Windows 上跑的脚本（现在是 `apps/desktop/src-tauri/src/stream/host/host-setup.ps1`）要在没装新版 PowerShell 的 Windows 上跑，2026-12-18 写旧做法的安装脚本时碰到的：
+
+- **脚本块不是闭包**：记下来、出错时再执行的撤销步骤，执行时看不到当初函数里的变量。要用的值经参数传进去（`Push-Undo { … $args[0] … } $值`）。`.GetNewClosure()` 能捕获变量，但闭包里看不到脚本自己定义的函数。
+- **`ConvertTo-Json` 默认只序列化两层**，再深的变成类型名字符串，要 `-Depth 20`。它也不转义中文；写回给 EverShell 的进度最好只有 ASCII（现在的启动器只写编号、十六进制、数字和自己起的种类名），不用管编码。
+- **`Add-Type` 会把编译出的 DLL 写进用户的临时目录再加载**，提升权限后加载它有被换掉的风险；调系统函数改用 Reflection.Emit 在内存里声明。
+- **用 `-File` 从 `\\tsclient` 运行的脚本要带 UTF-8 BOM**，不然按系统代码页读，中文注释会乱，严重时吞掉换行（`installer.rs` 的 `launcher` 加了 BOM）。
+- **`Start-Process -Verb RunAs` 被拒绝**时抛的是包着 `Win32Exception` 的异常，错误码 1223；文字随系统语言变，只认错误码。
+
 ### IronRDP 的 Config、Credentials 一打印就是明文密码（2026-12-09）
 
 ironrdp-connector 0.12 的 `Config` 和 `Credentials` 都 `#[derive(Debug)]`，`{:?}` 打印出来带明文密码（智能卡的 PIN 也是）。`crates/rdp-core` 里只在建连接时用一下，不要拿它们去 `log::debug!("{config:?}")`、拼进报错，也别放进会被打印的结构体。我们自己的连接参数（rdp-core 的 `Options`、桌面端的 `RdpConnectOpts`）不实现 Debug。
+
+### 登记：sspi 的 NTLM 服务端和 Windows 令牌的几处规矩（2026-12-18）
+
+高性能模式的登记（`crates/hp-enroll`）碰到的：
+
+- **sspi 的 NTLM 服务端，第二步 `accept_security_context` 返回 `CompleteNeeded` 时还没核对密码**，核对在之后的 `complete_auth_token` 里。只看第二步的返回值就当验证通过，等于谁都放行。要按名字查账户表时，第二步不给凭据，`query_context_names` 读出对方报的用户名，`custom_set_auth_identities` 交出候选密码，再 `complete_auth_token`（照 sspi 自己的 CredSSP 服务端）。`src/test_auth.rs` 是这样写的，有错密码的测试守着。
+- **sspi 的 NTLM 客户端要求了签名和加密（`INTEGRITY | CONFIDENTIALITY`）才协商 KEY_EXCH**，会话密钥才是新取的随机数；不要求时会话密钥由应答推出。`client.rs` 要求了，有测试核对 AUTHENTICATE 里的标志。
+- **网络登录的本地管理员，令牌里的管理员组是「仅用于拒绝」**（「用户账户控制」的远程限制，`LocalAccountTokenFilterPolicy` 默认 0）。用 `CheckTokenMembership` 会判成不是成员；要自己读 `TokenGroups`，「已启用」或「仅用于拒绝」都算（`src/policy.rs`）。【待真机验证】
+- **Windows 开着来宾账户时，不存在的用户名可能被当成来宾登录成功**（NTLM 的来宾回退）。所以验证通过后还要查令牌：来宾账户（RID 501）、来宾组、域来宾组一律拒绝。【待真机验证】
 
 ### 浏览器的 WebSocket 不能跨线程（M0）
 
@@ -118,6 +200,16 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **症状**：深色模式下打开连接管理器、编辑器这类独立窗口，窗口先是白的，过一会儿才变成界面。
 - **原因**：网页还没画出来时，WKWebView 自己铺一层白底。wry 只有在建窗口时设了 `background_color` 才关掉这层白底（私有属性 `drawsBackground`），露出窗口的底色。
 - **处理**：`apps/desktop/src-tauri/src/windows.rs` 建窗口时把界面当前的底色（前端读 `--content` 传过来）设成 `background_color`。没用“先藏起来、画好再显示”：窗口藏着时 WebKit 可能暂停绘制和定时器，反而更慢。
+
+### 容器上拦掉鼠标按下，里面的下拉框和滑块就不能用了（2026-12-18）
+
+远程桌面工具栏为了「按按钮时不抢画面的焦点」，在整条工具栏上对 `mousedown` 调了 `preventDefault`。菜单是工具栏的子组件，事件会冒上来（经传送门渲染的也一样），结果菜单里的原生下拉框展不开、滑块拖不动。用脚本改值（`form_input`、直接设 value）测不出来，要用真实的鼠标点。现在拦之前先看目标是不是 `select`、`input`、`textarea`。
+
+### 网页这一层设成透明以后改不回去（2026-12-18，高性能模式）
+
+- **现象**：高性能模式把视频画在 WKWebView 下面，要把网页这一层设成透明（Tauri 的 `Webview::set_background_color`）。想在断开后还原，发现没有办法。
+- **原因**：wry 0.58 在 Mac 上设底色时总是先把 WKWebView 的私有属性 `drawsBackground` 设成 false，再设 `underPageBackgroundColor`；传 `None` 也只是把后者设成白色，`drawsBackground` 不会改回 true。
+- **处理**：不还原。界面的 `.app` 自己铺满 `--content` 的底色，网页透明与否平时看不出来；只在显示视频时给视频占位往上的祖先加 `stream-see-through`。另外 `StreamView::attach` 每次都给窗口挂一个销毁监听（Tauri 没有移除接口），所以每个窗口的视图只挂一次、反复开关高性能模式时复用（`apps/desktop/src-tauri/src/stream/manager.rs`）。
 
 ### 拖进窗口的文件，网页里收不到（2026-10-26）
 
@@ -211,6 +303,102 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **原因**：tao（0.38）在 `windowDidResize` 里先发 `Resized`，紧接着发 `Moved`（拉上边、左边时左上角变了），只看 `Moved` 分不出是拖动还是改大小。跟随线程自己挪窗口时也会来 `Moved`，这时左键同样按着。
 - **处理**：`apps/desktop/src-tauri/src/tearoff.rs` 收到 `Resized` 记一笔，紧跟的那条 `Moved` 不算；拖回轮询途中改了大小也不算；拖出时先记下「正在跟随」再挪窗口。这条是读 tao 源码查清的，真机上拉边框还要所有者试。
 
+### 原生图层的画面上屏忽快忽慢：等上屏的帧排着队消不掉（2026-12-18）
+
+- **症状**：高性能模式的试验里，CAMetalLayer 解完就画，解完到上屏 25～50 毫秒，每次运行不一样；换 display link 按屏幕刷新取最新一帧也要 28 毫秒；换 macOS 14 的 CAMetalDisplayLink 更慢，45 毫秒，`preferredFrameLatency` 设 1 还是 2 都一样（系统给的目标时刻排在 5 帧以后）。
+- **原因**：帧率和屏幕刷新率相同时，交给系统、排着等上屏的帧一旦多出一两帧，就一直多着（来一帧走一帧），每多一帧慢一个刷新周期，多几帧看刚开始时的相位。窗口模式下「交给系统 → 上屏」本身约 20 毫秒（120 Hz 下 2.4 个周期，单独喂稀疏的帧量的），这一段省不掉。
+- **处理**：`apps/desktop/src-tauri/src/stream/view.rs` 解完就画，但「交出去、还没收到上屏通知」的帧最多 2～3 帧（上屏耗时 ÷ 刷新周期取整），多来的新帧顶掉还没画的旧帧。帧率高于屏幕时改成不等垂直同步（`displaySyncEnabled = NO`），合成器只取最新的。实测数字见那个文件开头和 [high-performance-v2.md](../specs/high-performance-v2.md#显示解码和-120-帧上屏2026-12-18-实测)。窗口被挡住、最小化时系统可能迟迟不通知上屏，超过 250 毫秒的不再算在途，免得一直不画。
+- **量的时候**：屏幕锁着时系统照样调上屏回调，但 `presentedTime` 全是 0（等于一帧都没显示），数据作废；截窗口（`screencapture -l`）锁着也能截到，只能看位置，不能证明上了屏。
+
+### 原生视图摆在网页的哪儿：网页左上角不一定是 `contentLayoutRect` 的上边（2026-12-18）
+
+- **症状**：hfr-lab 试验（有系统标题栏的窗口）直接按网页视图的坐标摆原生视图，整体偏了 32 点；改用 `contentLayoutRect` 的上边当网页原点才对。但 EverShell 的主窗口和小窗隐藏了系统标题栏（透明标题栏），网页从外框顶边开始，照搬 `contentLayoutRect` 反而会偏一个标题栏的高度。
+- **处理**：`stream/view.rs` 的 `page_offset`：界面报过网页左上角（`pointer::Origins`，见上面「网页左上角在屏幕上的位置」）就用它；没报过时，标题栏透明的窗口按外框顶边，不透明的按 `contentLayoutRect` 的上边。网页透明用 Tauri 公开的 `Webview::set_background_color`（只改网页那层，窗口底色不动），不需要打开 `macOSPrivateApi`。
+
+### airhand 主控端的几件事（2026-12-18）
+
+高性能模式第一步（`crates/airhand-ctl`，对着所有者 Windows 上的 airhand v0.5.1 试用版）碰到的：
+
+- **静止画面时第一帧要等好几秒**：屏幕不动时，连上以后 2.7～6.9 秒才来第一帧（几次不一样）；一连上就要关键帧也没用，因为被控端只在采到过画面之后才会重编（它的 `pipeline.rs` 里「重新编码上一帧」要求已经有上一帧）。画面一动（包括晃一下鼠标）0.2～0.4 秒就来。界面不能把这几秒当成连接失败；第三步自己的被控端在会话开始时补一帧。
+  - 2026-12-18 第二步再测：隔了十几分钟没连过、第一次连时约 1 秒（两次）；上一次断开后一分钟内再连时 5～19 秒，固定分辨率（短边上限 1080）时有两次 15 秒内没来（猜测和被控端的采集在会话之间没有重新开始有关，没查实）；中间被控端会报好几次「编码器建好了」却没有画面。上面说的「晃一下鼠标就来」只在请对方把指针画进画面时成立：指针不画进画面时，连上 1.5 秒后把对方的指针挪 1 个单位再挪回来，第一帧照样要等 9～19 秒（三次）。应用里等第一帧放宽到 30 秒（`stream/airhand.rs` 的 `FIRST_FRAME_WAIT`）。
+  - 同日又试了「连接时请对方把指针画进画面、连上后反复挪 1 个单位」，断开后马上再连 6 次的第一帧和不挪时一样（6～21 秒对 6～25 秒）。对方每秒的统计显示这段时间帧率、码率都是 0，8～10 秒后才建编码器，紧接着第一帧就到：卡在被控端开始采集之前，不是「画面没变所以不编」，Mac 这边没法催。这个办法已撤掉。
+- **airhand 的日志里有控制码和电脑名**：它连上被控端时在 info 级别记「session established」，带着控制码、对方电脑名和安全码，warn 里有中转断开的原因。它用 `tracing`，经 `log` 进我们的日志。应用的默认日志级别把 `airhand_link`、`airhand_proto` 压到只记 error（`lib.rs` 的 `LOG_FILTER`），自己的日志只写问题的种类（`airhand.rs` 的 `problem_kind`），不写它的原文（原文里可能有中转地址）。
+- **从 SSH 读不到那台电脑桌面上的剪贴板**：Windows 的 SSH 会话不在用户的桌面会话里，`Get-Clipboard` 读到的是空的。验证剪贴板同步只能在带界面的应用里，或者在那台电脑前看。
+- **只动鼠标，帧率很低是正常的**：指针单独传、本机画，指针动画面不变，被控端不编新帧，只晃鼠标时 5～11 帧/秒。量帧率要请对方把指针画进画面（`Options::draw_cursor`，试验程序的 `--draw-cursor`），平时不要开。
+- **包头长度不是 24**：真机上除关键帧以外的每一帧都带「参考帧」扩展，头长 30 字节。负载必须从第 3 个字节写的长度处开始（`airhand-ctl/src/packet.rs`），写死 24 会把 6 个字节当成码流。
+- **v0.5.1 的 `331311d` 是标签对象，不是提交**：GitHub 按标签打包下载的目录名用的是标签对象的编号，`git rev-parse 'v0.5.1^{commit}'` 才是提交（`204c906`）。核对文件要用提交号（[vendor/README.md](../../vendor/README.md#airhand-的协议库高性能模式2026-12-18)）。
+- **`connect` 返回之前包就开始来了**：airhand 先起会话任务再返回 `SessionInfo`，第一批画面可能比 `connect` 返回还早。接收的队列要在调用 `connect` 之前建好，不能等拿到会话编号再建。
+- **airhand-link 的 `curve25519-dalek` 4.1.3 有一条 RustSec 公告**（RUSTSEC-2026-0620，AVX-512 后端算错）：只在 nightly 编译器加 AVX-512 处理器上才会用到那个后端，我们用稳定版编译、Mac 是 Apple 芯片，实际不受影响；但它要求 `^4`，升不到修好的 5.x。 所有者 2026-12-19 同意登记为暂时忽略（`deny.toml`，到期日 2027-03-19，到期重新看能否升级）。Windows 被控端也用稳定版编译器编，同样不受影响；以后换编译方式（比如 CI）时要保证不是 nightly。
+
+- **第一帧慢，可能是被控电脑的屏幕在休眠**（2026-12-18 的猜测，2026-12-19 查实不是，见下面一条）：实测断开后再连，对方要 8～10 秒才报「编码器建好」，第一帧随后才到，最长等过 25 秒。那台电脑设的是 5 分钟不动就关屏幕，而这些测试都是在没人碰那台电脑的时候跑的；所有者自己用它的官方程序时没有碰到。猜测是连上后要先把显示器叫醒，桌面复制才开始出画面。第三步做自己的被控端时用它的日志查实，并在等待时显示「正在唤醒远程计算机的屏幕…」之类的说明，而不是一片黑。
+  - **2026-12-19 查实，不是屏幕休眠**（[规格](../specs/high-performance-v2.md#唤醒屏幕和第一帧2026-12-19)）：airhand 的采集线程在 `AcquireNextFrame` 里等新画面，等的整段时间都占着 D3D 设备的锁，硬件编码器和它共用这个设备，画面静止时一直拿不到锁，建一个编码器要 5～9 秒。我们的被控端打了补丁（`vendor/airhand-host.patch`），静止桌面上第一帧 0.1～0.6 秒。那几次测试时屏幕其实一直亮着：那台电脑上 Edge 拿着「不关屏幕」的电源请求。见下面「Windows 被控端的几件事」。
+
+### airhand 中转当内嵌中继的几件事（2026-12-18）
+
+第三步第 ① 块（`crates/hp-relay`，airhand 的中转服务器打补丁当库用，见 [vendor/README.md](../../vendor/README.md#airhand-的中转服务器内嵌中继2026-12-18)）碰到的：
+
+- **同一个控制码，换一份「也是我签的」密钥来登记，中继会另给一个控制码**：上游 `issue_secret` 每次用新的随机数，签出的密钥都不一样。被控端在线、或者掉线后 10 分钟的保留期里，中继只认它当时那一份；拿另一份来时不报错，而是悄悄分配一个新的控制码，主控端按固定控制码就找不到它了。所以内嵌中继的凭据用固定随机数签（`issue_secret_with_nonce`），并且只放行这一份。
+- **「断开所有控制端」「更换控制码」在内嵌中继上不能用**：前者让中继换密钥，后者作废控制码，固定凭据就对不上了。hp-relay 的过滤一律拒绝这两种信令并断开被控端，被控端那边要踢人改用撤销配对。
+- **猜控制码的限速会把自己锁住**：被控端重启的那几秒，主控端不带重连凭证的每次重试都算「猜错」（还要晚 400 毫秒回答），10 分钟 20 次就被锁 10 分钟。控制码是公开的常量，内嵌中继把这一项关了（400 毫秒的延迟还在）。
+- **紧挨着重连会撞上「会话数已满」**：主控端断开后，中继要等控制通道结束才归还槽位（本机测约 20 毫秒）。连续断开再连时前几个还没收尾，上游默认每台被控端 4 个会偶尔满。内嵌中继给 8 个。
+- **warn 日志里可能有登记密钥**：被控端发了中继不认的消息时，中继在 warn 级别把整条消息原样写出（`invalid message from host: …`），重复的注册就带着控制码和密钥。info 级别还有控制码、对方报的电脑名、来源地址。宿主进程把 `airhand_server`、`airhand_link`、`airhand_proto` 设成 `error`（`hp_relay::QUIET_LOG_TARGETS`）。
+- **上游的测试不开 `sqlite` 有 6 个失败**：那 6 个要数据库，补丁后数据库在 `sqlite` 特性里，默认关着。跑上游测试用 `--features standalone`（做法见 vendor/README.md）。
+- **测试环境连不通本机的局域网地址**：2026-12-18 在 Claude 的沙箱里，本机发往自己局域网地址的 UDP 包收不到（Python 直接收发也一样），所以「外面来的登记被拒」那一段集成测试会跳过并打一行说明。所有者的 Mac 上直接跑应当能走到。
+- **被控端从回环地址连中继，中继看到的被控端地址是 127.0.0.1**：这个地址会作为直连候选交给主控端，没用但无害；被控端自己枚举的网卡地址照常交换。直连在真机上建不建得起来还没测。
+
+### 登记接上中继的几件事（2026-12-18，`crates/hp-host`）
+
+把登记（hp-enroll）挂到内嵌中继的同一个端口、接成整条链路时碰到的：
+
+- **第一次连接不校验证书，但一定要校验 TLS 1.3 的握手签名**：登记把「主控端看到的对端证书指纹」当通道绑定。证书是公开的，如果只记指纹、不核对对方是否持有这张证书的私钥，中间人把被控端的真证书原样出示就能让两边的绑定一样，绑定就白做了。`airhand-ctl/src/enroll.rs` 的 `RecordingVerifier` 任何证书都接受，但照常调 `rustls::crypto::verify_tls13_signature`。
+- **被撤销的会话，主控端看到的结束原因不一定是「被踢」**：被控端发了 Bye 就收尾，Bye 有时赶不上流先被关掉。本机测 6 次有 2 次收到的是「连接出错（sending stopped by peer）、可以重连」，其余是「被踢、不重连」。界面因此可能自动重连一次，那一次会被端到端握手拒绝（`PairingRequired`）。接界面时：已经登记过的连接收到 `PairingRequired`，要说成「该计算机已撤销对本机的授权，请重新登记」，不要提配对码。
+- **中继只在「带重连凭证去连、对方不在线」（`HostOffline`）之后才发上线通知**：不带重连凭证时对方不在线报的是 `CodeNotFound`，中继不记谁在等，也就不会通知。`Controller::connect_when_online` 等通知的同时每秒重试一次兜底。
+- **登记服务回完最后一条消息要先 `finish` 再等对方关连接**（最多 5 秒）：直接关连接的话，按 QUIC 的语义还没送出去的数据会被丢掉，主控端收不到结果。主控端读完就关，被控端那边很快就收尾。
+- **默认端口 33895 在 Linux 的默认临时端口段（32768～60999）里**：Windows 的动态端口段是 49152～65535，不受影响；以后被控端要跑在 Linux 上时要么换端口、要么接受偶尔被系统临时占用。
+
+### Windows 被控端的几件事（2026-12-19，`apps/host`）
+
+第三步第 ③ 块在所有者的 Windows 上编译、实测时碰到的：
+
+- **画面静止时第一帧要等 5～19 秒：桌面复制等新画面时占着 D3D 设备的锁**（2026-12-19 查实）：airhand 的采集线程循环调用 `IDXGIOutputDuplication::AcquireNextFrame(100 毫秒)`，设备开了多线程保护，等待的整段时间都占着设备的锁；编码器（Media Foundation 的 NVIDIA H.264 MFT）和采集共用这个设备。画面在动时每次很快返回，锁常常空出来；画面静止时一轮接一轮地等满 100 毫秒，编码器几乎拿不到锁，它的「测试编码」每次等 1.5 秒超时（日志 `test encode failed: the hardware encoder didn't respond in time`、`GPU zero-copy unavailable`），建一个编码器要 5～9 秒。区分的实验（每种 5 次）：会话开始时注入一次 0 位移的鼠标移动没用（6.6～26 秒）；把等待缩到 5 毫秒降到约 2 秒（锁仍然几乎一直被占着）；改成不等待地查、查不到在锁外睡一会儿，降到 0.1 秒。所以不是屏幕休眠、不是显卡省电、也不是这类编码器要多喂一帧（有输入时只喂一帧也 10 毫秒就出结果）。补丁：上一次没等到新画面时才改成「查、睡 2 毫秒」，画面在动时照原样等（`vendor/airhand-host.patch`）。自己写采集代码时同样要避开：别在共用的设备上长时间阻塞地等。
+- **想测「屏幕已经关了」先看有没有程序拿着不关屏幕的请求**：`powercfg /requests`（只读）。2026-12-19 那台电脑上 Edge 的网页拿着 `DISPLAY: Blink Wake Lock`，屏幕永远不会按 5 分钟的设置自然关掉，用户 9 小时没碰电脑屏幕也是亮的。不要为了测试去关所有者的屏幕或改电源设置。
+- **`#[path]` 指到单个文件时，它里面的子模块找错目录**：`#[path = "…/clipboard.rs"] mod clipboard;` 之后，`clipboard.rs` 里的 `mod image;` 去找同一目录下的 `image.rs`，不是 `clipboard/image.rs`（被 `#[path]` 引进来的文件按 `mod.rs` 对待）。办法是把 `#[path]` 放在一个内联模块上、指到上游的 `src` 目录，里面照常写 `pub mod clipboard;`（`apps/host/src/main.rs`）。
+- **`.cargo/config.toml` 只认工作目录往上的那份**：airhand 把 crt-static 和 CMake 工具链写在 `client/src-tauri/.cargo/config.toml`，包自己目录下的这份在工作区里不生效。我们写在仓库根目录的 `.cargo/config.toml`，只对 Windows 目标生效。
+- **从 SSH 起的程序在会话 0，采集不到桌面**：要在登录用户的桌面上运行，用一次性计划任务（`schtasks /create … /it`，再 `/run`）。`/st 00:00` 会提示「开始时间早于现在，可能不会运行」，不用管，`/run` 照样立即运行。
+- **计划任务在桌面上启动控制台程序会弹黑窗口**：`evershell-host` 用 `windows_subsystem = "windows"` 不开控制台，再 `AttachConsole(ATTACH_PARENT_PROCESS)`，从命令行运行时输出照样能看到。
+- **只给一个用户用的互斥体要用 `Local\`**：普通用户默认没有在 `Global\` 下建对象的权限（airhand 的服务是系统身份，用 `Global\Airhand.Host`）。`--run` 用 `Local\EverShell.Host.Run`；第 ④ 块的服务再定。
+- **日志是 UTF-8，Windows PowerShell 5 的 `Get-Content` 默认按本机代码页读**，中文全是乱码：加 `-Encoding UTF8`，或者拷回 Mac 看。
+- **`cargo build` 时传 `RUSTFLAGS` 会顶掉 `.cargo/config.toml` 里的 crt-static**，构建脚本也会被加上同样的链接参数（例如 `/MAP` 会让构建脚本链接失败）。要给被控端加链接参数时一起写上 `-C target-feature=+crt-static`，并加 `--target x86_64-pc-windows-msvc`（这样 `RUSTFLAGS` 不作用于构建脚本），产物在 `target/x86_64-pc-windows-msvc/` 下。
+- **体积**：`host-release` 7.2 MB，其中 Rust 标准库、传输加密、libopus 占了一大半；`tracing-subscriber` 的 `env-filter` 带进来约 0.2 MB 正则。要再小可以换掉 `env-filter`、去掉 OpenH264（软件编码的退路）。
+
+### Windows 被控端服务的几件事（2026-12-19，第 ④ 块）
+
+- **窗口程序在 PowerShell 里不等它结束**：`windows_subsystem = "windows"` 的程序从 PowerShell 运行时，PowerShell 不等它退出、也看不到它的输出（`$LASTEXITCODE` 是空的），`install` 这种命令就没法用。所以 `evershell-host` 是控制台程序；服务没有控制台，会话进程用 `CREATE_NO_WINDOW` 启动，都不弹窗。开发用的 `--run` 从计划任务启动时用 `C:\Windows\System32\conhost.exe --headless <程序> --run …` 包一层，就不会在所有者的桌面上弹黑窗口。
+- **会话进程的标准输出是给服务的管道**：上游代码里只要有一处 `println!` 就会把帧搅乱。会话进程一开始把标准输出的句柄拿走、再 `SetStdHandle(STD_OUTPUT_HANDLE, NULL)`；Rust 的标准输出句柄为空时什么也不写、也不报错。
+- **`CreateProcessAsUser` 继承句柄要限定**：`bInheritHandles = TRUE` 会把服务所有可继承的句柄都给子进程。用 `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 只给那两条管道，留在服务里的那一端设成不可继承。
+- **tokio 的命名管道要用 `create_with_security_attributes_raw` 设 ACL**：拿安全描述符的那个结构里有裸指针，不是 `Send`，放进 `tokio::spawn` 的任务里要自己 `unsafe impl Send`（它拥有那块内存，可以跨线程）。
+- **服务启动时别先做慢的事**：第一版先用 PowerShell 自检防火墙规则（约 5 秒）再起会话进程，重启服务后 5 秒内连不上（主控端看到「被控端不在线」）。改成先起会话进程、自检放到后台。
+- **测服务的帧率要看那台电脑当时忙不忙**：2026-12-19 晚上服务和前台 `--run` 都只有 34～49 帧/秒、周期性掉帧，同一台电脑白天是 59 帧/秒；那时有人在用（显卡在 P2、Edge 的网页进程占着 CPU）。比较前后版本要交替跑、同一时间段比。
+- **`SendSAS` 默认用不了**：系统服务代发 Ctrl+Alt+Del 要组策略 `SoftwareSASGeneration` 允许服务（1 或 3），默认没设置 = 不允许。读策略是只读的；改它是改系统安全策略，要所有者同意。
+
+### 改缩放、图标程序的几件事（2026-12-19）
+
+- **改缩放没有公开接口**：用的是 `DisplayConfigGetDeviceInfo`（类型 -3，回最小、当前、最大三个相对推荐档位的偏移）和 `DisplayConfigSetDeviceInfo`（类型 -4，给一个偏移），档位表 100、125、150、175、200、225、250、300、350、400、450、500，推荐档位的下标 = -最小偏移。微软没有文档，结构和类型号是社区反推的，以后的 Windows 可能改；失败时如实回报，不要猜。按显卡编号（LUID）和源编号找显示器，不要按序号（插拔会变）。
+- **系统身份的进程改缩放，落在控制台会话的登录用户那里**：会话进程是 SYSTEM，但设置写进了登录用户的 `HKEY_USERS\<SID>\Control Panel\Desktop\PerMonitorSettings\<显示器>\DpiValue`，SYSTEM 自己的配置里没有多出条目。所以不用模拟用户。停在登录界面（没有登录用户）时读不到缩放。
+- **改分辨率要和当前刷新率一起给**：`ChangeDisplaySettingsEx` 只给宽高时可能换到别的刷新率；我们只接受「当前刷新率下支持的模式」，并把刷新率一起写进去。不带 `CDS_UPDATEREGISTRY` 才是临时的。
+- **会话刚建立就发改动会被拒**：控制通道连得比主控端确认握手快，那一刻会话进程里还没有这把公钥的会话，回 `no-session`。主控端等第一帧之后再发。
+- **PowerShell 里用 `schtasks /tr` 带空格的路径很难写对**（报「系统找不到指定的文件」）：改用 `New-ScheduledTaskAction -Execute <路径>` 加 `New-ScheduledTaskPrincipal -UserId <控制台用户> -LogonType Interactive`，就能在登录用户的桌面上跑（图标程序、`tray-call` 都这样测）。
+- **从 SSH 测不了图标程序的通道**：服务只回答控制台会话里的进程，SSH 是会话 0。用上面的计划任务在控制台会话里跑 `evershell-host tray-call status|disconnect|revoke <编号>|stop`，输出重定向到文件再读。
+- **主控端的 `EnrollFailure` 是被桌面端穷举匹配的**：给它加变体会让桌面端编不过。新增的登记错误种类要和桌面端一起改。
+
+### 安装包的几件事（2026-12-19）
+
+- **子进程会继承管道，等输出的一方就跟着等**：安装包用 `Command::output()` 等被控端的输出读完；被控端卸载时起的后台命令行（删程序目录用）继承了被控端的标准输出管道，安装包就一直等到那个命令行结束（30 秒），而它在等的正是安装包退出——目录删不掉，卸载还多花 30 秒。Rust 起子进程总是继承「可继承」的句柄，只把子进程的标准输入输出设成空的不够，要先把本进程的三个标准句柄改成不可继承（`SetHandleInformation`）。
+- **从网络位置启动的程序**：链接时加 `/SWAPRUN:NET`（和 `/SWAPRUN:CD`），Windows 启动时就把整个映像读进本机，共享断了也不会在中途缺页崩溃；但程序要读的别的文件（包括「拷一份自己」）仍然要读网络位置，所以放在最前面做。实测启动 0.8 秒后把共享上的源文件改名，安装照常完成；先解压、后拷自己的那一版在同样的测试里失败。
+- **PowerShell 等不等窗口程序**：`Start-Process … -Wait -PassThru` 会等、能拿到退出码；直接在 PowerShell 里敲窗口程序的路径不等。`cmd` 里要 `start "" /wait`。
+- **版本资源要 `rc.exe`**：Windows SDK 的，不在默认 PATH 上，vcvars64 之后才有。build.rs 找不到时只给警告。
+- **`-Filter "*.exe.*"` 会连 `*.exe` 一起匹配上**（PowerShell 的文件系统筛选按旧的 8.3 规则）：查 `.bak`、`.new` 残留要用 `Where-Object` 比全名。
+
 ### 调试版和正式版共用所有者的真实数据
 
 应用标识都是 `dev.evershell.desktop`（发布后不能再改，钥匙串和数据目录都挂在它下面），所以 `tauri dev`、调试版 .app、`build/EverShell.app` 读写的是同一份连接列表（WebView 的本地存储）、同一个保险箱（应用数据目录下的 `vault.json`）和同一批钥匙串条目（全部清单见 [data.md](data.md#本机存了什么)）。
@@ -249,10 +437,11 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 ### 颜色要一起改的几处
 
 - `packages/ui/src/styles/base.css` 里深色变量出现两次：`.ap-dark`（应用里手动选深色）和 `@media (prefers-color-scheme: dark)` 里的 `.ap-auto`（跟随系统）。改深色要两处一起改；浅色只有 `.ap-light, .ap-auto` 一处。
-- **选中标签的文字颜色写死在 `packages/ui/src/App.tsx`**：`--tab-on-fg`、`--tab-on-dim` 直接写了 `--text`、`--muted` 的颜色值，`app.css` 用它们画选中标签。只改 base.css，选中标签上的字不会变。而且它们是**按终端底色的深浅**取值，不是按界面深浅，所以“只改深色”也会改到“浅色界面 + 深色终端预设”时选中标签上的字。
-- **选中标签上「AI」徽标的颜色也写死在 `packages/ui/src/App.tsx`**（2026-11-27）：`--tab-on-ai`、`--tab-on-ai-fg` 直接写了 base.css 里 `--group-0`、`--group-0-fg` 浅色、深色两组的值，同样按终端底色的深浅取。改 `--group-0` 时这里一起改。
+- **选中标签的文字颜色写死在 `packages/ui/src/components/use-session-host.ts`**：`--tab-on-fg`、`--tab-on-dim` 直接写了 `--text`、`--muted` 的颜色值，`app.css` 用它们画选中标签。只改 base.css，选中标签上的字不会变。而且它们是**按终端底色的深浅**取值，不是按界面深浅，所以“只改深色”也会改到“浅色界面 + 深色终端预设”时选中标签上的字。
+- **选中标签上「AI」徽标的颜色也写死在 `packages/ui/src/components/use-session-host.ts`**（2026-11-27）：`--tab-on-ai`、`--tab-on-ai-fg` 直接写了 base.css 里 `--group-0`、`--group-0-fg` 浅色、深色两组的值，同样按终端底色的深浅取。改 `--group-0` 时这里一起改。
 - **标签栏底色 `--strip`** 要和 `packages/ui/src/core/terminal-appearance.ts` 的 `STRIP_COLORS` 同步（base.css 开头的注释写了原因）。
 - 终端本身的颜色不在 base.css，在 `terminal-appearance.ts`（预设、配色；浅色终端底色 `#EEF0F3` 和选中标签同色）。
+- **远程桌面画面以外的黑色写在三处**（2026-12-19，所有者定：深色浅色界面都用黑色）：`styles/rdp.css` 的 `.rdp-section`、`styles/stream.css` 的 `.stream-hole`（底色和周围的阴影）、`styles/app.css` 的 `.tab--on.tab--rdp`（选中的远程桌面标签跟着下面的页面用黑色，文字用深色底的那组）。直接写在这层黑底上的提示（`RdpOverlay` 里没有卡片的那种）加了 `ap-dark`，浅色界面里才看得清；以后在画面区域里直接放文字，也要这样处理。
 - 改之前先全局搜一遍颜色值，看有没有别的地方也写死了：`grep -rniI --exclude-dir={node_modules,dist,target} "a3a3aa" packages apps`（换成你要改的值）。
 - 验证深色时两组都要看，做法见 [quality.md](quality.md#a-网页版-mock界面改动的主力) 第 4、5 步。
 

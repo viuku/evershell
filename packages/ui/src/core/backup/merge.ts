@@ -441,8 +441,9 @@ export function planRestore(
       const server = serverOf.get(owner);
       const key = server ? undefined : keyOf.get(owner);
       const c: Classified<unknown> | undefined = server ?? key;
-      if (!c || (key && kind === 'password')) continue;
-      const legacy = !!server && kind !== 'password';
+      // 私钥库的条目只有私钥和口令；服务器的高性能模式凭据跟着服务器走，不算旧式私钥
+      if (!c || (key && (kind === 'password' || kind === 'stream'))) continue;
+      const legacy = !!server && (kind === 'privateKey' || kind === 'passphrase');
       if (server && legacy) {
         // 旧式跟着服务器存的私钥、口令：只给最后还没选私钥库私钥的公钥认证服务器
         const fin = takesBackup(server, choice) ? server.record : (localServers.get(server.target) ?? server.record);

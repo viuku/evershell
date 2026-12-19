@@ -3,12 +3,13 @@
 # CI 每次推送、每个 PR、每周一都会跑。报了问题怎么处理见 docs/handbook/quality.md「CI」一节。
 
 [graph]
-# 只查现在真正发出去的平台：Mac（Apple 芯片和 Intel）和网页端的 WASM。
-# 做 Windows、Linux、手机版时把对应的目标加进来，不然只在那些平台用到的依赖查不到。
+# 只查现在真正发出去的平台：Mac（Apple 芯片和 Intel）、网页端的 WASM，以及高性能模式的 Windows 被控端（apps/host，2026-12-19 加）。
+# 做 Linux、手机版时把对应的目标加进来，不然只在那些平台用到的依赖查不到。
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
   "wasm32-unknown-unknown",
+  "x86_64-pc-windows-msvc",
 ]
 
 [advisories]
@@ -16,7 +17,12 @@ targets = [
 # 撤回（yanked）的版本只警告；没人维护（unmaintained）的只在我们直接依赖它时算失败。
 # 要忽略某条公告，先问所有者，写清原因和到期日：
 #   { id = "RUSTSEC-0000-0000", reason = "为什么不影响我们", expiry = "2027-01-31" }
-ignore = []
+ignore = [
+  # 所有者 2026-12-19 同意。curve25519-dalek 4.x 的 AVX-512 后端算错：4.0.0～4.1.3 只有「用 nightly 编译器编译」且
+  # 运行在带 avx512ifma、avx512vl 的处理器上才会用到那个后端。我们（Mac 和 Windows 被控端）都用稳定版编译器，不受影响。
+  # 升不上去是因为 vendor/airhand 的 airhand-link 和它用的 spake2 限定 ^4。到期重新看：上游放开了就升级并删掉这条。
+  { id = "RUSTSEC-2026-0620", reason = "只影响 nightly 编译器加 AVX-512 处理器的组合；我们用稳定版编译器。airhand-link、spake2 限定 curve25519-dalek ^4，暂时升不上去", expiry = "2027-03-19" },
+]
 
 [licenses]
 # 和 GPL-3.0-or-later 兼容、可以用的协议，以 docs/handbook/licensing.md「依赖的协议」为准，改这里要同时改那里。
@@ -37,6 +43,9 @@ allow = [
   "LGPL-3.0-or-later",
   "GPL-3.0-only",
   "GPL-3.0-or-later",
+  # 所有者 2026-12-18 同意：高性能模式第二版用的 airhand 协议库依赖 minicbor（含 minicbor-derive），它是这个协议
+  "BlueOak-1.0.0",
+  "BSL-1.0",
 ]
 # 表里是规定能用的协议，暂时没有依赖用到的不必提示
 unused-allowed-license = "allow"

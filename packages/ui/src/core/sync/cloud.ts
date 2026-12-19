@@ -215,6 +215,7 @@ const SECRET_KINDS: [suffix: string, label: string][] = [
   ['.password', '的登录密码'],
   ['.privateKey', '的私钥内容'],
   ['.passphrase', '的私钥密码'],
+  ['.stream', '的高性能模式凭据'],
 ];
 
 export function secretLabel(id: string, names: Pick<Names, 'server' | 'key'>): string {

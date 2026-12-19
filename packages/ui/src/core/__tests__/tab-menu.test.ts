@@ -38,7 +38,10 @@ const rdpState = (over: Partial<RdpTabState> = {}): RdpTabState => ({
   nla: true,
   reconnect: null,
   clipboardShared: true,
-  display: 'follow',
+  display: 'fit',
+  scale: 100,
+  quality: 'smooth',
+  resolution: { size: 'follow', width: 1920, height: 1080 },
   ...over,
 });
 

@@ -1,0 +1,108 @@
+# 高性能模式的 Windows 被控端（docs/specs/high-performance-v2.md「第三步的施工图」）。
+#
+# 只在 Windows 上有实际内容：采集、编码、键鼠注入、声音、剪贴板、指针是 airhand v0.5.1 的被控端代码，
+# 放在 vendor/airhand/airhand-host（只打了一个小补丁；拷了哪些、没拷哪些、怎么升级见 vendor/README.md）；
+# 内嵌中继、登记、已配对列表用我们自己的 hp-host。不要的功能（远程终端、麦克风、摄像头、手柄、USB 虚拟设备、
+# 标注、远程应用、虚拟显示器）在 src/shim 里写了同名的替身。
+# 别的平台上编成一个只打印「仅支持 Windows」的空程序（工作区在 Mac 上照常 cargo check / clippy）。
+[package]
+name = "evershell-host"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "evershell-host"
+path = "src/main.rs"
+
+# 通知区域的图标程序（窗口程序，不开控制台），见 src/tray.rs
+[[bin]]
+name = "evershell-host-tray"
+path = "src/tray_main.rs"
+
+[target.'cfg(windows)'.dependencies]
+hp-host = { path = "../../crates/hp-host" }
+hp-relay = { path = "../../crates/hp-relay" }
+hp-enroll = { path = "../../crates/hp-enroll" }
+hp-control = { path = "../../crates/hp-control" }
+# airhand 的协议和链路（被控端一侧的 host::run、serve 要 client 特性），和主控端用同一份
+airhand-link = { path = "../../vendor/airhand/airhand-link", default-features = false, features = ["client"] }
+airhand-proto = { path = "../../vendor/airhand/airhand-proto" }
+# 键鼠注入代码引用的 USB 虚拟设备库：同名替身，见 airhand-dock-stub/Cargo.toml
+airhand-dock = { path = "airhand-dock-stub" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 打包时给安装包要嵌的程序算校验值（src/pack.rs）；和 hp-enroll 用同一版
+sha2 = { version = "0.11", default-features = false }
+log = { workspace = true }
+# airhand 的被控端代码用 tracing 写日志；我们自己的库（hp-host 等）用 log，经 tracing-subscriber 的 tracing-log 一起进文件
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+# 下面这些是 airhand 被控端代码要的，版本照上游 client/src-tauri/Cargo.toml
+bytes = "1"
+rand = "0.9"
+arboard = { version = "3", features = ["image-data"], default-features = false }
+png = "0.18"
+openh264 = "0.9"
+openh264-sys2 = "0.9"
+yuvutils-rs = "0.8"
+fast_image_resize = "6"
+opus = "0.4"
+winreg = "0.56"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+  "Graphics_Capture",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_Graphics_Dwm",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_Foundation",
+  "Win32_Devices_Display",
+  "Win32_System_SystemInformation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Globalization",
+  "Win32_System_Threading",
+  "Win32_System_Console",
+  "Win32_System_Environment",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Pipes",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_Security",
+  "Win32_System_Power",
+  "Win32_System_SystemServices",
+  "Win32_System_Performance",
+  "Win32_System_Time",
+  "Win32_Storage_Compression",
+  "Win32_System_Services",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_System_Shutdown",
+  "Win32_System_Registry",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_Media_MediaFoundation",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_StationsAndDesktops",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+] }

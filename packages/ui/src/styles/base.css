@@ -404,6 +404,11 @@ select.field {
   font-size: 11.5px;
 }
 
+.seg__item--disabled {
+  color: var(--muted);
+  opacity: 0.55;
+}
+
 /* 开关（components/common/Switch.tsx）：关着是灰底，开着是强调色，圆钮白色同主按钮文字 */
 .switch {
   position: relative;

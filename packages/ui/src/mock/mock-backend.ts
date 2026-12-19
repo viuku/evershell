@@ -33,6 +33,7 @@ import { basename, joinPath, parentPath } from '../core/paths';
 import { createMockBackupPlatform } from './mock-backup';
 import { createMockSyncPlatform, createPreviewSyncFetch, type MockVault } from './mock-sync';
 import { createMockRdp, seedMockRdpServers } from './mock-rdp';
+import { createMockStream, seedMockStreamServers } from './mock-stream';
 import { mockNegotiate, seedMockLegacyServer } from './mock-legacy';
 import { browserDownload } from '../core/browser-download';
 import { encodeUtf8 } from '../core/importers/text';
@@ -57,7 +58,7 @@ import { encodeUtf8 } from '../core/importers/text';
 // 导入窗口的一键导入：假装找到了 FinalShell 和 ~/.ssh/config，SecureCRT、PuTTY 没找到。
 // 云同步：内存里的假同步服务器，任何 https 地址都能注册；地址含 invite 要邀请码 evershell、含 closed 关闭注册、
 // 含 offline 连不上；预置账号 demo（同步密码 demo1234）里有数据，用来看登录时的合并。刷新页面后假服务器清空（mock-sync.ts）。
-// 远程桌面：一张假桌面，证书、断网、打字这些约定见 mock-rdp.ts。全屏只记状态、不真的让浏览器全屏（见 createMockFullscreen）。
+// 远程桌面：一张假桌面，证书、断网、打字这些约定见 mock-rdp.ts；高性能模式见 mock-stream.ts。全屏只记状态、不真的让浏览器全屏（见 createMockFullscreen）。
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -864,9 +865,12 @@ export function createMockBackend(): SshBackend {
   // 连接清单里预置三台远程桌面（mock-rdp.ts 的 MOCK_RDP_SERVERS）和一台只支持旧加密算法的「老交换机」（mock-legacy.ts）
   seedMockRdpServers(secrets);
   seedMockLegacyServer(secrets);
+  // 高性能模式的演示连接（mock-stream.ts 的 MOCK_STREAM_SERVERS），按主机名触发各种情况
+  seedMockStreamServers(secrets);
   return {
     secrets,
     rdp: createMockRdp(),
+    stream: createMockStream(),
     ...createMockFullscreen(),
     aiChannel: createMockAiChannel(),
     sync: createMockSyncPlatform(secrets, { fetch: createPreviewSyncFetch(), deriveDelayMs: 300 }),

@@ -8,7 +8,7 @@
 /// 已发未回执的画面字节数上限
 pub(crate) const BACKLOG_LIMIT: usize = 16 * 1024 * 1024;
 
-/// 一批里脏区多于这么多块就合成一个外接矩形：块太碎时每块的消息开销比多发的像素还贵
+/// 一批里脏区拼接之后还多于这么多块，就合成一个外接矩形：块太碎时每块的消息开销比多发的像素还贵
 const MERGE_ABOVE: usize = 16;
 
 /// 画面上的一块，`w`、`h` 是宽高（不含右下边）
@@ -90,6 +90,28 @@ pub(crate) fn crop(image: &[u8], width: u16, height: u16, rect: Rect) -> Option<
     Some((rect, out))
 }
 
+/// 把挨着的块拼成大块，盖住的面积不变。图形通道按 64 × 64 的小块报，一个窗口就有上百块：
+/// 先把同一行里左右相接的连起来，再把上下相接、左右对齐的摞起来
+fn join(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.sort_unstable_by_key(|r| (r.y, r.h, r.x));
+    rects.dedup_by(|next, prev| {
+        let joined = next.y == prev.y && next.h == prev.h && u32::from(next.x) <= prev.right();
+        if joined {
+            *prev = prev.union(next);
+        }
+        joined
+    });
+    rects.sort_unstable_by_key(|r| (r.x, r.w, r.y));
+    rects.dedup_by(|next, prev| {
+        let joined = next.x == prev.x && next.w == prev.w && u32::from(next.y) <= prev.bottom();
+        if joined {
+            *prev = prev.union(next);
+        }
+        joined
+    });
+    rects
+}
+
 /// 回压的账
 #[derive(Debug, Default)]
 pub(crate) struct Frames {
@@ -106,6 +128,7 @@ impl Frames {
                 rects.push(rect);
             }
         }
+        let mut rects = join(rects);
         if rects.len() > MERGE_ABOVE {
             let merged = rects.iter().skip(1).fold(rects[0], |acc, r| acc.union(r));
             rects = vec![merged];
@@ -219,6 +242,24 @@ mod tests {
 
         let out = frames.flush(&img, 64, 64, &[rect(0, 0, 2, 2), rect(10, 10, 2, 2), rect(0, 0, 2, 2)]);
         assert_eq!(out.iter().map(|f| f.0).collect::<Vec<_>>(), vec![rect(0, 0, 2, 2), rect(10, 10, 2, 2)]);
+    }
+
+    /// 图形通道按小块报：一个窗口的几百块拼成一块，远处的另一处单独一块，不合成整屏
+    #[test]
+    fn adjacent_tiles_join_without_covering_the_gap() {
+        let (w, h) = (1024u16, 1024u16);
+        let img = image(w, h);
+        let mut dirty: Vec<Rect> =
+            (0..8).flat_map(|row| (0..8).map(move |col| rect(col * 64, row * 64, 64, 64))).collect();
+        dirty.push(rect(960, 960, 64, 64));
+        dirty.reverse();
+        let out = Frames::default().flush(&img, w, h, &dirty);
+        let mut rects: Vec<Rect> = out.iter().map(|f| f.0).collect();
+        rects.sort_by_key(|r| r.x);
+        assert_eq!(rects, vec![rect(0, 0, 512, 512), rect(960, 960, 64, 64)]);
+        // 隔着一个像素就不算相接
+        assert_eq!(join(vec![rect(0, 0, 2, 2), rect(3, 0, 2, 2)]).len(), 2);
+        assert_eq!(join(vec![rect(0, 0, 2, 2), rect(0, 3, 2, 2)]).len(), 2);
     }
 
     #[test]
