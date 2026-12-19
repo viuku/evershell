@@ -1,4 +1,4 @@
-import { DEFAULT_ADVANCED, HOSTS_VERSION, normalizeHosts, type AdvancedOptions, type FolderRecord, type ForwardRule, type HostsData, type ServerRecord } from '../hosts-store';
+import { DEFAULT_ADVANCED, HOSTS_VERSION, normalizeHosts, normalizeRdp, type AdvancedOptions, type FolderRecord, type ForwardRule, type HostsData, type ServerRecord } from '../hosts-store';
 import type { HistoryEntry } from '../history-store';
 import { KEYS_VERSION, normalizeKeys, type KeyRecord, type KeysData } from '../key-library';
 import type { RecentEntry } from '../recents-store';
@@ -45,10 +45,10 @@ export function isRecordId(v: unknown): v is string {
   return typeof v === 'string' && RECORD_ID.test(v);
 }
 
-const SECRET_ENTRY = /^[A-Za-z0-9_-]{1,64}\.(password|privateKey|passphrase)$/;
+const SECRET_ENTRY = /^[A-Za-z0-9_-]{1,64}\.(password|privateKey|passphrase|stream)$/;
 
 /**
- * 能从备份写进保险箱的条目编号：`<记录编号>.password` / `.privateKey` / `.passphrase`。
+ * 能从备份写进保险箱的条目编号：`<记录编号>.password` / `.privateKey` / `.passphrase` / `.stream`（高性能模式的凭据）。
  * known_hosts、sync. 开头的（同步令牌）上面的正则本来就排除了，这里仍显式写明，和 Rust 的 is_secret_entry_id 一致
  */
 export function isSecretEntryId(id: string): boolean {
@@ -57,10 +57,12 @@ export function isSecretEntryId(id: string): boolean {
 }
 
 /** 条目编号拆成记录编号和后缀 */
-export function splitSecretId(id: string): { owner: string; kind: 'password' | 'privateKey' | 'passphrase' } | null {
+export type SecretKind = 'password' | 'privateKey' | 'passphrase' | 'stream';
+
+export function splitSecretId(id: string): { owner: string; kind: SecretKind } | null {
   if (!isSecretEntryId(id)) return null;
   const dot = id.indexOf('.');
-  return { owner: id.slice(0, dot), kind: id.slice(dot + 1) as 'password' | 'privateKey' | 'passphrase' };
+  return { owner: id.slice(0, dot), kind: id.slice(dot + 1) as SecretKind };
 }
 
 function refOrNull(v: unknown): string | null {
@@ -151,6 +153,8 @@ export function cleanServer(raw: unknown): ServerRecord | null {
     keyLabel: s.keyLabel,
     advanced,
     forwards,
+    // 远程桌面设置（含高性能模式的设置）只认识的字段、逐项检查；以前的备份没有这一项，读入时用默认值
+    ...(s.proto === 'rdp' || isObj((raw as Obj).rdp) ? { rdp: normalizeRdp((raw as Obj).rdp) } : {}),
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
     deletedAt: s.deletedAt,
@@ -216,7 +220,7 @@ export function cleanTerminalAppearance(raw: unknown): TerminalAppearance | null
 
 /** 终端外观的默认值，和 core/terminal-appearance.ts 的 DEFAULT_APPEARANCE 一致（测试里拿 store 核对） */
 export const DEFAULT_TERMINAL_APPEARANCE: TerminalAppearance = {
-  preset: 'system',
+  preset: 'navy',
   custom: { bg: '#1E2B24', fg: '#D5E4D9' },
   fontSize: 12.5,
   fontFamily: null,

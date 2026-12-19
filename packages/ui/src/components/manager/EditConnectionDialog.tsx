@@ -24,6 +24,7 @@ import { Modal } from '../common/Modal';
 import { Segmented } from '../common/Segmented';
 import { KeyLibraryDialog } from './KeyLibraryDialog';
 import { RdpConnectionDialog } from './RdpConnectionDialog';
+import type { HostAction } from '../../core/stream/enroll';
 
 /** 弹窗编辑的对象：新建时带协议（「新建连接 ▾」选的那种），编辑时看记录本身（core/connection-form.ts） */
 export type EditTarget = ConnectionTarget;
@@ -98,11 +99,22 @@ interface Props {
   target: EditTarget;
   onClose(): void;
   onSaved(id: string): void;
+  /** 远程桌面连接「高性能」页的维护按钮（RdpConnectionDialog），只有主窗口给 */
+  onStreamTool?(serverId: string, action: HostAction): void;
+  /** 该连接开着远程桌面标签（「高性能」页的维护按钮能用） */
+  streamTab?: boolean;
 }
 
-/** 新建 / 编辑连接：远程桌面连接用 RdpConnectionDialog，其余是 SSH 的弹窗。initialPage：SSH 弹窗打开时先显示哪一页 */
-export function EditConnectionDialog({ initialPage, ...props }: Props & { initialPage?: EditPage }) {
-  return targetProto(props.target) === 'rdp' ? <RdpConnectionDialog {...props} /> : <SshConnectionDialog {...props} initialPage={initialPage} />;
+/**
+ * 新建 / 编辑连接：远程桌面连接用 RdpConnectionDialog，其余是 SSH 的弹窗。initialPage：打开时先显示哪一页
+ * （stream 是远程桌面连接的「高性能」页）
+ */
+export function EditConnectionDialog({ initialPage, onStreamTool, streamTab, ...props }: Props & { initialPage?: EditPage | 'stream' }) {
+  return targetProto(props.target) === 'rdp' ? (
+    <RdpConnectionDialog {...props} onStreamTool={onStreamTool} streamTab={streamTab} {...(initialPage === 'stream' ? { initialPage } : {})} />
+  ) : (
+    <SshConnectionDialog {...props} initialPage={initialPage === 'stream' ? undefined : initialPage} />
+  );
 }
 
 /** SSH 连接：常规、高级、端口转发三页。高级页的跳板机、代理和端口转发只保存，暂未生效 */

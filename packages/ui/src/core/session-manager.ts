@@ -43,7 +43,8 @@ import type { LegacyDecision, LegacyPrompt } from './legacy-algorithms';
 import { AckBatcher } from './output-ack';
 import { normalizePath } from './paths';
 import { isMac } from './platform';
-import { parseRdpMoveState, RdpController, type RdpCertPrompt, type RdpMoveState, type RdpTabState } from './rdp/controller';
+import { parseRdpMoveState, RdpController, type RdpCertPrompt, type RdpLoginPrompt, type RdpMoveState, type RdpTabState } from './rdp/controller';
+import { StreamController } from './stream/controller';
 import {
   moveBlock as moveBlockOf,
   MOVE_BLOCK_TEXT,
@@ -320,7 +321,7 @@ const FIND_COLORS = {
 
 export type { AskableHostKeyProblem, HostKeyDecision } from './known-hosts';
 export type { LegacyDecision, LegacyPrompt, LegacyQuestion } from './legacy-algorithms';
-export type { RdpCertDecision, RdpCertPrompt, RdpCertQuestion, RdpTabState } from './rdp/controller';
+export type { RdpCertDecision, RdpCertPrompt, RdpCertQuestion, RdpLoginPrompt, RdpTabState } from './rdp/controller';
 /** 由界面提供：弹“安全警告”框，返回用户的决定 */
 export type HostKeyPrompt = (problem: AskableHostKeyProblem) => Promise<HostKeyDecision>;
 
@@ -332,6 +333,13 @@ const AI_ENDED_LINE = '\r\n\x1b[90m[AI 已结束使用]\x1b[0m\r\n';
 /** 搬出失败接回时 AI 的状态机没能原样带回：等着的调用拿这句 */
 const AI_REINIT = 'AI 标签页已重新初始化，请重试';
 
+/** 远程桌面标签：SessionInfo、远程桌面控制器、高性能模式控制器（平台没有高性能模式、临时连接、小窗里为 null） */
+interface RdpHolder {
+  info: SessionInfo;
+  ctl: RdpController;
+  stream: StreamController | null;
+}
+
 /**
  * 持有所有标签页、终端实例和连接状态，不依赖具体后端。
  * 标签列表通过 subscribe/getSnapshot 接给 React；监控数据放在每个会话自己的 MonitorStore 里，
@@ -340,7 +348,7 @@ const AI_REINIT = 'AI 标签页已重新初始化，请重试';
 export class SessionManager {
   private readonly entries = new Map<string, Entry>();
   /** 远程桌面标签：SessionInfo 和它的控制器。和 entries 分开放，终端的那些操作按 id 找不到它，自然不起作用 */
-  private readonly rdps = new Map<string, { info: SessionInfo; ctl: RdpController }>();
+  private readonly rdps = new Map<string, RdpHolder>();
   private readonly listeners = new Set<() => void>();
   private snapshot: WorkspaceSnapshot = { tabs: [], activeId: null, groups: {} };
   /** 并排的标签，emit 时整理好放进快照（normalizePairs） */
@@ -353,6 +361,7 @@ export class SessionManager {
   private passwordPrompt: PasswordPrompt = async () => null;
   private keyboardInteractivePrompt: KeyboardInteractivePrompt = async () => null;
   private rdpCertPrompt: RdpCertPrompt = async () => 'cancel';
+  private rdpLoginPrompt: RdpLoginPrompt = async () => null;
   private legacyPrompt: LegacyPrompt = async () => 'cancel';
   private reconnectRequest: ReconnectRequest = (s) => this.reconnect(s.id);
 
@@ -361,20 +370,23 @@ export class SessionManager {
   private readonly now: () => number;
   /** 远程桌面按 Mac 的键盘处理；测试里指定 */
   private readonly mac: boolean;
-  /** 远程桌面取屏幕缩放比例用；不给时控制器读 globalThis.devicePixelRatio，测试里指定 */
-  private readonly devicePixelRatio: (() => number) | undefined;
+  /**
+   * 远程桌面标签能不能切到高性能模式。会话小窗里不能（docs/specs/tab-windows.md）：视频画在窗口的原生图层上，
+   * 后端只给主窗口做；高性能模式下的标签也不能移到小窗（moveBlock）
+   */
+  private readonly streamEnabled: boolean;
 
   constructor(
     private readonly backend: SshBackend,
     look: TerminalLook,
-    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number; mac?: boolean; devicePixelRatio?: () => number } = {},
+    deps: { connectStatus?: Store<ConnectStatusData>; now?: () => number; mac?: boolean; stream?: boolean } = {},
   ) {
     this.look = look;
     this.knownHosts = new KnownHostsStore(backend.secrets);
     this.connectStatus = deps.connectStatus ?? connectStatusStore;
     this.now = deps.now ?? Date.now;
     this.mac = deps.mac ?? isMac;
-    this.devicePixelRatio = deps.devicePixelRatio;
+    this.streamEnabled = deps.stream ?? true;
   }
 
   /** 界面挂上确认框；没挂时一律当作不连 */
@@ -395,6 +407,11 @@ export class SessionManager {
   /** 界面挂上远程桌面的证书框；没挂时一律当作不连 */
   setRdpCertPrompt(prompt: RdpCertPrompt): void {
     this.rdpCertPrompt = prompt;
+  }
+
+  /** 界面挂上远程桌面重新填写用户名、密码的框；没挂时当作取消，停在失败 */
+  setRdpLoginPrompt(prompt: RdpLoginPrompt): void {
+    this.rdpLoginPrompt = prompt;
   }
 
   /** 界面挂上旧加密算法的确认框（docs/specs/legacy-algorithms.md）；没挂时一律当作不连 */
@@ -595,9 +612,35 @@ export class SessionManager {
       rdp: ctl.tabState,
       legacy: [],
     };
-    this.rdps.set(id, { info, ctl });
+    const stream = this.streamController(id, ctl, options.serverId);
+    this.rdps.set(id, { info, ctl, stream });
     this.placeTab(info, replaceTabId);
+    // 连接设置里勾了「默认启用高性能模式」：直接进入，不连远程桌面（同步地先让远程桌面待命，视图挂上时不会先连）
+    if (stream) void stream.openDirect();
     return id;
+  }
+
+  /** 高性能模式的控制器：平台有高性能模式、是保存过的连接（凭据按连接存）、不在小窗里时才有 */
+  private streamController(id: string, ctl: RdpController, serverId: string | null): StreamController | null {
+    const platform = this.backend.stream;
+    if (!platform || !serverId || !this.streamEnabled) return null;
+    return new StreamController(serverId, {
+      platform,
+      secrets: this.backend.secrets,
+      rdp: {
+        ref: () => ctl.sessionRef,
+        standby: () => ctl.standby(),
+        resume: () => ctl.resume(),
+        settings: () => ctl.rdpSettings,
+        pauseInput: (on) => ctl.pauseInput(on),
+      },
+      info: () => this.rdps.get(id)!.info,
+      update: (patch) => this.update(id, patch),
+      busy: () => [...this.rdps.entries()].find(([other, r]) => other !== id && !!r.stream?.holding)?.[1].info.name ?? null,
+      now: this.now,
+      mac: this.mac,
+      ...(this.backend.revealInFolder ? { reveal: (path: string) => this.backend.revealInFolder!(path) } : {}),
+    });
   }
 
   /**
@@ -615,13 +658,17 @@ export class SessionManager {
       knownHosts: this.knownHosts,
       secrets: this.backend.secrets,
       info: () => this.rdps.get(id)?.info ?? initial(),
-      update: (patch) => this.update(id, patch),
+      update: (patch) => {
+        this.update(id, patch);
+        // 远程桌面连上了：等着经远程桌面安装、更新高性能组件的接着做
+        if (patch.status === 'connected') this.rdps.get(id)?.stream?.rdpConnected();
+      },
       askPassword: (target) => this.passwordPrompt(target),
       askCert: (question) => this.rdpCertPrompt(question),
+      askLogin: (question) => this.rdpLoginPrompt(question),
       connectStatus: this.connectStatus,
       now: this.now,
       mac: this.mac,
-      devicePixelRatio: this.devicePixelRatio,
       ...(adopt ? { adopt } : {}),
     });
   }
@@ -629,6 +676,22 @@ export class SessionManager {
   /** 远程桌面标签的控制器（components/rdp/ 用）；不是远程桌面标签、标签已关时返回 null */
   rdp(id: string | null): RdpController | null {
     return id ? (this.rdps.get(id)?.ctl ?? null) : null;
+  }
+
+  /** 远程桌面标签的高性能模式控制器（components/stream/ 用）；没有高性能模式、不是远程桌面标签时返回 null */
+  stream(id: string | null): StreamController | null {
+    return id ? (this.rdps.get(id)?.stream ?? null) : null;
+  }
+
+  /** 本窗口的远程桌面标签能用高性能模式（平台有、不在小窗里） */
+  get streamSupported(): boolean {
+    return !!this.backend.stream && this.streamEnabled;
+  }
+
+  /** 某个保存过的连接现在开着的远程桌面标签（连接设置里的「卸载…」等要经它操作）；没开着为 null */
+  rdpTabOf(serverId: string): string | null {
+    for (const [id, r] of this.rdps) if (r.info.serverId === serverId && r.stream) return id;
+    return null;
   }
 
   /** 本机剪贴板（SshBackend.clipboard），远程桌面的视图用；平台没有时为 null，视图改用浏览器接口 */
@@ -722,6 +785,7 @@ export class SessionManager {
     // 远程桌面标签：断开、停掉自动重连（它没有信息页）
     const rdp = closing.session && !closing.info ? this.rdps.get(closing.session.id) : undefined;
     if (rdp) {
+      rdp.stream?.dispose();
       rdp.ctl.dispose();
       this.rdps.delete(rdp.info.id);
     }
@@ -1019,7 +1083,9 @@ export class SessionManager {
 
   /** 主动断开：标签留着，终端里提示一行，之后可以重连。远程桌面还会放弃正在进行的连接、停掉自动重连 */
   disconnect(id: string): void {
-    this.rdps.get(id)?.ctl.disconnect();
+    const rdp = this.rdps.get(id);
+    if (rdp?.stream?.active) rdp.stream.disconnect();
+    else rdp?.ctl.disconnect();
     const entry = this.entries.get(id);
     const session = entry?.session;
     if (!entry || !session || entry.info.status !== 'connected') return;
@@ -1108,8 +1174,10 @@ export class SessionManager {
 
   /** 重连。fresh 是连接管理器里的最新设置（用齿轮改过的这时生效），不给就照上次的连 */
   reconnect(id: string, fresh?: OpenSessionOptions): void {
-    // 远程桌面：不管 fresh 里的 proto，标签照旧是远程桌面
-    this.rdps.get(id)?.ctl.reconnect(fresh);
+    // 远程桌面：不管 fresh 里的 proto，标签照旧是远程桌面；高性能模式下重新开始串流
+    const rdp = this.rdps.get(id);
+    if (rdp?.stream?.active) rdp.stream.retry();
+    else rdp?.ctl.reconnect(fresh);
     const entry = this.entries.get(id);
     if (!entry || entry.info.status === 'connecting' || entry.info.status === 'connected') return;
     if (fresh) {
@@ -1132,6 +1200,7 @@ export class SessionManager {
     const entry = this.entries.get(id);
     if (entry) return moveBlockOf({ status: entry.info.status, rdpWaiting: false, transfers: entry.files?.transferring() ?? false });
     const rdp = this.rdps.get(id);
+    if (rdp?.stream?.active) return 'stream';
     if (rdp) return moveBlockOf({ status: rdp.info.status, rdpWaiting: rdp.ctl.waiting, transfers: false });
     return null;
   }
@@ -1250,7 +1319,7 @@ export class SessionManager {
    * 远程桌面搬出：控制器松开按键、暂停推送、交出状态（core/rdp/controller.ts 的 exportState），再把标签拿掉（它没有信息页）。
    * 不能移、暂停没成功时什么都不动并抛错
    */
-  private async exportRdp(id: string, holder: { info: SessionInfo; ctl: RdpController }): Promise<RdpPack> {
+  private async exportRdp(id: string, holder: RdpHolder): Promise<RdpPack> {
     const block = this.moveBlock(id);
     if (block) throw new Error(MOVE_BLOCK_TEXT[block]);
     if (this.moving.has(id)) throw new Error('该会话正在移动');
@@ -1258,6 +1327,7 @@ export class SessionManager {
     try {
       const { ref, options, state } = await holder.ctl.exportState();
       const pack: RdpPack = { v: PACK_VERSION, kind: 'rdp', ref, info: { ...holder.info, rdp: state.tab }, options, rdp: state };
+      holder.stream?.dispose();
       this.rdps.delete(id);
       const closing = this.snapshot.tabs.find((t) => t.id === id) ?? { id, session: holder.info, info: null };
       const tabs = this.removeTabs(closing, null);
@@ -1278,7 +1348,9 @@ export class SessionManager {
     const id = `s${++this.seq}`;
     const info: SessionInfo = { ...pack.info, id, kind: 'rdp', rdp: state.tab };
     const ctl = this.rdpController(id, pack.options, () => info, { ref: pack.ref, state });
-    this.rdps.set(id, { info, ctl });
+    // 以前的包里的标签状态由控制器换成现在的样子（分辨率挪出显示方式，见 rdp/controller.ts 的 migrateRdpTab）
+    info.rdp = ctl.tabState;
+    this.rdps.set(id, { info, ctl, stream: this.streamController(id, ctl, pack.options.serverId) });
     onTab?.(id);
     this.insertTab(info, before);
     return id;

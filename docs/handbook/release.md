@@ -14,6 +14,8 @@
 - 电脑上只留 `build/` 这一份应用（所有者 2026-10-23 定）：编译的中间产物 `target/release/bundle/macos/EverShell.app` 复制完就删，worktree 里编的是搬过去、不留副本。别处多出来的应用会出现在访达和聚焦搜索里，他分不清该开哪个。
 - 不先退出旧版的话，系统只会把旧窗口叫到前面，打开的还是旧版。别的会话开着的调试版不受影响。
 
+**高性能组件的安装包**（2026-12-19）：Mac 版附带 Windows 上的高性能组件安装包（`apps/desktop/src-tauri/resources/host/` 里的 `EverShellHostSetup.exe` 和 `host-version.txt`，不进仓库）。给所有者新版之前先在 Windows 上跑 `scripts/win-build.sh host-package` 把它们放进来，版本要和这一版 EverShell 对应；缺了照样能打包（`scripts/build-mac.sh` 会提示），但「在远程桌面中安装」「获取安装包」显示「此功能尚未提供」，更新组件也做不了。安装包经远程桌面的虚拟盘传过去，单个文件不能超过 8 MB。出包要一台装好编译环境的 Windows（做法见 [environment.md](environment.md#在-windows-上编译和测试)），约 5 分钟；2026-12-19 的安装包 3.5 MiB。
+
 **跑之前查两件事**：
 
 1. **编进去的是不是都该编进去。** 它编的是当前文件夹里的全部代码。在共享文件夹里，`git status` 看有没有别的会话没写完的改动，有就先问所有者。在 worktree 里，它不带主文件夹上没提交的改动，编出来可能比所有者手上那版还旧，同样先问。

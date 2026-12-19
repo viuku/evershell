@@ -15,15 +15,16 @@ import {
 } from '../../types';
 import { authForReconnect, secretKeys, type ConnectTarget } from '../connect';
 import { recordConnectFail, recordConnectOk, type ConnectStatusData } from '../connect-status';
-import { DEFAULT_RDP, getServer, hostsStore, normalizeRdp, type RdpOptions } from '../hosts-store';
+import { DEFAULT_RDP, getServer, hostsStore, normalizeRdp, updateServer, type RdpOptions, type RdpQuality, type RdpSize } from '../hosts-store';
 import { rdpCertLine, type KnownHostsStore } from '../known-hosts';
 import type { OpenSessionOptions, SessionInfo } from '../session-manager';
 import { MOVE_BLOCK_TEXT } from '../session-move';
-import type { Store } from '../store';
+import { Store } from '../store';
 import { ClipboardSync } from './clipboard-sync';
 import { Framebuffer } from './framebuffer';
 import { isAppShortcut, RdpKeyboard, type KeyLike } from './keys';
 import { retryDelay, shouldRetry } from './reconnect';
+import { RDP_STATS_INTERVAL_MS, rdpRates, type RdpRates, type RdpSample } from './stats';
 
 // 一个远程桌面标签一个控制器（docs/specs/remote-desktop.md）。由 core/session-manager.ts 建，界面经 manager.rdp(id) 拿到。
 // 管连接的全过程：取密码（连接参数 → 保险箱 → 密码框）→ 连接 → 证书没通过就问用户（照 SSH 的主机密钥）→ 连上；
@@ -32,8 +33,18 @@ import { retryDelay, shouldRetry } from './reconnect';
 // 标签移到别的窗口（docs/specs/tab-windows.md）：原窗口的控制器 exportState 交出状态，新窗口的控制器带着它建（deps.adopt），
 // 视图挂上时接上同一条连接，不重新连。
 
-/** 画面怎么显示：跟随窗口大小（改远程分辨率）、缩放以适应窗口、原始大小（一比一） */
-export type RdpDisplayMode = 'follow' | 'fit' | 'original';
+/**
+ * 画面怎么摆：缩放以适应窗口、原始大小（一比一）。只管摆放，不动远程分辨率；
+ * 以前还有一项「跟随窗口大小」（follow），2026-12-18 挪到分辨率里（RdpOptions.size），见 migrateRdpTab
+ */
+export type RdpDisplayMode = 'fit' | 'original';
+
+/** 工具栏「画面」里的分辨率，同连接设置的 size、width、height */
+export interface RdpResolution {
+  size: RdpSize;
+  width: number;
+  height: number;
+}
 
 /** SessionInfo.rdp：远程桌面标签的状态 */
 export interface RdpTabState {
@@ -48,8 +59,13 @@ export interface RdpTabState {
   reconnect: { attempt: number; at: number } | null;
   /** 连着、并且开着「与本机共享文字」 */
   clipboardShared: boolean;
-  /** 工具栏「跟随窗口大小 ▾」选的是哪种。初始值按连接设置：跟随窗口大小为 follow，固定分辨率为 fit */
+  /** 工具栏「画面」里选的缩放（百分比）和画质，同连接设置 */
+  scale: number;
+  quality: RdpQuality;
+  /** 工具栏「画面」里选的显示方式，一开始是缩放以适应窗口（所有者 2026-12-17 定：分辨率少动）。只在这个标签里，不存 */
   display: RdpDisplayMode;
+  /** 工具栏「画面」里的分辨率（存在连接设置里，这里跟着显示） */
+  resolution: RdpResolution;
 }
 
 /** 指针在包里的样子：包经 JSON 转交，指针图形存成数组 */
@@ -83,6 +99,25 @@ export interface RdpCertQuestion extends RdpCertProblem {
 }
 
 /** 由界面提供：弹证书框，返回用户的回答 */
+/** 用户名或密码不对时弹框重新填写要的信息 */
+export interface RdpLoginQuestion {
+  name: string;
+  /** 刚才用的用户名，填在弹框里，可以改 */
+  user: string;
+  /** 能不能勾「登录成功后记住」：连接管理器里有这条记录、能存机密 */
+  canRemember: boolean;
+}
+
+export interface RdpLoginAnswer {
+  user: string;
+  password: string;
+  /** 登录成功后把用户名写回连接记录、密码存进保险箱 */
+  remember: boolean;
+}
+
+/** 返回 null 表示取消 */
+export type RdpLoginPrompt = (question: RdpLoginQuestion) => Promise<RdpLoginAnswer | null>;
+
 export type RdpCertPrompt = (question: RdpCertQuestion) => Promise<RdpCertDecision>;
 
 /**
@@ -116,7 +151,7 @@ export const TYPE_TEXT_ERRORS: Record<'tooLong' | 'empty', string> = {
   empty: '剪贴板中没有文字',
 };
 
-/** 跟随窗口大小时，画面区域停止变化多久后才请求改分辨率（借鉴 meatshell，拖窗口时不连发） */
+/** 分辨率跟随窗口大小时，画面区域停止变化多久后才请求改分辨率（借鉴 meatshell，拖窗口时不连发） */
 export const RDP_RESIZE_DEBOUNCE_MS = 250;
 
 /** 远程分辨率的范围（Windows 的显示器布局要求），宽取偶数 */
@@ -141,15 +176,12 @@ export interface RdpControllerDeps {
   update(patch: Partial<SessionInfo>): void;
   askPassword(target: ConnectTarget): Promise<string | null>;
   askCert(question: RdpCertQuestion): Promise<RdpCertDecision>;
+  /** 用户名或密码不对时重新填写 */
+  askLogin: RdpLoginPrompt;
   connectStatus: Store<ConnectStatusData>;
   now(): number;
   /** 按 Mac 的键盘处理（⌘ 当作 Ctrl、补发松开） */
   mac: boolean;
-  /**
-   * 当前屏幕的 devicePixelRatio（拖到另一块屏幕、改了系统缩放时会变），每次连接、调分辨率时现取。
-   * 不给时读 globalThis.devicePixelRatio，没有时按 1；测试里注入
-   */
-  devicePixelRatio?(): number;
   /**
    * 从别的窗口搬来的（SessionManager.importSession）：视图第一次挂上时用 ref 接上同一条连接，不重新连；
    * ref 为 null（搬的时候没连着）时只恢复界面，等手动重连
@@ -162,15 +194,6 @@ export function rdpSettingsFor(serverId: string | null, fallback?: RdpOptions): 
   return normalizeRdp(getServer(hostsStore.get(), serverId)?.rdp ?? fallback ?? DEFAULT_RDP);
 }
 
-/**
- * 告诉 Windows 的屏幕缩放比例：devicePixelRatio × 100 取整（Mac 的 Retina 屏是 200）。量不到（非正数、非有限数）时按 100；
- * 100～500 的范围由后端把关（crates/rdp-core 的 desktop_scale），这里不重复
- */
-export function rdpScale(devicePixelRatio: number): number {
-  const scale = Math.round(devicePixelRatio * 100);
-  return Number.isFinite(scale) && scale > 0 && scale <= 100_000 ? scale : 100;
-}
-
 /** 远程分辨率：取整、限在 200～8192，宽取偶数 */
 export function clampRdpSize(size: { width: number; height: number }): { width: number; height: number } {
   const clamp = (v: number) => (Number.isFinite(v) ? Math.min(MAX_SIZE, Math.max(MIN_SIZE, Math.floor(v))) : MIN_SIZE);
@@ -178,8 +201,22 @@ export function clampRdpSize(size: { width: number; height: number }): { width: 
   return { width: width - (width % 2), height: clamp(size.height) };
 }
 
-function defaultDisplay(settings: RdpOptions): RdpDisplayMode {
-  return settings.size === 'window' ? 'follow' : 'fit';
+export function resolutionOf(settings: RdpOptions): RdpResolution {
+  return { size: settings.size, width: settings.width, height: settings.height };
+}
+
+/**
+ * 搬来的标签状态换成现在的样子：以前「跟随窗口大小」是显示方式（display: 'follow'），现在是分辨率，
+ * 按「分辨率 = 跟随窗口大小 + 显示方式 = 缩放以适应窗口」处理；没有 resolution 的按连接设置补上。
+ * follow 为 true 表示要把连接设置的分辨率改成跟随窗口大小
+ */
+export function migrateRdpTab(tab: RdpTabState, settings: RdpOptions): { tab: RdpTabState; follow: boolean } {
+  const legacy = (tab.display as string) === 'follow';
+  const base = isResolution(tab.resolution) ? tab.resolution : resolutionOf(settings);
+  return {
+    tab: { ...tab, display: legacy ? 'fit' : tab.display, resolution: legacy ? { ...base, size: 'follow' } : base },
+    follow: legacy && settings.size !== 'follow',
+  };
 }
 
 /** 还没连上时的状态 */
@@ -192,7 +229,10 @@ export function initialRdpState(settings: RdpOptions): RdpTabState {
     nla: false,
     reconnect: null,
     clipboardShared: false,
-    display: defaultDisplay(settings),
+    display: 'fit',
+    scale: settings.scale,
+    quality: settings.quality,
+    resolution: resolutionOf(settings),
   };
 }
 
@@ -200,6 +240,8 @@ export class RdpController {
   private options: OpenSessionOptions;
   /** 这次会话里用的密码；空表示还没有（连接时去保险箱取，没有就问） */
   private password: string;
+  /** 弹框里重新填的、勾了记住：等登录成功再存，免得把错的存进去 */
+  private remember: RdpLoginAnswer | null = null;
   private settings: RdpOptions;
   private state: RdpTabState;
   private session: RdpSession | null = null;
@@ -208,13 +250,20 @@ export class RdpController {
   private connecting: AbortController | null = null;
   private started = false;
   private disposed = false;
+  /** 高性能模式接管了这个标签（core/stream/controller.ts）：不连远程桌面，标签状态由那边写 */
+  private standing = false;
   /** 「仅本次接受」的证书行：自动重连时沿用，手动重连时清掉（同 SSH） */
   private trustOnce = '';
-  /** 画面区域换算出来的远程分辨率（跟随窗口大小用） */
+  /** 画面区域换算出来的远程分辨率（分辨率按窗口大小、跟随窗口大小时用） */
   private wanted: { width: number; height: number } | null = null;
+  /**
+   * 分辨率不跟随窗口大小时，连着要调成的分辨率：工具栏里选了「固定」「按窗口大小」时记下。
+   * 每次连接开始时清掉（连接时已经按设置要了），null 表示保持连上时的分辨率（只可能是缩放变了）
+   */
+  private goal: { width: number; height: number } | null = null;
   /** 最近一次请求的远程分辨率（连接时或 resize），同样的不重复请求 */
   private requested: { width: number; height: number } | null = null;
-  /** 最近一次告诉 Windows 的缩放比例（连接时或 resize）；比例变了（拖到另一块屏幕）也要重新调分辨率 */
+  /** 最近一次告诉 Windows 的缩放（连接时或 resize）；只有缩放变了也要重新调分辨率 */
   private sentScale = 100;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   /** 自动重连：第几次、从什么时候断开、最近一次的原因、倒计时的计时器（正在重连时为 null） */
@@ -230,8 +279,17 @@ export class RdpController {
   private adopting: { acks: number } | null = null;
   /** 正在搬出（等后端暂停）：按键、鼠标等不再发 */
   private exporting = false;
+  /**
+   * 高性能模式的安装流程正在远程桌面里打开「运行」窗口、输入命令（core/stream/setup.ts 的 pauseInput）：
+   * 本机的键盘、鼠标、以键盘方式输入的文字都不发给远程，免得打进别的程序或抢走「运行」窗口的焦点
+   */
+  readonly inputPaused = new Store<boolean>(false);
   /** 工具栏的界面状态（是否固定等），由 components/rdp/ 读写；搬到别的窗口时原样带过去 */
   toolbar: unknown = null;
+  /** 性能信息，连着并且视图挂着时每秒更新一次；量不到时为 null */
+  readonly rates = new Store<RdpRates | null>(null);
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private sample: RdpSample | null = null;
 
   constructor(
     options: OpenSessionOptions,
@@ -246,8 +304,11 @@ export class RdpController {
       this.state = initialRdpState(this.settings);
       return;
     }
-    const { tab, pointer, toolbar, trustOnce, scale } = adopt.state;
-    this.state = tab;
+    const { pointer, toolbar, trustOnce, scale } = adopt.state;
+    const migrated = migrateRdpTab(adopt.state.tab, this.settings);
+    this.state = migrated.tab;
+    // 标签状态里已经是跟随窗口大小，这里只写回连接设置（构造时不发状态更新）
+    if (migrated.follow) this.persistSettings({ size: 'follow' });
     this.pointer = pointerFromMove(pointer);
     this.toolbar = toolbar;
     this.trustOnce = trustOnce;
@@ -269,6 +330,42 @@ export class RdpController {
     return this.session !== null;
   }
 
+  /** 连着时这条会话在后端的编号（高性能模式经远程桌面安装用）；没连着、平台不给时为 null */
+  get sessionRef(): string | null {
+    return this.live?.ref ?? null;
+  }
+
+  /** 高性能模式接管中 */
+  get standingBy(): boolean {
+    return this.standing;
+  }
+
+  /**
+   * 切到高性能模式：断开远程桌面（连着的关掉、正在连的放弃、不再自动重连），之后不再连，标签状态不改。
+   * 视图挂上时（start）也只记下大小
+   */
+  standby(): void {
+    if (this.disposed || this.standing) return;
+    this.releaseAll();
+    this.abandon();
+    this.standing = true;
+    this.started = false;
+    this.state = { ...this.state, reconnect: null, clipboardShared: false };
+    this.deps.update({ rdp: this.state });
+  }
+
+  /** 回到标准模式：标签改成「正在连接」。量过画面区域的马上连（画面先进整幅画面，视图挂上时补），没量过的等视图挂上（start） */
+  resume(): void {
+    if (this.disposed || !this.standing) return;
+    this.standing = false;
+    this.trustOnce = '';
+    this.deps.update({ status: 'connecting', error: null, exitCode: null, cancelled: false });
+    if (this.wanted) {
+      this.started = true;
+      void this.connect();
+    }
+  }
+
   /** 正在连接（含问密码、问证书）、等自动重连、正在接上搬来的连接：这时不能移到别的窗口 */
   get waiting(): boolean {
     if (this.disposed) return false;
@@ -284,12 +381,13 @@ export class RdpController {
 
   /**
    * 视图挂上时调，size 是画面区域的大小（CSS 像素 × devicePixelRatio）。第一次调时开始连接，
-   * 跟随窗口大小时按它请求远程分辨率；之后再调（切回这个标签）和 resize 一样
+   * 分辨率按窗口大小、跟随窗口大小时按它请求远程分辨率；之后再调（切回这个标签）和 resize 一样
    */
   start(size: { width: number; height: number }): void {
     if (this.disposed) return;
     if (this.started) return this.resize(size.width, size.height);
     this.wanted = clampRdpSize(size);
+    if (this.standing) return;
     this.started = true;
     const adopt = this.adoptFrom;
     if (adopt) {
@@ -302,7 +400,7 @@ export class RdpController {
 
   /** 手动重连（断开或连接失败之后）。fresh 是连接管理器里的最新设置；「仅本次接受」的证书不沿用，要再问 */
   reconnect(fresh?: OpenSessionOptions): void {
-    if (this.disposed) return;
+    if (this.disposed || this.standing) return;
     const { status } = this.deps.info();
     if (status === 'connecting' || status === 'connected') return;
     if (fresh) {
@@ -313,6 +411,7 @@ export class RdpController {
       this.deps.update({ serverId, name, host, port, user });
     }
     this.trustOnce = '';
+    this.remember = null;
     this.started = true;
     this.stopRetry();
     this.deps.update({ status: 'connecting', error: null, exitCode: null });
@@ -321,7 +420,7 @@ export class RdpController {
 
   /** 主动断开（工具栏「断开」）：连着的关掉，正在连的放弃，等着重连的不等了。标签留着，可以再重连 */
   disconnect(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.standing) return;
     const { status } = this.deps.info();
     if (status !== 'connected' && status !== 'connecting') return;
     this.abandon();
@@ -404,6 +503,7 @@ export class RdpController {
     this.resizeTimer = null;
     this.view = null;
     this.fb = null;
+    this.syncStats();
   }
 
   // ---------- 视图 ----------
@@ -413,6 +513,7 @@ export class RdpController {
     if (this.view === view) return;
     const had = this.view !== null;
     this.view = view;
+    this.syncStats();
     if (!view) {
       if (had) this.releaseAll();
       return;
@@ -430,21 +531,66 @@ export class RdpController {
     this.view?.focus?.();
   }
 
-  /** 工具栏「跟随窗口大小 ▾」。切回跟随窗口大小时按最后的画面区域请求改分辨率 */
+  /** 工具栏「画面」里的显示方式：只改画面怎么摆，不动分辨率，也不存 */
   setDisplay(mode: RdpDisplayMode): void {
     if (mode === this.state.display) return;
     this.setState({ display: mode });
-    if (mode === 'follow' && this.wanted) this.scheduleResize();
   }
 
   /**
-   * 画面区域变了（CSS 像素 × devicePixelRatio）。跟随窗口大小时停止变化 250 毫秒后请求改远程分辨率，
-   * 连同当时的屏幕缩放比例（大小没变、比例变了也算），视图不用自己防抖；其他显示方式只记下大小
+   * 工具栏「画面」里的分辨率（设计稿「7 在工具栏里改分辨率」）：记进连接设置（临时连接只在这次生效），连着时马上改，不重连；
+   * 服务器不支持改分辨率时保持现状，不报错。
+   * - fixed：size 是下拉框里选的尺寸，不给时用设置里的宽高；
+   * - window：按现在的画面区域定一次，宽高也存下（下次连接仍按那时的窗口定）；
+   * - follow：按现在的画面区域，之后窗口变了跟着改
+   */
+  setResolution(size: RdpSize, fixed?: { width: number; height: number }): void {
+    if (this.disposed) return;
+    const s = this.settings;
+    let patch: Partial<RdpOptions>;
+    if (size === 'fixed') {
+      const want = clampRdpSize(fixed ?? s);
+      if (s.size === 'fixed' && s.width === want.width && s.height === want.height) return;
+      patch = { size, ...want };
+      this.goal = want;
+    } else if (size === 'window') {
+      // 再选一次也按现在的窗口重新定
+      const want = this.wanted;
+      if (!want && s.size === 'window') return;
+      patch = want ? { size, ...want } : { size };
+      this.goal = want;
+    } else {
+      if (s.size === 'follow') return;
+      patch = { size };
+    }
+    this.saveSettings(patch);
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
+    this.applyResize();
+  }
+
+  /** 工具栏「画面」里的缩放：记进连接设置，连着时马上生效 */
+  setScale(scale: number): void {
+    if (scale === this.settings.scale) return;
+    this.saveSettings({ scale });
+    this.scheduleResize();
+  }
+
+  /** 工具栏「画面」里的画质：记进连接设置。用不用视频压缩是连接时谈定的，连着时要自动重新连一次 */
+  setQuality(quality: RdpQuality): void {
+    if (quality === this.settings.quality) return;
+    this.saveSettings({ quality });
+    if (this.session) this.restart();
+  }
+
+  /**
+   * 画面区域变了（CSS 像素 × devicePixelRatio）。分辨率跟随窗口大小时停止变化 250 毫秒后请求改远程分辨率，
+   * 视图不用自己防抖；其他时候只记下大小
    */
   resize(width: number, height: number): void {
     if (this.disposed) return;
     this.wanted = clampRdpSize({ width, height });
-    if (this.state.display === 'follow') this.scheduleResize();
+    if (this.settings.size === 'follow') this.scheduleResize();
   }
 
   // ---------- 输入 ----------
@@ -456,6 +602,8 @@ export class RdpController {
   key(e: RdpKeyEvent): boolean {
     const session = this.live;
     if (!session || isAppShortcut(e, this.deps.mac)) return false;
+    // 暂停输入时吞掉（不发、也不让网页拿去做别的），应用自己的快捷键照常
+    if (this.inputPaused.get()) return true;
     const events = this.keyboard.handle(e);
     if (events.length > 0) session.input(events);
     return true;
@@ -464,7 +612,17 @@ export class RdpController {
   /** 鼠标、滚轮、锁定键同步等，坐标是远程画面上的像素。没连上时丢掉 */
   input(events: RdpInputEvent[]): void {
     const session = this.live;
-    if (session && events.length > 0) session.input(events);
+    if (session && events.length > 0 && !this.inputPaused.get()) session.input(events);
+  }
+
+  /**
+   * 暂停 / 恢复把本机键盘鼠标转给远程（安装流程在远程桌面里输入命令的那几秒）。
+   * 暂停前先松开本机按着的键，免得和要输入的命令混在一起
+   */
+  pauseInput(on: boolean): void {
+    if (this.inputPaused.get() === on) return;
+    if (on) this.releaseAll();
+    this.inputPaused.set(on);
   }
 
   /** 松开所有按着的键和鼠标键：画面失去焦点、窗口失活时调（切标签摘下视图时控制器自己调） */
@@ -490,7 +648,7 @@ export class RdpController {
     let n = 0;
     for (const _ of text) if (++n > TYPE_TEXT_MAX) return 'tooLong';
     if (n === 0) return 'empty';
-    this.live?.typeText(text);
+    if (!this.inputPaused.get()) this.live?.typeText(text);
     return null;
   }
 
@@ -525,10 +683,19 @@ export class RdpController {
     }
     // 设置每次连接时现取：在连接管理器里改了，重连就按新的连
     const settings = rdpSettingsFor(this.options.serverId, this.options.rdp);
-    if (settings.size !== this.settings.size) this.state = { ...this.state, display: defaultDisplay(settings) };
     this.settings = settings;
+    this.goal = null;
     this.keyboard.setCmdAsCtrl(settings.cmdAsCtrl);
-    this.setState({ fingerprint: null, tlsVersion: null, nla: false, clipboardShared: false });
+    const { scale: chosenScale, quality } = settings;
+    this.setState({
+      fingerprint: null,
+      tlsVersion: null,
+      nla: false,
+      clipboardShared: false,
+      scale: chosenScale,
+      quality,
+      resolution: resolutionOf(settings),
+    });
 
     // 密码：连接参数里有就用，没有先看保险箱，再没有就问。不拿空密码去试：Windows 会记一次失败登录，多了会锁账号
     let password = this.password;
@@ -548,20 +715,20 @@ export class RdpController {
     const knownHosts = await this.deps.knownHosts.load();
     if (!current()) return;
 
-    // 按画面区域要分辨率时是物理像素，同时告诉 Windows 本机的缩放比例，字才和本机一样大；
-    // 固定分辨率是用户自己定的桌面大小，按 100% 画（之后切到跟随窗口大小时随调分辨率补上比例）
-    const follow = this.state.display === 'follow' || settings.size === 'window';
-    const size = follow ? (this.wanted ?? clampRdpSize(settings)) : clampRdpSize(settings);
-    const scale = follow ? this.scale() : 100;
+    // 按窗口大小、跟随窗口大小：按连接这一刻的画面区域定，正好一比一（之后只有跟随窗口大小会再改）；
+    // 还没量过画面区域时先用设置里的宽高。固定：用设置里的宽高
+    const byWindow = settings.size !== 'fixed';
+    const { width, height } = (byWindow && this.wanted) || clampRdpSize(settings);
     const opts: RdpConnectOptions = {
       host: this.options.host,
       port: this.options.port,
       user: this.options.user,
       password,
       domain: settings.domain,
-      width: size.width,
-      height: size.height,
-      scale,
+      width,
+      height,
+      scale: chosenScale,
+      video: quality !== 'quality',
       clipboard: settings.clipboard,
       audio: settings.audio === 'local',
       knownHosts,
@@ -578,7 +745,7 @@ export class RdpController {
       // 连接时要的分辨率服务器不一定照办（有的服务器固定分辨率）；不当成「已经要过」，连上后按画面区域再调一次。
       // 服务器还是不照办时 applyResize 会记下这次请求，不会反复要
       this.requested = null;
-      this.sentScale = scale;
+      this.sentScale = chosenScale;
       this.onConnected(session);
     } catch (err) {
       if (this.connecting === connecting) this.connecting = null;
@@ -626,6 +793,7 @@ export class RdpController {
 
   private onAdopted(session: RdpSession, acks: number): void {
     this.session = session;
+    this.syncStats();
     if (acks > 0) session.ack(acks);
     this.setState({ reconnect: null, clipboardShared: this.settings.clipboard }, { status: 'connected', error: null });
     const fb = this.fb;
@@ -635,11 +803,12 @@ export class RdpController {
     }
     // 新窗口的画面区域和原来的分辨率不同（跟随窗口大小时），或屏幕的缩放比例不同：照常改分辨率
     this.requested = null;
-    if (this.state.display === 'follow' && this.wanted) this.scheduleResize();
+    if (this.settings.size === 'follow' && this.wanted) this.scheduleResize();
   }
 
   private onConnected(session: RdpSession): void {
     this.session = session;
+    this.syncStats();
     this.stopRetry();
     // 上一次连接按着的键 Windows 那边已经不算了
     this.keyboard.releaseAll();
@@ -658,14 +827,15 @@ export class RdpController {
     );
     const { serverId } = this.options;
     if (serverId) recordConnectOk(serverId, this.deps.now(), this.deps.connectStatus);
+    void this.saveLogin();
     // 视图在连接之前就挂上了，这时才知道远程画面多大；重连时分辨率可能也变了
     const fb = this.fb;
     if (this.view && fb) {
       this.view.resized(fb.width, fb.height);
       this.view.frame(0, 0, fb.width, fb.height, fb.data);
     }
-    // 连接期间画面区域变过
-    if (this.state.display === 'follow' && this.wanted) this.scheduleResize();
+    // 连接期间画面区域变过（跟随窗口大小），或在工具栏里改了分辨率
+    if ((this.settings.size === 'follow' && this.wanted) || this.goal) this.scheduleResize();
   }
 
   private onConnectError(err: unknown): void {
@@ -679,7 +849,7 @@ export class RdpController {
       // 输错的密码不留着，手动重连时重新取、重新问
       this.password = '';
       this.stopRetry();
-      this.fail(message);
+      void this.resolveLogin(message);
       return;
     }
     // 自动重连途中连不上（多半网络还没好）：接着倒计时，直到 5 分钟
@@ -689,6 +859,37 @@ export class RdpController {
       return;
     }
     this.fail(message);
+  }
+
+  /** 用户名或密码不对：弹框重新填写后再连，取消就停在失败。问的时候标签保持「连接中」 */
+  private async resolveLogin(message: string): Promise<void> {
+    const attempt = this.attempt;
+    const { serverId, user } = this.options;
+    this.remember = null;
+    const answer = await this.deps
+      .askLogin({ name: this.deps.info().name, user, canRemember: this.deps.secrets.available && !!getServer(hostsStore.get(), serverId) })
+      .catch(() => null);
+    if (this.disposed || this.attempt !== attempt) return;
+    if (!answer) {
+      this.fail(message);
+      return;
+    }
+    this.password = answer.password;
+    this.remember = answer.remember ? answer : null;
+    this.options = { ...this.options, user: answer.user };
+    this.deps.update({ user: answer.user });
+    void this.connect();
+  }
+
+  /** 登录成功：勾了记住的写回连接记录和保险箱。记录已经删了就不存；存不进去不影响这次连接 */
+  private async saveLogin(): Promise<void> {
+    const login = this.remember;
+    const { serverId } = this.options;
+    this.remember = null;
+    const server = login && getServer(hostsStore.get(), serverId);
+    if (!login || !server) return;
+    if (server.user !== login.user) updateServer(server.id, { user: login.user });
+    await this.deps.secrets.set(secretKeys.password(server.id), login.password).catch(() => {});
   }
 
   /** 这一轮连接最终没连上：记一次失败，显示原因 */
@@ -787,6 +988,7 @@ export class RdpController {
 
   private onExit(exit: RdpExit): void {
     this.session = null;
+    this.syncStats();
     this.keyboard.releaseAll();
     if (shouldRetry(exit)) {
       this.retry = { attempt: 0, since: this.deps.now(), message: exit.message ?? EXIT_TEXT.network, timer: null };
@@ -835,7 +1037,53 @@ export class RdpController {
     this.connecting = null;
     const session = this.session;
     this.session = null;
+    this.syncStats();
     session?.close();
+  }
+
+  /** 断开后马上用新设置再连：Windows 里的会话还在，接着用；「仅本次接受」的证书照旧算数 */
+  private restart(): void {
+    this.releaseAll();
+    this.abandon();
+    this.setState({ reconnect: null, clipboardShared: false }, { status: 'connecting', error: null });
+    void this.connect();
+  }
+
+  /** 改了画面设置：这次会话用新的，连接清单里有记录的也写回去（记录上别的字段不动） */
+  private saveSettings(patch: Partial<RdpOptions>): void {
+    this.persistSettings(patch);
+    this.setState({ scale: this.settings.scale, quality: this.settings.quality, resolution: resolutionOf(this.settings) });
+  }
+
+  private persistSettings(patch: Partial<RdpOptions>): void {
+    this.settings = { ...this.settings, ...patch };
+    this.options = { ...this.options, rdp: this.settings };
+    const server = getServer(hostsStore.get(), this.options.serverId);
+    if (server) updateServer(server.id, { rdp: { ...this.settings, ...server.rdp, ...patch } });
+  }
+
+  /** 连着、视图挂着、后端给得出时每秒取一次性能信息；其他时候停掉、清空 */
+  private syncStats(): void {
+    const session = this.session;
+    if (this.statsTimer) clearInterval(this.statsTimer);
+    this.statsTimer = null;
+    this.sample = null;
+    this.rates.set(null);
+    if (!session?.stats || !this.view) return;
+    const take = () => {
+      session.stats?.().then(
+        (stats) => {
+          if (this.session !== session || !this.statsTimer) return;
+          const next = { ...stats, at: this.deps.now() };
+          if (this.sample) this.rates.set(rdpRates(this.sample, next));
+          this.sample = next;
+        },
+        // 会话刚结束时取不到，等状态更新把计时器停掉
+        () => {},
+      );
+    };
+    this.statsTimer = setInterval(take, RDP_STATS_INTERVAL_MS);
+    take();
   }
 
   private scheduleResize(): void {
@@ -848,20 +1096,16 @@ export class RdpController {
 
   private applyResize(): void {
     const session = this.live;
-    const want = this.wanted;
-    if (!session || !want || this.state.display !== 'follow') return;
-    const scale = this.scale();
+    if (!session) return;
+    const now = { width: this.state.width, height: this.state.height };
+    // 跟随窗口大小：按画面区域；其他：工具栏里刚选的（goal），没选过就不动，只可能是缩放变了
+    const want = (this.settings.size === 'follow' ? this.wanted : this.goal) ?? now;
+    const { scale } = this.settings;
     const same = (s: { width: number; height: number } | null) => !!s && s.width === want.width && s.height === want.height;
-    if ((same(this.requested) || same({ width: this.state.width, height: this.state.height })) && scale === this.sentScale) return;
+    if ((same(this.requested) || same(now)) && scale === this.sentScale) return;
     this.requested = want;
     this.sentScale = scale;
     session.resize(want.width, want.height, scale);
-  }
-
-  /** 当前屏幕的缩放比例（百分比） */
-  private scale(): number {
-    const dpr = this.deps.devicePixelRatio ? this.deps.devicePixelRatio() : ((globalThis as { devicePixelRatio?: number }).devicePixelRatio ?? 1);
-    return rdpScale(dpr);
   }
 
   private sizeFramebuffer(width: number, height: number): void {
@@ -932,7 +1176,14 @@ function pointerFromMove(p: RdpMovePointer): RdpPointer {
   return { ...p, rgba: Uint8ClampedArray.from(p.rgba) };
 }
 
-const DISPLAY_MODES: readonly RdpDisplayMode[] = ['follow', 'fit', 'original'];
+/** 包里认的显示方式：follow 是以前的「跟随窗口大小」，接上时由 migrateRdpTab 换掉 */
+const DISPLAY_MODES: readonly string[] = ['fit', 'original', 'follow'];
+const SIZES: readonly RdpSize[] = ['fixed', 'window', 'follow'];
+
+function isResolution(x: unknown): x is RdpResolution {
+  return isObj(x) && SIZES.includes(x.size as RdpSize) && isNum(x.width) && isNum(x.height) && x.width > 0 && x.height > 0;
+}
+const QUALITIES: readonly RdpQuality[] = ['smooth', 'quality'];
 
 /** 包里的远程桌面状态（RdpPack.rdp）：结构不对返回 null */
 export function parseRdpMoveState(x: unknown): RdpMoveState | null {
@@ -960,7 +1211,11 @@ export function parseRdpMoveState(x: unknown): RdpMoveState | null {
     typeof tab.nla === 'boolean' &&
     (reconnect === null || (isObj(reconnect) && isNum(reconnect.attempt) && isNum(reconnect.at))) &&
     typeof tab.clipboardShared === 'boolean' &&
-    DISPLAY_MODES.includes(tab.display as RdpDisplayMode);
+    isNum(tab.scale) &&
+    QUALITIES.includes(tab.quality as RdpQuality) &&
+    DISPLAY_MODES.includes(tab.display as string) &&
+    // 以前的包没有这一项
+    (tab.resolution === undefined || isResolution(tab.resolution));
   const pointerOk =
     isObj(pointer) &&
     (pointer.kind === 'default' ||

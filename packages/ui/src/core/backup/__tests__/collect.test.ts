@@ -36,9 +36,11 @@ describe('导出：收集数据', () => {
       'srv_web.password',
       'srv_web.privateKey',
       'srv_web.passphrase',
+      'srv_web.stream',
       'srv_key.password',
       'srv_key.privateKey',
       'srv_key.passphrase',
+      'srv_key.stream',
       'key_a.privateKey',
       'key_a.passphrase',
     ]);

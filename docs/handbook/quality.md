@@ -27,7 +27,8 @@
    - 主机含 `otp`：认证通过后弹「二次验证」框，验证码 `123456`，填别的报「验证信息不正确」；含 `otp2` 时一次问两项（账号随便填、验证码），看多个输入框的排法。如 `nopass-otp.local`。
    - 主机含 `keypass`、认证方式选「公钥」（私钥库里导入一段随便的 `-----BEGIN OPENSSH PRIVATE KEY-----` 文字，名称要填）：私钥之后弹密码框要密码，填 `wrong` 报密码不对，勾「记住密码」后重连不再问。和 `otp` 一起用（如 `keypass-otp.local`）看私钥 + 密码 + 验证码三步。
    - 密码留空时只有主机含 `nopass` 能直接连上（模拟不要密码的服务器）；其他主机先报认证失败，再弹框要密码。
-   - 远程桌面（2026-12-10）：连接列表里预置了三台假的远程桌面（win-test、win-changed、win-drop，密码已存好），也可以在「新建连接」按钮的下拉里选「远程桌面连接」新建。第一次连照样先弹证书确认；主机含 `changed` 看「证书已改变」，含 `drop` 连上 5 秒后像断网一样断开，看自动重连；含 `fail` 连不上；密码填 `wrong` 认证失败。完整约定在 `packages/ui/src/mock/mock-rdp.ts` 开头的注释。
+   - 远程桌面（2026-12-10）：连接列表里预置了三台假的远程桌面（win-test、win-changed、win-drop，密码已存好），也可以在「新建连接」按钮的下拉里选「远程桌面连接」新建。第一次连照样先弹证书确认；主机含 `changed` 看「证书已改变」，含 `drop` 连上 5 秒后像断网一样断开，看自动重连；含 `fail` 连不上；密码填 `wrong` 认证失败，弹框重新填写用户名和密码。完整约定在 `packages/ui/src/mock/mock-rdp.ts` 开头的注释。
+   - 高性能模式（设计稿第 8 节）：连接列表里预置了一组 `hp-` 开头的远程桌面（除 `hp-nopw` 外密码都已存好），按主机名里的词触发各种情况，可以组合，完整约定在 `packages/ui/src/mock/mock-stream.ts` 开头的注释。先连上远程桌面再单击工具栏上的「高性能」：`hp-fresh` 右下角进度卡三步（连接高性能组件、验证 Windows 账户、切换）后切过去；`hp-legacy` 存的是旧版留下的凭据，当作没有凭据，同样先验证再切；`hp-absent` 出安装框，「在远程桌面中安装」走四步进度（「启动安装程序」那一步本机的键盘鼠标不发给远程），「获取安装包…」约 8 秒后算作装好了、自动继续；`hp-deny` 安装时拒绝确认（「安装失败」）；`hp-badpw`、`hp-nopw` 重新输入密码；`hp-notallowed`（「更换账户…」）、`hp-ratelimit`（倒数 30 秒）、`hp-full`、`hp-unavail`、`hp-nosupport`、`hp-gone`、`hp-mismatch`（「更新」）各是一种说明框；`hp-enrolled` 已授权直接连；`hp-revoked`、`hp-rekey` 连上前报授权失效、身份变了，画面中间「重新验证」；`hp-relink` 连上 4 秒后断线，看「连接已中断，正在重新连接…」；`hp-kicked` 连上 4 秒后被对方断开、不自动重连。勾了默认启用、打开就直接进入的：`hp-slow`（约 3 秒「正在等待画面…」）、`hp-down`（连不上）、`hp-oldhost`（版本不一致，「更新」先切回标准模式再装）。同时开两个直接进入的，第二个按标准模式打开并说明是哪个标签占着。连上以后：指针由本机画（在白色方块上是手形、在任务栏上是文本光标、在左上角「游戏区」里藏起来；截图里看不到指针，用 `javascript_tool` 读画面占位 `.stream-hole` 的 `style.cursor`），在画面里按 ⌘C 假装远程复制了一段文字，本机复制的文字显示在假画面的任务栏上；「画面」菜单里改画质、帧率、分辨率不断开（假画面任务栏上的帧率、大小跟着变），改缩放后假画面里的方块、文字跟着变大，任务栏写当前缩放（主机名含 `noscale` 的会话缩放一组是灰的）。编辑连接的「高性能」页：有凭据的显示授权、版本、「撤销授权…」「更新」「卸载…」，没有凭据的显示「未授权」和「获取安装包…」。高性能模式下画面是一块会动的假画面，画在网页最底层，露出来说明透明那一套是通的；内置浏览器的窗格藏在后台时页面不跑动画，假画面画不出来（白一块），要看画面得把窗格显示出来。以前版本预置的演示连接（编号以 `mock-hp` 开头的）打开 `?mock` 时会换成现在这一组。
    - 旧加密算法（2026-12-16）：连接列表里预置了「老交换机」（192.168.1.1，密码已存好），主机含 `legacy` 的也算：只支持旧算法，先弹「仅支持旧加密算法」的安全警告，允许后连上，状态栏地址后面出现黄色「旧算法」标签，单击看说明框；快速连接填 `legacy-nopass.lan` 时弹框里没有「允许并保存」。在 `?mock` 里点过「允许并保存」后再连不弹框，要先到「高级」页取消勾选。小窗里看用 `?mock&view=session-window&kind=legacy`。完整约定在 `packages/ui/src/mock/mock-legacy.ts` 开头的注释。
    - 云同步（左上角「同步状态」）：假同步服务器只在内存里，刷新页面就没了（之后状态是「需重新登录」，点「退出同步」重来）。每个地址都预置了账号 `demo`、同步密码 `demo1234`，登录能看到合并结果；地址含 `invite` 时注册要邀请码 `evershell`，含 `closed` 时不开放注册，含 `offline` 时连不上。
 
@@ -68,7 +69,7 @@
 - `--noisy`：SFTP 启动前打印一行字，复现“登录脚本有输出”的服务器。
 - **开工前就在跑的 test-sshd 不是你的，用完别 stop**；自己开的用完 `scripts/test-sshd.sh stop`，不停也行。
 - 测试服务器是 macOS 自带的 sshd，测不了 Linux 专属的东西（见 E）。
-- **远程桌面不用 test-sshd**（2026-12-10）：`apps/desktop/src-tauri/tests/rdp.rs` 自己在 127.0.0.1 的随机端口起一个假 RDP 服务器（用 `ironrdp-acceptor` 搭的，有 NLA），`check.sh desktop` 每次都跑，不会被跳过。它不测剪贴板、声音、远程指针、调分辨率（这些的数据处理由 `crates/rdp-core` 的单元测试管），真机上的表现见 E。只跑它：`cargo test -p evershell-desktop --test rdp`。
+- **远程桌面不用 test-sshd**（2026-12-10）：`apps/desktop/src-tauri/tests/rdp.rs` 自己在 127.0.0.1 的随机端口起一个假 RDP 服务器（用 `ironrdp-acceptor` 搭的，有 NLA，可以开图形通道），`check.sh desktop` 每次都跑，不会被跳过。它不测剪贴板、声音、远程指针、调分辨率（这些的数据处理由 `crates/rdp-core` 的单元测试管），真机上的表现见 E。只跑它：`cargo test -p evershell-desktop --test rdp`。
 
 ## D. 网页链路
 
@@ -89,6 +90,35 @@
 - 连他家里那台 Windows 测远程桌面（连之前先问他）：画面、鼠标、打字、⌘C 和 ⌘V、调窗口大小、声音、断网重连、证书首次确认和变更。Windows 密码由他自己输入。
 - 细微的视觉问题：请他截图，不要自己操作电脑去看。
 - 改了终端显示相关的代码：照下面「性能预算」最后一条试刷屏和大文件。
+
+## F. Windows 被控端
+
+改了 `apps/host`、`vendor/airhand/airhand-host`，或者它用到的 `crates/hp-host`、`hp-relay`、`hp-enroll` 里 Windows 才编的部分（2026-12-19 起）。Mac 上 `scripts/check.sh core` 只保证它不拖垮工作区（Mac 上它是个空程序），真正的编译和测试在 Windows 上，怎么连、怎么准备见 [environment.md](environment.md#在-windows-上编译和测试)。
+
+1. **编译和 clippy**：`scripts/win-build.sh sync-cargo clippy -p evershell-host -- -D warnings`（vendor 里上游代码的警告不算，已经在模块上关掉）。改了 hp-* 再跑 `scripts/win-build.sh cargo test -p hp-enroll -p hp-relay -p hp-host`。`evershell-host` 在 Windows 上不跑 `cargo test`：vendor 里上游模块自带的测试用到真的 airhand-dock（我们换成了空库），编不过（2026-12-19）。
+2. **发行版和体积**：`scripts/win-build.sh cargo build --profile host-release -p evershell-host`，产物 `<目录>\target\host-release\evershell-host.exe`。2026-12-19 约 7.2 MB；明显变大要查是谁带进来的（做法见 [规格](../specs/high-performance-v2.md#被控端骨架施工结果2026-12-19)的体积一节）。
+3. **真机**（只连所有者家里那台，先问他；连接信息放在本机临时文件里，不进仓库）：
+   - 状态目录用 `D:\dev\run`，exe 拷到那里再运行（编译时会覆盖 `target` 里的那份，运行着的文件 Windows 不让覆盖）。
+   - 防火墙只加名字以 `EverShellDev` 开头的规则：入站 UDP 33895、按程序放行、只限 Tailscale 网卡。
+   - 被控端要在**有桌面的那个会话**里运行（SSH 进去是会话 0，采集不到桌面）：一次性计划任务 `schtasks /create /tn EverShellDevRun /tr "<exe> --run --state D:\dev\run --trust <试验程序的公钥>" /sc once /st 00:00 /it /f`，再 `schtasks /run /tn EverShellDevRun`。这样跑出来是登录用户的身份。
+   - Mac 上：`cargo run -p airhand-ctl --example airhand_probe -- --state <目录> --print-identity` 拿公钥给上一步的 `--trust`；把被控端写的 `D:\dev\run\host-info.txt` 拷回来，`EVERSHELL_HOST=<主机> cargo run -p airhand-ctl --example airhand_probe -- --state <目录> --host-info <文件> --seconds 18 --wiggle --draw-cursor --repeat 5`。量帧率要 `--wiggle --draw-cursor`；量「静止画面的第一帧」两个都不加。
+   - 不点击、不按键（试验程序只在画面中间小幅晃鼠标），不保存画面。
+   - 测完：结束 `evershell-host` 进程、删计划任务和防火墙规则，再查一遍没有残留（进程、任务、规则、33895 端口）。同一台电脑上的 airhand 试用版（服务名 Airhand）不要动。
+   - 日志在 `D:\dev\run\logs\evershell-host.log`，UTF-8；在 PowerShell 里看要 `Get-Content -Encoding UTF8`，不然中文是乱码。
+
+
+**系统服务**（第 ④ 块起，2026-12-19）：正式运行是 `evershell-host install` 装上的服务，开发时也可以只用 `--run`。真机上测服务的做法：
+
+1. 把编好的 `host-release` 拷到 `D:\dev\h4\`，在管理员 PowerShell（SSH 进去就是）里 `D:\dev\h4\evershell-host.exe install`；`status` 里应当是服务运行中、会话进程在会话 1、防火墙规则齐全。`Get-Process evershell-host -IncludeUserName` 应当有两个，都是 `NT AUTHORITY\SYSTEM`，一个在会话 0、一个在控制台会话。
+2. 登记要一个本地账户（先问所有者；测完删掉）。Mac 上 `airhand_probe --state <新目录> --enroll <用户名>`，密码从标准输入给；它会在状态目录里存一份 `host-info.txt`，之后 `--host-info` 不带密码再连。
+3. 结束会话进程（`Stop-Process` 控制台会话里的那个）时，Mac 上开着 `airhand_probe … --watch 30`，看自动重连和重连后的第一帧；`Restart-Service EverShellHost` 后不带密码再连；`revoke <前缀>` 时开着 `--watch`，会话应当马上断，再连被拒。
+4. 再执行一次 `install` 是升级：`paired`、证书指纹不变。
+5. 最后 `uninstall`，它自己会核对一遍；另外查 `Get-NetUDPEndpoint -LocalPort 33895`、`Get-Process evershell-host`、`C:\ProgramData\EverShell`。
+7. **控制通道和显示设置**（会改那台电脑的分辨率和缩放：先 `quser` 看控制台会话空闲超过 5 分钟、先问所有者；测前测后都记下分辨率、刷新率和登录用户的 `PerMonitorSettings`，最后核对完全一致）：`airhand_probe … --ctl "displays;scale=125;sleep=4;restore"`，`mode=宽x高` 改分辨率；`--ctl-only` 不开会话（看没登记、没有会话时的回答）。
+8. **图标程序**：`install` 后在控制台会话里用计划任务起它（平时登录时由 Run 项起），`Get-Process evershell-host-tray -IncludeUserName` 应当是登录用户；菜单动作用 `evershell-host tray-call …` 在控制台会话里驱动（做法见 [pitfalls.md](pitfalls.md#改缩放图标程序的几件事2026-12-19)）。
+6. 锁屏、登录界面、「用户账户控制」、切换用户、开机后登录前、Ctrl+Alt+Del 这些从 SSH 测不了，见[规格](../specs/high-performance-v2.md#请所有者试服务)的清单。
+
+9. **安装包**（改了 `apps/host-setup`、`install.rs`）：`scripts/win-build.sh host-package` 出包后拷到 `D:\dev\h6\`，用 `Start-Process <安装包> -ArgumentList "/quiet" -Wait -PassThru` 看退出码（表在[规格](../specs/high-performance-v2.md#安装包2026-12-19)）；回滚用 `EVERSHELL_INSTALL_FAIL_AT=<步骤>`；交互模式用计划任务以登录用户最高权限运行、加 `EVERSHELL_SETUP_DIALOG_SECONDS=5`；网络位置用 `\\localhost\D$\…`；最后按「应用」条目的 `QuietUninstallString` 卸载并核对无残留。
 
 ## 什么必须有测试
 

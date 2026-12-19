@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type MouseEvent } from 'react';
+import { DEFAULT_RDP } from '../../core/hosts-store';
 import { hasOpenModal } from '../../core/modal-stack';
 import { isMac } from '../../core/platform';
 import { TYPE_TEXT_ERRORS, type RdpView as RdpViewApi } from '../../core/rdp/controller';
@@ -6,11 +7,13 @@ import type { SessionInfo, SessionManager } from '../../core/session-manager';
 import type { RdpInputEvent, RdpPointer } from '../../types';
 import { rdpAudioFor, releaseRdpAudio } from './audio';
 import { FocusState, lockSync, PointerButtons, WheelAccumulator } from './input';
-import { canvasLayout, cursorBox, deviceSize, toRemotePoint, type Size } from './layout';
+import { canvasLayout, deviceSize, toRemotePoint, type Size } from './layout';
+import { pointerCss } from './pointer-css';
 import { readLocalClipboard, writeLocalClipboard } from './local-clipboard';
 import { RdpOverlay } from './RdpOverlay';
 import { RdpToolbar } from './RdpToolbar';
 import { rdpDimmed } from './rdp-text';
+import { useDevicePixelRatio } from './use-device-pixel-ratio';
 
 // 远程桌面标签的内容（docs/specs/remote-desktop.md「界面」）：远程画面画在 canvas 上，顶上是能藏起来的工具栏，
 // 中间按状态显示连接中、自动重连、断开的提示。连接、重连、键盘换算都在 core/rdp/controller.ts，
@@ -33,41 +36,11 @@ interface Props {
   onReconnect(): void;
   /** 临时连接、记录已删除时为 null */
   onEditConnection: (() => void) | null;
+  /** 工具栏上的「标准 | 高性能」（components/stream/RemoteTab.tsx 给）；平台没有高性能模式时不给 */
+  mode?: ComponentProps<typeof RdpToolbar>['mode'];
 }
 
-/** 屏幕缩放比例；拖到另一块屏幕上、改了系统缩放时跟着变 */
-function useDevicePixelRatio(): number {
-  const [dpr, setDpr] = useState(() => (typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1));
-  useEffect(() => {
-    const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
-    const update = () => setDpr(window.devicePixelRatio || 1);
-    mq.addEventListener('change', update);
-    return () => mq.removeEventListener('change', update);
-  }, [dpr]);
-  return dpr;
-}
-
-/** 远程指针画成 PNG 的 data URL，缩放到 box 的大小；画不出来时返回 null */
-function pointerImage(p: Extract<RdpPointer, { kind: 'bitmap' }>, box: { w: number; h: number }): string | null {
-  if (p.rgba.length < p.w * p.h * 4) return null;
-  const src = document.createElement('canvas');
-  src.width = p.w;
-  src.height = p.h;
-  const g = src.getContext('2d');
-  if (!g) return null;
-  g.putImageData(new ImageData(p.rgba.slice(0, p.w * p.h * 4), p.w, p.h), 0, 0);
-  if (box.w === p.w && box.h === p.h) return src.toDataURL('image/png');
-  const out = document.createElement('canvas');
-  out.width = box.w;
-  out.height = box.h;
-  const o = out.getContext('2d');
-  if (!o) return null;
-  o.imageSmoothingQuality = 'high';
-  o.drawImage(src, 0, 0, box.w, box.h);
-  return out.toDataURL('image/png');
-}
-
-export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onReconnect, onEditConnection }: Props) {
+export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onReconnect, onEditConnection, mode }: Props) {
   const ctl = manager.rdp(session.id);
   /** 平台的剪贴板接口（桌面端直接读写系统剪贴板）；没有时为 null，local-clipboard.ts 改用浏览器接口 */
   const clipboard = manager.clipboard;
@@ -77,6 +50,9 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
   const [view, setView] = useState<Size>({ width: 0, height: 0 });
   const dpr = useDevicePixelRatio();
   const display = session.rdp?.display ?? 'fit';
+  const quality = session.rdp?.quality ?? DEFAULT_RDP.quality;
+  const scale = session.rdp?.scale ?? DEFAULT_RDP.scale;
+  const resolution = session.rdp?.resolution ?? { size: DEFAULT_RDP.size, width: DEFAULT_RDP.width, height: DEFAULT_RDP.height };
   const layout = canvasLayout(display, remote, view, dpr);
 
   // 鼠标键、滚轮零头、焦点：都不触发重画
@@ -98,15 +74,7 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
   const applyCursor = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const p = pointerRef.current;
-    let css = 'default';
-    if (p.kind === 'hidden') css = 'none';
-    else if (p.kind === 'bitmap') {
-      const box = cursorBox(p, cursorFactor.current);
-      const url = box ? pointerImage(p, box) : null;
-      if (box && url) css = `url("${url}") ${box.hotX} ${box.hotY}, default`;
-    }
-    canvas.style.cursor = css;
+    canvas.style.cursor = pointerCss(pointerRef.current, cursorFactor.current);
   }, []);
 
   // 挂到控制器上：它补一整幅画面和指针，之后有更新就画。切到别的标签时摘下（控制器松开所有键）
@@ -331,10 +299,16 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
         name={session.name}
         status={session.status}
         display={display}
+        resolution={resolution}
+        quality={quality}
+        scale={scale}
         viewWidth={view.width}
         topInset={fullscreen && isMac ? MAC_MENU_BAR : 0}
         fullscreen={fullscreen}
         onDisplay={(mode) => ctl.setDisplay(mode)}
+        onResolution={(size, fixed) => ctl.setResolution(size, fixed)}
+        onQuality={(q) => ctl.setQuality(q)}
+        onScale={(s) => ctl.setScale(s)}
         onCtrlAltDel={() => ctl.sendCtrlAltDel()}
         onTypeText={() => void typeClipboard()}
         onToggleFullscreen={onToggleFullscreen}
@@ -342,6 +316,7 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
         onReconnect={onReconnect}
         onEditConnection={onEditConnection}
         onDone={() => canvasRef.current?.focus({ preventScroll: true })}
+        mode={mode}
       />
       <RdpOverlay
         session={session}

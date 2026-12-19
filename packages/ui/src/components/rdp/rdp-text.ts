@@ -1,4 +1,5 @@
 import { RECONNECT_WAITING_TEXT, reconnectText } from '../../core/rdp/reconnect';
+import type { RdpQuality } from '../../core/hosts-store';
 import type { RdpDisplayMode } from '../../core/rdp/controller';
 import type { SessionInfo, SessionStatus } from '../../core/session-manager';
 
@@ -81,11 +82,16 @@ export function rdpSecurityLine(tlsVersion: string | null, nla: boolean): string
   return nla ? `${tls} · 网络级别身份验证` : `${tls} · 未使用网络级别身份验证`;
 }
 
-/** 「跟随窗口大小 ▾」下拉的三项 */
-export const DISPLAY_MODES: { mode: RdpDisplayMode; label: string; desc: string }[] = [
-  { mode: 'follow', label: '跟随窗口大小', desc: '分辨率随窗口大小调整，显示最清晰' },
-  { mode: 'fit', label: '缩放以适应窗口', desc: '分辨率不变，整个画面按比例缩放' },
-  { mode: 'original', label: '原始大小', desc: '不缩放，超出窗口的部分可滚动查看' },
+/** 「画面」菜单里的画质 */
+export const QUALITIES: { quality: RdpQuality; label: string; desc: string }[] = [
+  { quality: 'smooth', label: '流畅优先', desc: '以视频方式压缩画面，占用带宽较少' },
+  { quality: 'quality', label: '画质优先', desc: '文字和颜色最清晰，占用带宽较多' },
+];
+
+/** 「画面」菜单里的显示方式 */
+export const DISPLAY_MODES: { mode: RdpDisplayMode; label: string }[] = [
+  { mode: 'fit', label: '缩放以适应窗口' },
+  { mode: 'original', label: '原始大小' },
 ];
 
 /** 工具栏「断开 / 重新连接」按钮的提示和能不能按 */

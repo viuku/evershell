@@ -9,6 +9,10 @@ import {
   migrateKeepAliveDefault,
   normalizeHosts,
   normalizeRdp,
+  normalizeStream,
+  DEFAULT_STREAM,
+  updateStreamSettings,
+  withRdpDefaults,
   purgeExpiredTrash,
   serverSecretIds,
   setFolderDeleted,
@@ -196,10 +200,15 @@ describe('purgeExpiredTrash', () => {
   const allSecrets = (...ids: string[]) => Object.fromEntries(ids.flatMap((id) => serverSecretIds(id).map((k) => [k, `secret-of-${k}`])));
 
   it('条目名和 connect.ts 的 secretKeys 一致', () => {
-    expect(serverSecretIds('srv_x')).toEqual([secretKeys.password('srv_x'), secretKeys.privateKey('srv_x'), secretKeys.passphrase('srv_x')]);
+    expect(serverSecretIds('srv_x')).toEqual([
+      secretKeys.password('srv_x'),
+      secretKeys.privateKey('srv_x'),
+      secretKeys.passphrase('srv_x'),
+      secretKeys.stream('srv_x'),
+    ]);
   });
 
-  it('未到期的不动；到期的删掉保存的密码、私钥、口令，记录（墓碑）留着', async () => {
+  it('未到期的不动；到期的删掉保存的密码、私钥、口令、高性能模式凭据，记录（墓碑）留着', async () => {
     const before: HostsData = {
       version: 1,
       folders: [],
@@ -209,7 +218,7 @@ describe('purgeExpiredTrash', () => {
     const secrets = memorySecrets(allSecrets('old', 'recent', 'live'));
     const now = T + TRASH_RETENTION_MS + 1;
 
-    expect(await purgeExpiredTrash(secrets, now)).toBe(3);
+    expect(await purgeExpiredTrash(secrets, now)).toBe(4);
     for (const k of serverSecretIds('old')) expect(secrets.map.has(k)).toBe(false);
     for (const k of [...serverSecretIds('recent'), ...serverSecretIds('live')]) expect(secrets.map.has(k)).toBe(true);
     // 连接清单一点没变（不推同步），到期的那条照样带着 deletedAt
@@ -228,7 +237,7 @@ describe('purgeExpiredTrash', () => {
     setServerDeleted('s', true);
     setServerDeleted('s', false);
     expect(await purgeExpiredTrash(secrets, Date.now() + TRASH_RETENTION_MS * 2)).toBe(0);
-    expect(secrets.map.size).toBe(3);
+    expect(secrets.map.size).toBe(4);
   });
 
   it('保险箱不可用时什么都不做', async () => {
@@ -268,20 +277,61 @@ describe('migrateKeepAliveDefault', () => {
 
 describe('远程桌面设置 normalizeRdp', () => {
   it('默认值；不是对象时整份用默认值', () => {
-    expect(DEFAULT_RDP).toEqual({ domain: '', size: 'window', width: 1920, height: 1080, clipboard: true, audio: 'local', cmdAsCtrl: true });
+    expect(DEFAULT_RDP).toEqual({
+      domain: '',
+      // 新建的连接默认固定 1920 × 1080（所有者 2026-12-18 定，以前是 window）
+      size: 'fixed',
+      width: 1920,
+      height: 1080,
+      clipboard: true,
+      audio: 'local',
+      cmdAsCtrl: true,
+      scale: 100,
+      quality: 'smooth',
+      stream: {
+        auto: false,
+        bitrate: 'default',
+        bitrateMbps: 50,
+        fps: 'display',
+        customFps: 120,
+        lockOnDisconnect: false,
+        resolution: 'fixed',
+        width: 1920,
+        height: 1080,
+        scale: 100,
+      },
+    });
     for (const raw of [undefined, null, 'x', 3, [], true]) expect(normalizeRdp(raw)).toEqual(DEFAULT_RDP);
     // 返回新对象，改它不会改到默认值
     expect(normalizeRdp(undefined)).not.toBe(DEFAULT_RDP);
   });
 
   it('合法的值原样保留，不认识的字段丢掉', () => {
-    const v = { domain: 'CORP', size: 'fixed', width: 2560, height: 1440, clipboard: false, audio: 'off', cmdAsCtrl: false };
+    const stream = {
+      auto: true,
+      bitrate: 'custom',
+      bitrateMbps: 100,
+      fps: 'custom',
+      customFps: 100,
+      lockOnDisconnect: true,
+      resolution: 'display',
+      width: 2560,
+      height: 1440,
+      scale: 125,
+    };
+    const v = { domain: 'CORP', size: 'fixed', width: 2560, height: 1440, clipboard: false, audio: 'off', cmdAsCtrl: false, scale: 175, quality: 'quality', stream };
     expect(normalizeRdp({ ...v, gateway: 'gw.example', password: 'x' })).toEqual(v);
+    // 旧做法的「允许访问」（2026-12-19 退役）：丢掉
+    expect(normalizeRdp({ ...v, stream: { ...stream, access: 'any' } })).toEqual(v);
   });
 
   it('类型不对的逐项换成默认值', () => {
-    expect(normalizeRdp({ domain: 5, size: 'auto', width: '1920', height: null, clipboard: 'yes', audio: true, cmdAsCtrl: 1 })).toEqual(DEFAULT_RDP);
+    expect(normalizeRdp({ domain: 5, size: 'auto', width: '1920', height: null, clipboard: 'yes', audio: true, cmdAsCtrl: 1, scale: 130, quality: 'best' })).toEqual(DEFAULT_RDP);
     expect(normalizeRdp({ size: 'fixed', audio: 'remote' })).toEqual({ ...DEFAULT_RDP, size: 'fixed' });
+    // 分辨率三种都认（follow 是 2026-12-18 加的）；已有记录存着的 window 原样保留，没有这一项时按新默认
+    expect(normalizeRdp({ size: 'window' }).size).toBe('window');
+    expect(normalizeRdp({ size: 'follow' }).size).toBe('follow');
+    expect(normalizeRdp({ domain: 'X' })).toMatchObject({ size: 'fixed', width: 1920, height: 1080 });
   });
 
   it('宽高取整并限制在 200～8192；NaN、无穷大用默认值', () => {
@@ -320,6 +370,13 @@ describe('normalizeHosts：远程桌面连接', () => {
     expect(s!.rdp).toEqual({ ...DEFAULT_RDP, domain: 'CORP', size: 'fixed', width: 8192, future: 'x' });
   });
 
+  it('高性能设置里旧做法的字段（access，2026-12-19 退役）读到时丢掉，不当成以后版本加的字段留着；以后加的照样留着', () => {
+    const stream = { ...DEFAULT_STREAM, auto: true, access: 'any', later: 1 };
+    const [s] = load([{ id: 'r', host: 'win', proto: 'rdp', rdp: { ...DEFAULT_RDP, stream } }]).servers;
+    expect(s!.rdp!.stream).toEqual({ ...DEFAULT_STREAM, auto: true, later: 1 });
+    expect(s!.rdp!.stream).not.toHaveProperty('access');
+  });
+
   it('SSH 连接上出现的 rdp 原样保留，不报错；没有就不加', () => {
     const rdp = { ...DEFAULT_RDP, domain: 'X', width: 'bad' };
     const d = load([
@@ -329,5 +386,74 @@ describe('normalizeHosts：远程桌面连接', () => {
     expect(d.servers[0]).toMatchObject({ proto: 'ssh', auth: 'key', rdp });
     expect(d.servers[1]!.rdp).toBeUndefined();
     expect(Object.keys(d.servers[1]!)).not.toContain('rdp');
+  });
+});
+
+describe('高性能模式的设置 normalizeStream（2026-12-18 加）', () => {
+  it('旧记录没有这一项时用默认值：不默认启用、码率按分辨率定、帧率跟随本机显示器', () => {
+    expect(normalizeRdp({ domain: 'CORP' }).stream).toEqual(DEFAULT_STREAM);
+    expect(DEFAULT_STREAM).toMatchObject({ auto: false, bitrate: 'default', fps: 'display', lockOnDisconnect: false });
+    expect(DEFAULT_STREAM).not.toHaveProperty('access');
+    for (const raw of [undefined, null, 'x', [], 3]) expect(normalizeStream(raw)).toEqual(DEFAULT_STREAM);
+  });
+
+  it('逐项检查：类型不对用默认值，数字取整并限在范围内；auto、lockOnDisconnect 只认 true', () => {
+    expect(normalizeStream({ auto: 'yes', bitrate: 'ultra', bitrateMbps: '80', fps: 60, customFps: null, lockOnDisconnect: 1, access: 'public', resolution: 'x', scale: 130 })).toEqual(
+      DEFAULT_STREAM,
+    );
+    // 帧率上限 120（高性能组件的协议上限）
+    expect(normalizeStream({ bitrateMbps: 2, customFps: 5000 })).toMatchObject({ bitrateMbps: 5, customFps: 120 });
+    expect(normalizeStream({ bitrateMbps: 99.6, customFps: 99.5 })).toMatchObject({ bitrateMbps: 100, customFps: 100 });
+    expect(normalizeStream({ bitrateMbps: Number.NaN, customFps: Infinity })).toMatchObject({ bitrateMbps: 50, customFps: 120 });
+    const ok = {
+      auto: true,
+      bitrate: 'high',
+      bitrateMbps: 150,
+      fps: 'custom',
+      customFps: 100,
+      lockOnDisconnect: true,
+      resolution: 'display',
+      width: 3840,
+      height: 2160,
+      scale: 200,
+    };
+    expect(normalizeStream({ ...ok, extra: 1, access: 'any' })).toEqual(ok);
+  });
+
+  it('缩放（2026-12-19 加）：只认 100～200 五档，以前存的没有这一项时是 100（不改）', () => {
+    expect(DEFAULT_STREAM.scale).toBe(100);
+    expect(normalizeStream({ auto: true }).scale).toBe(100);
+    for (const v of [100, 125, 150, 175, 200]) expect(normalizeStream({ scale: v }).scale).toBe(v);
+    for (const v of [0, 110, 250, '150', null, Number.NaN]) expect(normalizeStream({ scale: v }).scale).toBe(100);
+  });
+
+  it('分辨率（2026-12-18 加）：已有的设置没有这一项时与远程显示器相同（C14），没有设置时默认固定 1920 × 1080；不认识的值用默认，宽高取整并限在 200～8192', () => {
+    expect(normalizeStream({ auto: true })).toMatchObject({ resolution: 'display', width: 1920, height: 1080 });
+    expect(normalizeStream(undefined)).toMatchObject({ resolution: 'fixed', width: 1920, height: 1080 });
+    expect(normalizeRdp({ domain: 'CORP' }).stream.resolution).toBe('fixed');
+    expect(normalizeStream({ resolution: 'native', width: '2560', height: null })).toMatchObject({ resolution: 'fixed', width: 1920, height: 1080 });
+    expect(normalizeStream({ resolution: 'display', width: 50, height: 99999.4 })).toMatchObject({ resolution: 'display', width: 200, height: 8192 });
+    expect(normalizeStream({ width: 1365.6, height: 767.5 })).toMatchObject({ width: 1366, height: 768 });
+  });
+
+  it('读入连接清单：远程桌面连接补上默认值，stream 里以后版本加的字段原样留着', () => {
+    const rdp = withRdpDefaults({ domain: 'X', stream: { auto: true, later: 'keep' }, newer: 1 });
+    expect(rdp.stream).toEqual({ ...DEFAULT_STREAM, auto: true, resolution: 'display', later: 'keep' });
+    expect(rdp).toMatchObject({ domain: 'X', newer: 1 });
+    const data = normalizeHosts({ version: 1, folders: [], servers: [{ ...server('r'), proto: 'rdp' }] }, { version: 1, folders: [], servers: [] });
+    expect(data.servers[0]!.rdp!.stream).toEqual(DEFAULT_STREAM);
+  });
+
+  it('updateStreamSettings：只改远程桌面连接的 stream，别的字段和不认识的字段都不动', () => {
+    hostsStore.set({
+      version: 1,
+      folders: [],
+      servers: [{ ...server('r'), proto: 'rdp', rdp: { ...DEFAULT_RDP, domain: 'D', stream: { ...DEFAULT_STREAM, later: 1 } as never } }, server('s')],
+    });
+    updateStreamSettings('r', { auto: true, bitrateMbps: 999 });
+    updateStreamSettings('s', { auto: true });
+    const [r, s] = hostsStore.get().servers;
+    expect(r!.rdp).toMatchObject({ domain: 'D', stream: { ...DEFAULT_STREAM, auto: true, bitrateMbps: 150, later: 1 } });
+    expect(s!.rdp).toBeUndefined();
   });
 });

@@ -59,7 +59,9 @@ fi
 [ -d "$app" ] || { echo "没有 $app，先去掉 --no-build 编一次" >&2; exit 1; }
 
 # -n：别的会话可能开着同一应用标识的调试版，不加的话系统会把那个叫到前面
-open -n "$app"
+# 应用的日志写在标准错误里，用 open 打开时系统会丢掉；接到文件里，出问题时有据可查（只留这一次运行的）
+mkdir -p "$HOME/Library/Logs"
+open -n --stderr "$HOME/Library/Logs/EverShell.log" "$app"
 i=0
 pid=
 while [ -z "$pid" ] && [ $i -lt 20 ]; do

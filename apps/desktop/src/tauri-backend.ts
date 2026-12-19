@@ -1,4 +1,5 @@
-import { HostKeyError, isMac, LegacyAlgorithmsError, RdpAuthError, RdpCertError } from '@evershell/ui';
+import { HostKeyError, isMac, LegacyAlgorithmsError, RdpAuthError, RdpCertError, StreamEnrollError, StreamError } from '@evershell/ui';
+import { describeCredential } from './stream-credential';
 import type {
   AiWindowHost,
   ClipboardPlatform,
@@ -31,6 +32,7 @@ import type {
   RdpPlatform,
   RdpPointer,
   RdpSession,
+  RdpStats,
   SecretStore,
   SessionWindowHost,
   SessionWindowOptions,
@@ -38,6 +40,28 @@ import type {
   SshBackend,
   SshSession,
   StorageSync,
+  LocalDisplay,
+  StreamConnectOptions,
+  StreamErrorReason,
+  StreamEnrollFailure,
+  StreamEnrollRequest,
+  StreamExit,
+  StreamHandlers,
+  StreamHostJob,
+  StreamHostProbe,
+  StreamHostStep,
+  StreamRemoteDisplay,
+  StreamRemoteDisplayChange,
+  StreamVersions,
+  StreamWaiting,
+  StreamInputEvent,
+  StreamPlatform,
+  StreamPointer,
+  StreamSettings,
+  StreamSession,
+  StreamStats,
+  StreamVia,
+  StreamViewRect,
   SyncPlatform,
   SystemInfo,
   TearOff,
@@ -813,6 +837,10 @@ class TauriRdpSession implements RdpSession {
     if (!this.ended) invoke('rdp_ack', { id: this.id, bytes }).catch(() => {});
   }
 
+  stats(): Promise<RdpStats> {
+    return invoke('rdp_stats', { id: this.id });
+  }
+
   // 已经收到 exit 的也照样发一次，Rust 那边万一还留着这条会话就清掉；会话已经不在时的报错不用管。
   // 已经移去别的窗口的不发：连接归那个窗口了（Rust 也会拒掉）
   close(): void {
@@ -882,6 +910,362 @@ const rdp: RdpPlatform = {
     return session;
   },
 };
+
+// ---------- 高性能模式（docs/specs/high-performance-v2.md），和 src-tauri/src/stream/manager.rs、host/ 对应 ----------
+
+/** stream_connect 的回复，见 stream/session.rs 的 ConnectReply */
+interface StreamConnectReply {
+  id: string;
+  width: number;
+  height: number;
+  bitrateKbps: number;
+  clipboard?: boolean;
+  /** 能经控制通道查、改那台显示器的缩放和分辨率 */
+  remoteDisplay?: boolean;
+}
+
+/** 推送里的远程指针，见 stream/session.rs 的 Pointer。图像是 base64 */
+type StreamPointerJson =
+  | { kind: 'default' | 'hidden' | 'inFrame' }
+  | { kind: 'bitmap'; w: number; h: number; hotX: number; hotY: number; rgba: string; scale: number };
+
+/** Channel 上的推送，见 stream/session.rs 的 Event。服务器给的文字 Rust 已清洗 */
+type StreamEvent =
+  | { resized: { width: number; height: number } }
+  | { exit: { kind: StreamExit['kind']; message: string | null; retry: boolean } }
+  | { pointer: StreamPointerJson }
+  | { clipboard: string }
+  | { waiting: StreamWaiting };
+
+const STREAM_REASONS: readonly StreamErrorReason[] = ['unreachable', 'busy', 'revoked', 'hostChanged', 'mismatch', 'other'];
+const STREAM_WAITING: readonly StreamWaiting[] = ['firstFrame'];
+/** stream_probe 的回复，见 stream/host/mod.rs 的 ProbeState */
+const STREAM_PROBES: readonly StreamHostProbe[] = ['present', 'other', 'absent', 'unreachable'];
+/** stream_enroll 的错误种类，见 stream/host/mod.rs 的 EnrollKind */
+const STREAM_ENROLL_FAILURES: readonly StreamEnrollFailure[] = [
+  'denied',
+  // 已授权的设备已达上限：Rust 一侧细分出这一种之前报 unavailable
+  'full',
+  'notAllowed',
+  'rateLimited',
+  'notSupported',
+  'mismatch',
+  'unreachable',
+  'timeout',
+  'unavailable',
+  'unverified',
+  'cancelled',
+  'other',
+];
+
+/** 版本不一致时的 { host, ours }（Rust 的 Versions）；不像样的当作没有 */
+function streamVersions(v: unknown): StreamVersions | null {
+  if (!v || typeof v !== 'object') return null;
+  const x = v as { host?: unknown; ours?: unknown };
+  if (typeof x.ours !== 'string' || (x.host !== null && typeof x.host !== 'string')) return null;
+  return { host: x.host, ours: x.ours };
+}
+
+/** stream_enroll 的错误是 { kind, retryAfterSecs?, versions? }（stream/host/mod.rs 的 EnrollError），还原成 StreamEnrollError */
+function enrollError(err: unknown): never {
+  if (err && typeof err === 'object' && 'kind' in err) {
+    const e = err as { kind: unknown; retryAfterSecs?: unknown; versions?: unknown };
+    const kind = STREAM_ENROLL_FAILURES.includes(e.kind as StreamEnrollFailure) ? (e.kind as StreamEnrollFailure) : 'other';
+    const secs = typeof e.retryAfterSecs === 'number' && Number.isFinite(e.retryAfterSecs) && e.retryAfterSecs > 0 ? Math.ceil(e.retryAfterSecs) : null;
+    throw new StreamEnrollError(kind, kind === 'rateLimited' ? (secs ?? 60) : null, kind === 'mismatch' ? streamVersions(e.versions) : null);
+  }
+  throw new StreamEnrollError('other');
+}
+const STREAM_EXIT_KINDS: readonly StreamExit['kind'][] = ['closed', 'host', 'network'];
+const STREAM_PREFIX = `h${Date.now().toString(36)}-`;
+let streamSeq = 0;
+
+/** stream_connect 的错误是 { reason, message }（stream/session.rs 的 StreamError），还原成 StreamError */
+function streamError(err: unknown): never {
+  if (err && typeof err === 'object' && 'reason' in err && 'message' in err) {
+    const e = err as { reason: unknown; message: unknown; versions?: unknown };
+    const reason = STREAM_REASONS.includes(e.reason as StreamErrorReason) ? (e.reason as StreamErrorReason) : 'other';
+    throw new StreamError(reason, typeof e.message === 'string' ? e.message : '', reason === 'mismatch' ? streamVersions(e.versions) : null);
+  }
+  throw new StreamError('other', err instanceof Error ? err.message : String(err));
+}
+
+/** 连续的绝对移动只留最后一个，连续的相对移动合成一个（都不带按键状态，合并不影响点击和拖动） */
+function pushStreamInput(batch: StreamInputEvent[], event: StreamInputEvent): void {
+  const last = batch[batch.length - 1];
+  if (event.t === 'move' && last?.t === 'move') batch[batch.length - 1] = event;
+  else if (event.t === 'moveBy' && last?.t === 'moveBy') batch[batch.length - 1] = { t: 'moveBy', dx: last.dx + event.dx, dy: last.dy + event.dy };
+  else batch.push(event);
+}
+
+/** 一路高性能会话的推送。connect 兑现之前到的先攒着，兑现后的下一轮事件循环再送（同 RdpPipe） */
+class StreamPipe {
+  readonly channel = new Channel<StreamEvent>();
+  private early: StreamEvent[] | null = [];
+  private session: TauriStreamSession | null = null;
+
+  constructor(private readonly handlers: StreamHandlers) {
+    this.channel.onmessage = (msg) => {
+      // 「在等什么」本来就是连接兑现之前的事：不攒着，马上给
+      if (msg && typeof msg === 'object' && 'waiting' in msg) {
+        if (STREAM_WAITING.includes(msg.waiting)) this.handlers.onWaiting?.(msg.waiting);
+        return;
+      }
+      if (this.early) this.early.push(msg);
+      else this.dispatch(msg);
+    };
+  }
+
+  bind(session: TauriStreamSession): void {
+    this.session = session;
+    setTimeout(() => {
+      const queued = this.early ?? [];
+      this.early = null;
+      for (const msg of queued) this.dispatch(msg);
+    }, 0);
+  }
+
+  private dispatch(msg: StreamEvent): void {
+    if (!msg || typeof msg !== 'object') return;
+    if ('resized' in msg) this.handlers.onResized(msg.resized.width, msg.resized.height);
+    else if ('pointer' in msg) {
+      const p = msg.pointer;
+      if (!p || typeof p !== 'object') return;
+      let pointer: StreamPointer;
+      let scale = 1;
+      if (p.kind === 'bitmap') {
+        pointer = { kind: 'bitmap', w: p.w, h: p.h, hotX: p.hotX, hotY: p.hotY, rgba: base64Pixels(p.rgba) };
+        scale = typeof p.scale === 'number' && Number.isFinite(p.scale) && p.scale > 0 ? p.scale : 1;
+      } else pointer = { kind: p.kind === 'hidden' || p.kind === 'inFrame' ? p.kind : 'default' };
+      this.handlers.onPointer?.(pointer, scale);
+    } else if ('clipboard' in msg) {
+      if (typeof msg.clipboard === 'string') this.handlers.onClipboard?.(msg.clipboard);
+    }
+    else if ('exit' in msg) {
+      this.session?.markEnded();
+      const kind = STREAM_EXIT_KINDS.includes(msg.exit.kind) ? msg.exit.kind : 'network';
+      // retry 缺了（不该发生）按「值得重连」算：和以前的行为一样
+      this.handlers.onExit({ kind, message: typeof msg.exit.message === 'string' ? msg.exit.message : null, retry: msg.exit.retry !== false });
+    }
+  }
+}
+
+class TauriStreamSession implements StreamSession {
+  readonly width: number;
+  readonly height: number;
+  readonly bitrateKbps: number;
+  /** 只有能同步文字剪贴板的会话（连接时开了共享文字）才有 */
+  readonly setClipboard?: (text: string) => void;
+  /** 只有有控制通道的会话才有 */
+  readonly remoteDisplay?: () => Promise<StreamRemoteDisplay>;
+  readonly setRemoteDisplay?: (change: StreamRemoteDisplayChange) => Promise<StreamRemoteDisplay>;
+  // invoke 的到达顺序没有保证：串成一条链（同 TauriRdpSession），输入按调用顺序发出
+  private chain: Promise<unknown> = Promise.resolve();
+  /** 链上最后一个还没发出的输入批次：这期间来的输入并进去 */
+  private batch: StreamInputEvent[] | null = null;
+  /** setView 每帧只发一次，只发最新的位置 */
+  private view: StreamViewRect | null = null;
+  private viewFrame = 0;
+  private ended = false;
+  private closing = false;
+
+  constructor(
+    private readonly id: string,
+    reply: StreamConnectReply,
+  ) {
+    this.width = reply.width;
+    this.height = reply.height;
+    this.bitrateKbps = reply.bitrateKbps;
+    // 本机复制的文字进输入链：和按键的先后不乱（同 TauriRdpSession.setClipboard），不打印内容
+    if (reply.clipboard === true) this.setClipboard = (text) => this.enqueue(() => invoke('stream_set_clipboard', { id: this.id, text }));
+    // 经控制通道查、改那台显示器（src-tauri/src/stream/host/remote.rs）。不进输入链：要等对方回答，不挡按键
+    if (reply.remoteDisplay === true) {
+      this.remoteDisplay = () =>
+        this.ended ? Promise.reject(new Error('连接已断开')) : call<StreamRemoteDisplay>('stream_remote_display', { id: this.id });
+      this.setRemoteDisplay = (change) =>
+        this.ended ? Promise.reject(new Error('连接已断开')) : call<StreamRemoteDisplay>('stream_set_remote_display', { id: this.id, change });
+    }
+  }
+
+  /** 连着改画质，进输入链：和按键的先后不乱 */
+  applySettings(settings: StreamSettings): Promise<number> {
+    if (this.ended) return Promise.reject(new Error('连接已断开'));
+    this.batch = null;
+    const request = this.chain.then(() => invoke<number>('stream_apply_settings', { id: this.id, settings }));
+    this.chain = request.catch(() => {});
+    return request;
+  }
+
+  input(events: StreamInputEvent[]): void {
+    if (this.ended || events.length === 0) return;
+    if (this.batch) {
+      for (const e of events) pushStreamInput(this.batch, e);
+      return;
+    }
+    const batch: StreamInputEvent[] = [];
+    for (const e of events) pushStreamInput(batch, e);
+    this.enqueue(() => {
+      if (this.batch === batch) this.batch = null;
+      return invoke('stream_input', { id: this.id, events: batch });
+    });
+    this.batch = batch;
+  }
+
+  typeText(text: string): Promise<void> {
+    if (this.ended) return Promise.reject(new Error('无法输入文字：连接已断开'));
+    this.batch = null;
+    const request = this.chain.then(() => invoke('stream_type_text', { id: this.id, text }));
+    this.chain = request.catch(() => {});
+    return request.then(() => undefined, rethrow);
+  }
+
+  setView(rect: StreamViewRect): void {
+    if (this.ended) return;
+    this.view = rect;
+    // 藏起来马上发：窗口最小化时 requestAnimationFrame 停了，等不到下一帧
+    if (!rect.visible) {
+      if (this.viewFrame) cancelAnimationFrame(this.viewFrame);
+      this.viewFrame = 0;
+      invoke('stream_set_view', { id: this.id, rect }).catch(() => {});
+      return;
+    }
+    if (this.viewFrame) return;
+    this.viewFrame = requestAnimationFrame(() => {
+      this.viewFrame = 0;
+      const next = this.view;
+      if (!next || this.ended) return;
+      // 不进输入链：摆放和输入互不等待，先后无所谓
+      invoke('stream_set_view', { id: this.id, rect: next }).catch(() => {});
+    });
+  }
+
+  stats(): Promise<StreamStats> {
+    return call<StreamStats>('stream_stats', { id: this.id });
+  }
+
+  // 已经收到 exit 的也照样发一次：Rust 那边万一还留着就清掉；会话已经不在时的报错不用管
+  close(): void {
+    if (this.closing) return;
+    this.closing = true;
+    this.ended = true;
+    this.batch = null;
+    if (this.viewFrame) cancelAnimationFrame(this.viewFrame);
+    this.viewFrame = 0;
+    this.chain = this.chain.then(() => invoke('stream_close', { id: this.id })).catch(() => {});
+  }
+
+  markEnded(): void {
+    this.ended = true;
+  }
+
+  // 只打印报错，不打印参数：输入是用户的数据
+  private enqueue(op: () => Promise<unknown>): void {
+    if (this.ended) return;
+    this.batch = null;
+    this.chain = this.chain.then(op).catch((err: unknown) => {
+      console.error(`[stream ${this.id}]`, err);
+    });
+  }
+}
+
+const stream: StreamPlatform = {
+  localDisplay: () => call<LocalDisplay>('stream_local_display'),
+  onLocalDisplayChange(cb) {
+    const channel = new Channel<null>();
+    channel.onmessage = () => cb();
+    let stopped = false;
+    const id = invoke<number>('stream_display_watch', { onChange: channel }).catch(() => null);
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      void id.then((n) => (n === null ? undefined : invoke('stream_display_unwatch', { id: n }).catch(() => {})));
+    };
+  },
+  async connect(options: StreamConnectOptions, handlers: StreamHandlers): Promise<StreamSession> {
+    const { signal, ...opts } = options;
+    const pipe = new StreamPipe(handlers);
+    const connectId = signal ? `${STREAM_PREFIX}${++streamSeq}` : null;
+    // 取消可能比连接请求先到 Rust，那边会记下
+    const cancel = () => void invoke('stream_connect_cancel', { connectId }).catch(() => {});
+    // 凭据只在这份参数里，不打印
+    const connecting = invoke<StreamConnectReply>('stream_connect', { opts, connectId, onEvent: pipe.channel });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const reply = await connecting.catch(streamError);
+      const session = new TauriStreamSession(reply.id, reply);
+      // 取消晚了一步、已经连上：马上断开
+      if (signal?.aborted) {
+        session.close();
+        throw new StreamError('other', '连接已取消');
+      }
+      pipe.bind(session);
+      return session;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
+  describeCredential,
+  // 探测、登记（src-tauri/src/stream/host）。取消可能比请求先到 Rust，那边会记下
+  async probeHost(host: string, port: number, reachPort: number, signal?: AbortSignal): Promise<StreamHostProbe> {
+    const probeId = signal ? `${STREAM_PREFIX}probe-${++streamSeq}` : null;
+    const cancel = () => void invoke('stream_probe_cancel', { probeId }).catch(() => {});
+    const probing = invoke<string>('stream_probe', { host, port, reachPort, probeId });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const state = await probing.catch(rethrow);
+      return STREAM_PROBES.includes(state as StreamHostProbe) ? (state as StreamHostProbe) : 'unreachable';
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
+  async enroll(request: StreamEnrollRequest, existing: string | null, signal?: AbortSignal): Promise<string> {
+    const enrollId = signal ? `${STREAM_PREFIX}enroll-${++streamSeq}` : null;
+    const cancel = () => void invoke('stream_enroll_cancel', { enrollId }).catch(() => {});
+    // 密码只在这份参数里，不打印
+    const enrolling = invoke<string>('stream_enroll', { request, existing, enrollId });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return await enrolling.catch(enrollError);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
+  // 本机附带的高性能组件版本（resources/host/host-version.txt）：启动时问一次，问到之前没有
+  get hostVersion(): string | undefined {
+    return hostVersion ?? undefined;
+  },
+  // 经远程桌面安装、更新、卸载（src-tauri/src/stream/host/installer.rs）。取消可能比请求先到 Rust
+  async hostJob(host: string, via: StreamVia, job: StreamHostJob, handlers: { onStep(step: StreamHostStep): void }, signal?: AbortSignal): Promise<void> {
+    const onStep = new Channel<StreamHostStep>();
+    onStep.onmessage = (step) => {
+      if (step === 'launch' || step === 'confirm' || step === 'install') handlers.onStep(step);
+    };
+    const jobId = signal ? `${STREAM_PREFIX}host-${++streamSeq}` : null;
+    const cancel = () => void invoke('stream_host_job_cancel', { jobId }).catch(() => {});
+    const running = invoke<void>('stream_host_job', { host, via: { kind: 'rdp', ref: via.ref }, job, jobId, onStep });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      await running.catch(rethrow);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
+  // 存进「下载」文件夹，兑现完整路径。复制很快，不接取消
+  saveInstaller: () => call<string>('stream_save_installer'),
+  // 经控制通道请那台电脑撤销本机的授权；凭据只在这份参数里，不打印
+  revokeSelf: (host, credential) => call<void>('stream_revoke_self', { host, credential }),
+};
+
+/** 本机附带的高性能组件版本：没有安装包资源时为 null */
+let hostVersion: string | null = null;
+if (isMac && IS_MAIN)
+  void invoke<string | null>('stream_host_version')
+    .then((v) => (hostVersion = typeof v === 'string' && v ? v : null))
+    .catch(() => {});
 
 /**
  * 本机剪贴板由 Rust 直接读写（src-tauri/src/clipboard.rs）：网页的 navigator.clipboard.readText() 在 WKWebView 中
@@ -1219,6 +1603,8 @@ function watchFullscreen(cb: (on: boolean) => void): () => void {
 
 export const tauriBackend: SshBackend = {
   rdp,
+  // 高性能模式只有 Mac 版（解码、原生图层、声音用的是系统框架），且只在主窗口（小窗里不提供，契约如此）
+  ...(isMac && IS_MAIN ? { stream } : {}),
   // 当前窗口全屏，Mac 上是系统的全屏（独占一个桌面空间）；要 capabilities 里的 core:window:allow-set-fullscreen
   setFullscreen: (on) => getCurrentWindow().setFullscreen(on).catch(rethrow),
   isFullscreen: () => getCurrentWindow().isFullscreen().catch(rethrow),

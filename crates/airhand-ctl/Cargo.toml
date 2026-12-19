@@ -1,0 +1,28 @@
+# 高性能模式的主控端（docs/specs/high-performance-v2.md）：把 airhand 的主控端服务包成 EverShell 好用的形状，
+# 不可信输入（媒体包头、光标、对方报来的文字）在这一层检查。
+# 只给桌面端用，不进 WASM：airhand-link 直接开 UDP 套接字（QUIC）。不依赖 Tauri。
+[package]
+name = "airhand-ctl"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# airhand 的协议和主控端链路，原样放在 vendor/airhand（来源、提交、校验办法见 vendor/README.md）。
+# 只开 client（QUIC、端到端加密、主控端服务）；不开 console（给它自己的界面用的 WebSocket 协议）和 test-hooks
+airhand-link = { path = "../../vendor/airhand/airhand-link", default-features = false, features = ["client"] }
+airhand-proto = { path = "../../vendor/airhand/airhand-proto" }
+# 第一次连接时用 Windows 账户登记（src/enroll.rs）：登记协议本身、跑它的 QUIC 连接（和 airhand 用同一份 quinn、rustls），
+# 通道绑定要的对端证书指纹（SHA-256，和 hp-enroll 用同一版 sha2）
+hp-enroll = { path = "../hp-enroll" }
+# 已登记的主控端经同一个端口查询状态、改显示设置、撤销授权（src/control.rs）
+hp-control = { path = "../hp-control" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = { version = "0.11", default-features = false }
+tokio = { workspace = true, features = ["rt", "sync", "time", "net", "io-util", "macros"] }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }

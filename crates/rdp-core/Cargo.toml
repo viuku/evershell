@@ -7,6 +7,8 @@ license.workspace = true
 # IronRDP 全是 0.x，一年好几批破坏性改动：版本钉死，升级当成一次单独的改动来做（docs/specs/remote-desktop.md「新依赖」）。
 # 下面这批是 2026-12-11/14 一起发的（connector 0.13 这一代），互相依赖的版本对得上；sspi 跟着 connector 走
 [dependencies]
+# 只记通道出错这类排查用的话，不记内容（按键、剪贴板、文件永不进日志）
+log = { workspace = true }
 ironrdp-pdu = "=0.11.1"
 # 按着哪些键、哪些鼠标键的记录；松开全部、同步锁定键都靠它
 ironrdp-input = "=0.9.0"
@@ -21,10 +23,18 @@ ironrdp-async = "=0.13.0"
 # 动态通道和其上的“调分辨率”通道
 ironrdp-dvc = "=0.10.1"
 ironrdp-displaycontrol = "=0.11.0"
+# 图形通道（EGFX）：Windows 8 以后的画面都走它。不开 openh264：要带 C 库，还有专利问题。
+# ironrdp-session 本来就依赖它，负责把解出来的画面合成到整幅图上；这里直接引用是为了注册通道
+ironrdp-egfx = "=0.5.1"
 # 剪贴板通道（只用文字）
 ironrdp-cliprdr = "=0.9.1"
 # 声音通道；只用协议和 PCM / ADPCM 解码，不开播放（cpal）和 opus
 ironrdp-rdpsnd = "=0.11.1"
+# 设备重定向通道（MS-RDPEFS），只用来挂一个内存里的虚拟盘给自动安装用（src/drive.rs），不映射本机目录。
+# 和上面同一批发布：依赖的 ironrdp-pdu 0.11.1、ironrdp-svc 0.10.1 和这里钉死的一致
+ironrdp-rdpdr = "=0.9.1"
+# 静态通道的接口（给虚拟盘通道包一层要实现它）；ironrdp-session 本来就依赖这一版
+ironrdp-svc = "=0.10.1"
 # TLS 由宿主跑，这里只出配置。只开 ring：aws-lc-rs 编不出 WASM，也不想正式包里多一套 C 加密库。
 # 不用 ironrdp-tls：它“接受任何证书”的模式连握手签名都不校验，还会按 SSLKEYLOGFILE 写出会话密钥
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }

@@ -17,6 +17,7 @@
   },
   "bundle": {
     "targets": ["app"],
+    "resources": { "resources/host/": "host/" },
     "macOS": {
       "signingIdentity": "Developer ID Application"
     }

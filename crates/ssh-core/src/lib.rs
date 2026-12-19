@@ -220,6 +220,9 @@ pub struct ConnectConfig {
 /// 心跳间隔的上限。浏览器的定时器超过约 24.8 天会立刻触发，一小时已经足够
 pub const MAX_KEEPALIVE_SECS: u32 = 3600;
 
+/// [`Connection::exec_streaming`] 最多留多少字节标准错误
+pub const STREAM_STDERR_KEEP: usize = 16 * 1024;
+
 /// 连接“高级”页能选的终端类型。TERM 原样发给服务器，只接受这几种
 pub const TERM_TYPES: [&str; 3] = ["xterm-256color", "xterm", "vt100"];
 
@@ -640,6 +643,37 @@ impl Connection {
     /// 执行一段 POSIX sh 脚本：exec 只发 `sh -s`，脚本从标准输入喂进去，不经过登录 shell 解析（见 [`remote_cmd`]）
     pub async fn run_script(&self, script: &str) -> Result<ExecOutput> {
         self.run(remote_cmd::LAUNCH, script.as_bytes(), None).await
+    }
+
+    /// 执行一条命令（不分配 PTY），标准输入喂 `input`（写完关掉），标准输出按到达的顺序一块一块交给 `on_stdout`，
+    /// 不等命令结束（高性能模式的自动安装要边跑边报进度）。标准错误只留最前面 [`STREAM_STDERR_KEEP`] 字节。
+    /// 返回退出码和标准错误。不设时限：调用方自己限时，要放弃时丢掉这个 future 并断开连接
+    pub async fn exec_streaming(
+        &self,
+        cmd: &str,
+        input: &[u8],
+        mut on_stdout: impl FnMut(&[u8]) + Send,
+    ) -> Result<(Option<u32>, Vec<u8>)> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+        if !input.is_empty() {
+            channel.data(input).await?;
+        }
+        channel.eof().await?;
+        let mut code = None;
+        let mut stderr = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => on_stdout(&data),
+                ChannelMsg::ExtendedData { data, .. } => {
+                    let room = STREAM_STDERR_KEEP.saturating_sub(stderr.len());
+                    stderr.extend_from_slice(&data[..data.len().min(room)]);
+                }
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                _ => {}
+            }
+        }
+        Ok((code, stderr))
     }
 
     async fn run(&self, cmd: &str, input: &[u8], limit: Option<Duration>) -> Result<ExecOutput> {

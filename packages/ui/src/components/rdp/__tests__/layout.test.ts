@@ -2,14 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { canvasLayout, cursorBox, CURSOR_MAX, deviceSize, toRemotePoint } from '../layout';
 
 describe('canvasLayout：画面怎么摆', () => {
-  it('跟随窗口大小、分辨率正好等于区域的物理像素：一比一，不插值', () => {
+  it('缩放以适应窗口、分辨率正好等于区域的物理像素（按窗口大小、跟随窗口大小）：一比一，不插值', () => {
     // 区域 800 × 450 CSS 像素，Retina 屏（2 倍），远程正好 1600 × 900
-    const l = canvasLayout('follow', { width: 1600, height: 900 }, { width: 800, height: 450 }, 2);
+    const l = canvasLayout('fit', { width: 1600, height: 900 }, { width: 800, height: 450 }, 2);
     expect(l).toEqual({ width: 800, height: 450, left: 0, top: 0, scale: 1, scroll: false, pixelated: true });
   });
 
-  it('跟随窗口大小：控制器把宽取成偶数，差一两个物理像素仍算一比一，靠左上对齐到物理像素', () => {
-    const l = canvasLayout('follow', { width: 1600, height: 900 }, { width: 800.5, height: 450 }, 2);
+  it('缩放以适应窗口：控制器把宽取成偶数，差一两个物理像素仍算一比一，靠左上对齐到物理像素', () => {
+    const l = canvasLayout('fit', { width: 1600, height: 900 }, { width: 800.5, height: 450 }, 2);
     expect(l.scale).toBe(1);
     expect(l.pixelated).toBe(true);
     expect(l.width).toBe(800);
@@ -17,8 +17,8 @@ describe('canvasLayout：画面怎么摆', () => {
     expect(l.left * 2).toBe(Math.round(l.left * 2));
   });
 
-  it('跟随窗口大小、改分辨率还没生效：按比例缩放放下整幅画面，平滑', () => {
-    const l = canvasLayout('follow', { width: 1600, height: 900 }, { width: 1000, height: 1000 }, 1);
+  it('缩放以适应窗口、分辨率和区域不一样（固定，或改分辨率还没生效）：按比例缩放放下整幅画面，平滑', () => {
+    const l = canvasLayout('fit', { width: 1600, height: 900 }, { width: 1000, height: 1000 }, 1);
     expect(l.scale).toBeCloseTo(0.625);
     expect(l.width).toBeCloseTo(1000);
     expect(l.height).toBeCloseTo(562.5);
@@ -48,7 +48,7 @@ describe('canvasLayout：画面怎么摆', () => {
 
   it('还没有画面、区域为 0、缩放比例无效：大小为 0，不出 NaN', () => {
     expect(canvasLayout('fit', { width: 0, height: 0 }, { width: 800, height: 450 }, 2)).toMatchObject({ width: 0, height: 0 });
-    expect(canvasLayout('follow', { width: 1600, height: 900 }, { width: 0, height: 0 }, 2)).toMatchObject({ width: 0, height: 0 });
+    expect(canvasLayout('fit', { width: 1600, height: 900 }, { width: 0, height: 0 }, 2)).toMatchObject({ width: 0, height: 0 });
     const l = canvasLayout('fit', { width: 1600, height: 900 }, { width: 800, height: 450 }, Number.NaN);
     expect(Number.isFinite(l.width) && Number.isFinite(l.left)).toBe(true);
   });

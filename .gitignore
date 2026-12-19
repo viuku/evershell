@@ -16,3 +16,7 @@ crates/ssh-wasm/pkg/*
 .claude/worktrees/
 .env
 .env.*
+
+# 高性能组件的安装包：构建产物（scripts/win-build.sh host-package），只留说明
+apps/desktop/src-tauri/resources/host/*
+!apps/desktop/src-tauri/resources/host/README.md

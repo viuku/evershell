@@ -1,6 +1,18 @@
 [env]
 AR_wasm32_unknown_unknown = { value = "scripts/llvm-ar", relative = true }
+# Windows：用 CMake 构建的 C 依赖（被控端的 libopus）也用静态运行时（/MT），和下面的 crt-static 一致。
+# 工具链文件原样来自 airhand v0.5.1（vendor/airhand/airhand-host/cmake/）
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "vendor/airhand/airhand-host/cmake/msvc-static-crt.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc = { value = "vendor/airhand/airhand-host/cmake/msvc-static-crt.cmake", relative = true }
 
 # macOS 上 cargo run（包括 tauri dev）先给桌面端签名再运行，钥匙串的“始终允许”才不会每次重编译就失效
 [target.'cfg(target_os = "macos")']
 runner = "scripts/macos-dev-run"
+
+# Windows：静态链接 C 运行时（照 airhand v0.5.1 的 client/src-tauri/.cargo/config.toml）。被控端 evershell-host.exe
+# 是一个独立文件，不依赖 VC++ 运行库。cargo 只读当前目录往上的这份配置，所以放在仓库根目录；只对 Windows 目标生效
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,42 @@
+# 高性能模式的「登记」协议（docs/specs/high-performance-v2.md「登记」）：第一次连接时用 Windows 账户的
+# 用户名和密码做 NTLM 质询应答，验证通过后用 NTLM 的会话密钥封装交换双方的 airhand 公钥。
+# 主控端（Mac）和被控端（Windows 服务）共用这一份。不依赖 Tauri，不进 WASM（被控端一侧调 Windows 的 SSPI）。
+[package]
+name = "hp-enroll"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+# 给别的 crate 的测试用的「假 Windows」：sspi 的 NTLM 服务端一侧加内存里的账户表。只用于测试，不用于生产
+test-util = []
+
+[dependencies]
+# NTLM 客户端（主控端）和测试用的服务端一侧。版本跟着 IronRDP（crates/rdp-core）走，不另带一份；
+# 不要默认特性（aws-lc-rs 只在 rustls 被带进来时才有用，这里用不到）
+sspi = { version = "0.24", default-features = false }
+# 封装记录：ChaCha20-Poly1305。用 RustCrypto 的实现（保险箱已经在用），开 zeroize，钥匙在销毁时清零；
+# ring 的钥匙对象不清零
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+sha2 = { version = "0.11", default-features = false }
+getrandom = "0.3"
+zeroize = "1"
+# sspi 的凭据类型（AuthIdentity 的密码）要它；版本和 sspi 用的一致
+secrecy = "0.10"
+tokio = { workspace = true, features = ["io-util", "time", "rt", "sync"] }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# 被控端一侧的 Windows 验证（src/windows.rs）。版本和 Cargo.lock 里已有的 windows-sys 一致，不另带一份
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Credentials",
+  "Win32_System_SystemServices",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "time", "rt", "rt-multi-thread", "sync", "macros"] }

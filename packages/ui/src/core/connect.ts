@@ -11,6 +11,8 @@ export const secretKeys = {
   password: (id: string) => `${id}.password`,
   privateKey: (id: string) => `${id}.privateKey`,
   passphrase: (id: string) => `${id}.passphrase`,
+  /** 高性能模式的凭据：本机身份私钥、那台电脑上高性能组件的公钥和证书指纹。格式由平台后端定 */
+  stream: (id: string) => `${id}.stream`,
 };
 
 export interface AuthPrompts {

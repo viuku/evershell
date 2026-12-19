@@ -20,8 +20,13 @@ ssh-core = { path = "../../../crates/ssh-core" }
 vault = { path = "../../../crates/vault" }
 # 远程桌面（src/rdp.rs，docs/specs/remote-desktop.md）：协议在 rdp-core，这里只开 TCP、做 TLS
 rdp-core = { path = "../../../crates/rdp-core" }
+# 高性能模式（src/stream/，docs/specs/high-performance-v2.md）：airhand 协议的主控端，协议库在 vendor/airhand。
+# 只进桌面端，不进 WASM（直接开 UDP 套接字）
+airhand-ctl = { path = "../../../crates/airhand-ctl" }
 # IronRDP 的字节流接到 tokio 上。版本和 rdp-core 里的 IronRDP 一起钉死；不开 reqwest（Kerberos 才用得到）
 ironrdp-tokio = "=0.13.0"
+# 图形通道的解码器接口（src/h264.rs 用系统的解码器实现）。和 rdp-core 用同一版，不开 openh264
+ironrdp-egfx = "=0.5.1"
 # 远程桌面的 TLS。默认特性会开 aws_lc_rs，必须关掉，只开 ring 和 TLS 1.2（docs/handbook/pitfalls.md）
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 把命令队列接成 rdp-core 要的 Stream；远程指针图像转 base64 推给界面。两个包本来就在依赖树里
@@ -44,6 +49,8 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 # 机密原文、同步密码用完清零（vault 已经在用）
 zeroize = "1"
+# 高性能组件安装包的 SHA-256（stream/host/installer.rs，经远程桌面安装时那台电脑上核对）；和 airhand-ctl 用的同一版
+sha2 = { version = "0.11", default-features = false }
 # 放回主窗口的口令要猜不到（src/session_windows.rs）：取系统随机数。vault 已经在用同一个版本，不是新依赖
 getrandom = "0.3"
 
@@ -52,18 +59,50 @@ getrandom = "0.3"
 # NSEvent：拖动标签时从线程里读指针位置和鼠标键（docs/specs/tab-windows.md）；objc2-core-foundation：NSWindow 的透明度。
 # 这两项 tao、wry 本来就开着，这里写明是因为自己的代码用到了
 [target.'cfg(target_os = "macos")'.dependencies]
+# 远程桌面的网络延迟问系统要（src/rdp.rs 的 Latency）；本来就在依赖树里
+libc = "0.2"
 objc2 = "0.6"
+# 远程桌面的 H.264 用系统自带的 VideoToolbox 解（src/h264.rs），所有者 2026-12-17 批准。只是系统框架的绑定
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFDate", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVReturn", "objc2", "objc2-metal"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTBase", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "objc2-core-media", "objc2-core-video"] }
 # NSFont、NSFontManager、objc2-core-foundation：终端字体选择列本机等宽字体（src/fonts.rs）
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSFont", "NSFontManager", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSWindow", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSEnumerator", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSFont", "NSFontManager", "NSGraphics", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSEnumerator", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL", "block2"] }
+# 高性能模式（src/stream/）：NSView、NSScreen 是插原生视图、读本机屏幕用的（上面 app-kit、foundation 多开的几项）。
+# 下面是高性能模式新加的系统框架绑定（所有者 2026-12-18 批准），和上面同一家，都是 Zlib OR Apache-2.0 OR MIT：
+# Metal（把解出的画面画到原生图层上）、Core Animation 的 CAMetalLayer、AudioToolbox（系统自带的 Opus 解码和声音输出）。
+# block2 是给系统传回调（上屏通知、屏幕变化通知）用的，tao、wry 本来就带着
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "MTLAllocation", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLTexture", "MTLTypes"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "CABase", "CALayer", "CAMediaTiming", "CAMetalLayer", "CATransaction"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGColorSpace"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "objc2-core-audio-types", "AUComponent", "AudioComponent", "AudioConverter", "AudioOutputUnit", "AudioUnitProperties"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+block2 = "0.6"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+# test-util：高性能组件安装的测试（src/stream/host/installer/tests.rs）用暂停的时钟测各段超时，不真等
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "test-util"] }
 # 远程桌面测试（tests/rdp.rs）在本机起一个 RDP 服务器：连接流程（协商、CredSSP、能力交换）用 IronRDP 的服务端状态机，
 # 和 rdp-core 的 IronRDP 是同一批、版本一起钉死。当初不用现成的 ironrdp-server，是因为它那时的 0.13.0 依赖旧一批的
 # IronRDP，两批钉死的 picky 预发布版本互相冲突，Cargo 解不出来（docs/handbook/pitfalls.md）；0.14.0 已同批，暂未换回
 ironrdp-acceptor = "=0.13.0"
 ironrdp-connector = "=0.13.0"
 ironrdp-pdu = "=0.11.1"
+# 测试服务器的图形通道（EGFX；ironrdp-egfx 上面已经有）
+ironrdp-dvc = "=0.10.1"
+ironrdp-svc = "=0.10.1"
+# 测试服务器的设备重定向通道（服务端），测虚拟盘的端到端；和 rdp-core 用同一版
+ironrdp-rdpdr = "=0.9.1"
 # 测试里现生成服务器证书，加密后端用 ring
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# 高性能模式的探测、登记、连接测试（src/stream/host/tests.rs）在进程内起假被控端：内嵌中继 + 登记 + 已配对列表（hp-host），
+# 冒充 Windows 验证的内存账户表（hp-enroll 的 test-util），假会话进程（airhand-link 的被控端一侧）。都是本仓库的 crate，
+# 版本和 airhand-ctl 用的同一份（同 crates/hp-host 的测试）
+hp-host = { path = "../../../crates/hp-host" }
+hp-relay = { path = "../../../crates/hp-relay" }
+hp-enroll = { path = "../../../crates/hp-enroll", features = ["test-util"] }
+airhand-link = { path = "../../../vendor/airhand/airhand-link", features = ["client"] }
+airhand-proto = { path = "../../../vendor/airhand/airhand-proto" }
+anyhow = "1"

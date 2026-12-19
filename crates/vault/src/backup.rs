@@ -56,8 +56,9 @@ const CREATED_AT_MAX_LEN: usize = 40;
 /// 「EverShell 0.1.0」这类，只用于显示
 const APP_MAX_LEN: usize = 200;
 
-/// 机密条目编号：`<服务器或私钥 id>.<种类>`，id 是 `newId` 产生的那类字符
-const SECRET_KINDS: [&str; 3] = ["password", "privateKey", "passphrase"];
+/// 机密条目编号：`<服务器或私钥 id>.<种类>`，id 是 `newId` 产生的那类字符。
+/// stream 是远程桌面连接的高性能模式凭据（2026-12-18 加，界面那边是 core/backup/parse.ts 的 SECRET_ENTRY）
+const SECRET_KINDS: [&str; 4] = ["password", "privateKey", "passphrase", "stream"];
 const OWNER_MAX_LEN: usize = 64;
 /// 服务器指纹和云同步自己的条目不能经备份写进保险箱
 const KNOWN_HOSTS: &str = "known_hosts";
@@ -115,7 +116,7 @@ pub struct Opened {
     pub secrets: BTreeMap<String, Zeroizing<String>>,
 }
 
-/// 备份里能带的保险箱条目：`^[A-Za-z0-9_-]{1,64}\.(password|privateKey|passphrase)$`，
+/// 备份里能带的保险箱条目：`^[A-Za-z0-9_-]{1,64}\.(password|privateKey|passphrase|stream)$`，
 /// 并且不是 `known_hosts`、不以 `sync.` 开头（`sync.password` 符合上面的样子，要单独排除）。
 /// 恶意备份借机改写同步令牌、服务器指纹这类条目，在这一步就挡掉
 pub fn is_secret_entry_id(id: &str) -> bool {
@@ -988,6 +989,7 @@ mod tests {
             "srv_m2x9k3ab12cd.privateKey",
             "key_1.privateKey",
             "key-1.passphrase",
+            "srv_m2x9k3ab12cd.stream",
             "A_b-9.password",
             longest.as_str(),
         ] {
@@ -1004,6 +1006,7 @@ mod tests {
             "srv_1.",
             ".password",
             "srv_1.privatekey",
+            "srv_1.streams",
             "srv_1.password.bak",
             "srv.1.password",
             "../srv_1.password",

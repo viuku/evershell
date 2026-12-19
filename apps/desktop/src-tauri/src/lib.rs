@@ -16,6 +16,8 @@ mod clipboard;
 pub mod commands;
 mod file_drag;
 mod fonts;
+#[cfg(target_os = "macos")]
+mod h264;
 mod local_file;
 mod local_import;
 pub mod mcp;
@@ -25,6 +27,8 @@ mod pointer;
 pub mod rdp;
 pub mod secrets;
 pub mod session;
+// 高性能模式：解码、原生视图、声音，那台电脑上的高性能组件（探测、登记、安装）（docs/specs/high-performance-v2.md）
+pub mod stream;
 mod session_windows;
 mod sync;
 mod tearoff;
@@ -35,8 +39,12 @@ mod windows;
 
 use tauri::{Manager, RunEvent, WindowEvent};
 
+/// 默认的日志级别（`RUST_LOG` 可以覆盖）
+pub const LOG_FILTER: &str = "info,airhand_link=error,airhand_proto=error";
+
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // airhand 的协议库（高性能模式）在 info、warn 日志里写控制码、电脑名、中继地址：只留 error（docs/handbook/security.md）
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(LOG_FILTER)).init();
     let context = tauri::generate_context!();
     let builder = tauri::Builder::default()
         .manage(session::SessionManager::new())
@@ -57,7 +65,9 @@ pub fn run() {
         .manage(backup::BackupState::default())
         .manage(ai_channel::AiChannel::default())
         // 各窗口报上来的菜单状态（其他系统上没有系统菜单栏，命令照样收，只是没处套用）
-        .manage(menu::MenuStates::default());
+        .manage(menu::MenuStates::default())
+        // 高性能模式的会话（只有主窗口用）、探测、登记、安装
+        .manage(stream::manager::StreamManager::default());
     // 系统菜单栏只在 Mac 上挂：以后的 Windows 版标题栏是自绘的，同一张表放进界面里的「≡」菜单（menu.rs）
     #[cfg(target_os = "macos")]
     let builder = builder.menu(menu::build).on_menu_event(|app, event| menu::on_event(app, event.id().as_ref()));
@@ -81,6 +91,8 @@ pub fn run() {
             (label, WindowEvent::Destroyed) => {
                 // 窗口没了，归它的会话一起关掉（正在移动的不归任何窗口，由暂停计时收尾）
                 commands::close_owned(window.app_handle(), label);
+                // 高性能模式：断开它的会话、放掉它的原生视图
+                stream::manager::on_window_destroyed(window.app_handle(), label);
                 // 它没写完的备份暂存（解开的机密）也清掉
                 window.state::<backup::BackupState>().discard(label);
                 menu::on_destroyed(window.app_handle(), label);
@@ -159,7 +171,31 @@ pub fn run() {
             rdp::rdp_resize,
             rdp::rdp_clipboard,
             rdp::rdp_ack,
+            rdp::rdp_stats,
             rdp::rdp_close,
+            stream::manager::stream_connect,
+            stream::manager::stream_connect_cancel,
+            stream::manager::stream_input,
+            stream::manager::stream_type_text,
+            stream::manager::stream_set_clipboard,
+            stream::manager::stream_apply_settings,
+            stream::manager::stream_set_view,
+            stream::manager::stream_stats,
+            stream::manager::stream_close,
+            stream::manager::stream_local_display,
+            stream::manager::stream_display_watch,
+            stream::manager::stream_display_unwatch,
+            stream::host::stream_probe,
+            stream::host::stream_probe_cancel,
+            stream::host::stream_enroll,
+            stream::host::stream_enroll_cancel,
+            stream::host::stream_remote_display,
+            stream::host::stream_set_remote_display,
+            stream::host::stream_revoke_self,
+            stream::host::installer::stream_host_version,
+            stream::host::installer::stream_save_installer,
+            stream::host::installer::stream_host_job,
+            stream::host::installer::stream_host_job_cancel,
             sync::sync_device_name,
             sync::sync_derive,
             sync::sync_wrap_key,
@@ -215,6 +251,8 @@ pub fn run() {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 app.state::<ai_channel::AiChannel>().cleanup();
+                // 高性能会话不等收尾（只发断开），免得退出卡住
+                app.state::<stream::manager::StreamManager>().shutdown();
             }
         });
 }

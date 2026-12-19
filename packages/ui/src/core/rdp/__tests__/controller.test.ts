@@ -15,9 +15,21 @@ import {
 import { EMPTY_CONNECT_STATUS, type ConnectStatusData } from '../../connect-status';
 import { DEFAULT_ADVANCED, DEFAULT_RDP, hostsStore, type ServerRecord } from '../../hosts-store';
 import { rdpCertLine } from '../../known-hosts';
+import { rdpRates, rdpRatesText } from '../stats';
 import { SessionManager, type OpenSessionOptions, type SessionInfo } from '../../session-manager';
 import { Store } from '../../store';
-import { rdpCertText, rdpScale, TYPE_TEXT_ERRORS, type RdpCertDecision, type RdpCertQuestion, type RdpView } from '../controller';
+import {
+  initialRdpState,
+  migrateRdpTab,
+  rdpCertText,
+  TYPE_TEXT_ERRORS,
+  type RdpTabState,
+  type RdpCertDecision,
+  type RdpCertQuestion,
+  type RdpLoginAnswer,
+  type RdpLoginQuestion,
+  type RdpView,
+} from '../controller';
 
 // openSession 开 SSH 标签时要建一个放 xterm 的 div；node 里没有 DOM，给一个够用的假的
 beforeAll(() => {
@@ -100,6 +112,7 @@ function spy(inner: RdpPlatform) {
           rec.closed++;
           s.close();
         },
+        ...(s.stats ? { stats: () => s.stats!() } : {}),
       };
       return wrapped;
     },
@@ -140,8 +153,7 @@ function scripted(script: (opts: RdpConnectOptions, n: number) => 'ok' | 'hang' 
   };
 }
 
-/** dpr 是屏幕的 devicePixelRatio，测试里随时可以改（像拖到另一块屏幕上） */
-function setup(inner: RdpPlatform | null = createMockRdp(), screen = { dpr: 1 }) {
+function setup(inner: RdpPlatform | null = createMockRdp()) {
   const secrets = memorySecrets();
   const wrapped = inner ? spy(inner) : null;
   const backend = {
@@ -152,7 +164,6 @@ function setup(inner: RdpPlatform | null = createMockRdp(), screen = { dpr: 1 })
   const manager = new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, {
     connectStatus: new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS),
     mac: true,
-    devicePixelRatio: () => screen.dpr,
   });
   const questions: RdpCertQuestion[] = [];
   const answer = (decision: RdpCertDecision) =>
@@ -237,7 +248,10 @@ describe('远程桌面标签', () => {
       nla: false,
       reconnect: null,
       clipboardShared: false,
-      display: 'follow',
+      display: 'fit',
+      scale: 100,
+      quality: 'smooth',
+      resolution: { size: 'fixed', width: 1920, height: 1080 },
     });
     expect(t.manager.rdp(id)).not.toBeNull();
 
@@ -303,16 +317,19 @@ describe('远程桌面证书', () => {
     expect(t.secrets.data.get('known_hosts')).toBe(`old.example ssh-ed25519 AAAAkey\n${rdpCertLine('win-test', 3389, q.fingerprint, '2027-06-09')}\n`);
 
     expect(t.info(id)).toMatchObject({ status: 'connected', error: null });
-    // 假后端连上时固定给 1600 × 900，不照连接时要的分辨率；跟随窗口大小时连上后要再按画面区域（1280 × 720）调一次
+    // 假后端连上时固定给 1600 × 900，不照连接时要的分辨率；默认不跟随窗口大小，就用它给的，画面缩放着显示
     expect(t.info(id).rdp).toEqual({
-      width: 1280,
-      height: 720,
+      width: 1600,
+      height: 900,
       fingerprint: q.fingerprint,
       tlsVersion: 'TLS 1.3',
       nla: true,
       reconnect: null,
       clipboardShared: true,
-      display: 'follow',
+      display: 'fit',
+      scale: 100,
+      quality: 'smooth',
+      resolution: { size: 'fixed', width: 1920, height: 1080 },
     });
   });
 
@@ -488,6 +505,117 @@ describe('远程桌面的密码', () => {
     expect(t.questions).toHaveLength(2);
     expect(t.calls.at(-1)!.opts.password).toBe('right');
     expect(t.info(id).status).toBe('connected');
+  });
+});
+
+describe('用户名或密码不对时重新填写', () => {
+  const record = (): ServerRecord => ({
+    id: 'srv1',
+    parentId: null,
+    name: 'win',
+    host: 'win-test',
+    port: 3389,
+    user: 'bob',
+    note: '',
+    proto: 'rdp',
+    auth: 'password',
+    keyId: null,
+    keyLabel: null,
+    advanced: { ...DEFAULT_ADVANCED },
+    forwards: [],
+    rdp: { ...DEFAULT_RDP },
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+    lastConnectedAt: null,
+  });
+  /** 只有 alice / right 能登录；answers 依次作为弹框的回答，用完后算取消 */
+  function login(answers: RdpLoginAnswer[]) {
+    const t = setup(scripted((o) => (o.user === 'alice' && o.password === 'right' ? 'ok' : new RdpAuthError())));
+    hostsStore.set({ version: 1, folders: [], servers: [record()] });
+    t.secrets.data.set('srv1.password', 'old');
+    const asked: RdpLoginQuestion[] = [];
+    t.manager.setRdpLoginPrompt(async (q) => {
+      asked.push(q);
+      return answers.shift() ?? null;
+    });
+    const id = t.open({ serverId: 'srv1', user: 'bob', password: '' });
+    t.start(id);
+    const tried = () => t.calls.map((c) => [c.opts.user, c.opts.password]);
+    const saved = () => [hostsStore.get().servers[0]!.user, t.secrets.data.get('srv1.password')];
+    return { t, id, asked, tried, saved };
+  }
+
+  it('弹框带着原来的用户名；改对后用新的登录，登录成功才记住', async () => {
+    const l = login([
+      { user: 'alice', password: 'typo', remember: true },
+      { user: 'alice', password: 'right', remember: true },
+    ]);
+    await flush(10);
+    expect(l.asked.map((q) => [q.name, q.user])).toEqual([
+      ['win', 'bob'],
+      ['win', 'alice'],
+    ]);
+    expect(l.tried()).toEqual([
+      ['bob', 'old'],
+      ['alice', 'typo'],
+      ['alice', 'right'],
+    ]);
+    expect(l.t.info(l.id)).toMatchObject({ status: 'connected', user: 'alice', error: null });
+    expect(l.saved()).toEqual(['alice', 'right']);
+  });
+
+  it('没勾记住：能登录，保存的用户名和密码不动', async () => {
+    const l = login([{ user: 'alice', password: 'right', remember: false }]);
+    await flush(10);
+    expect(l.t.info(l.id).status).toBe('connected');
+    expect(l.saved()).toEqual(['bob', 'old']);
+  });
+
+  it('取消：停在失败，输错的不保存，也不自动重试；手动重连时照常试保存的密码，不对再弹框', async () => {
+    const l = login([{ user: 'alice', password: 'typo', remember: true }]);
+    await flush(10);
+    expect(l.asked).toHaveLength(2);
+    expect(l.t.info(l.id)).toMatchObject({ status: 'error', error: '认证失败：用户名或密码不正确' });
+    expect(l.saved()).toEqual(['bob', 'old']);
+    await flush(60_000);
+    expect(l.tried()).toHaveLength(2);
+
+    // 保存的密码可能刚变有效（例如在 Windows 上用密码登录过一次），所以照常试一次
+    l.t.manager.reconnect(l.id, {
+      ...record(),
+      serverId: 'srv1',
+      auth: { type: 'password', password: 'old' },
+    } as unknown as OpenSessionOptions);
+    await flush(10);
+    expect(l.tried().slice(2)).toEqual([['bob', 'old']]);
+    expect(l.asked).toHaveLength(3);
+    expect(l.asked[2]!.user).toBe('bob');
+
+    // 在连接管理器里改对了：直接连，不问
+    l.t.secrets.data.set('srv1.password', 'right');
+    l.t.manager.reconnect(l.id, {
+      ...record(),
+      user: 'alice',
+      serverId: 'srv1',
+      auth: { type: 'password', password: 'right' },
+    } as unknown as OpenSessionOptions);
+    await flush(10);
+    expect(l.asked).toHaveLength(3);
+    expect(l.t.info(l.id).status).toBe('connected');
+  });
+
+  it('弹框开着时关掉标签：之后的回答不再发起连接', async () => {
+    const l = login([]);
+    let answer!: (a: RdpLoginAnswer | null) => void;
+    l.t.manager.setRdpLoginPrompt(() => new Promise((resolve) => (answer = resolve)));
+    await flush(10);
+    expect(l.t.info(l.id).status).toBe('connecting');
+    l.t.manager.closeTab(l.id);
+    answer({ user: 'alice', password: 'right', remember: true });
+    await flush(10);
+    expect(l.tried()).toHaveLength(1);
+    expect(l.saved()).toEqual(['bob', 'old']);
   });
 });
 
@@ -701,9 +829,9 @@ describe('远程桌面的设置', () => {
     expect(t.info(id).rdp!.clipboardShared).toBe(false);
   });
 
-  it('跟随窗口大小：按画面区域的大小连（宽取偶数，限 200～8192）', async () => {
+  it('分辨率按窗口大小：按画面区域的大小连（宽取偶数，限 200～8192）', async () => {
     const t = setup(scripted(() => 'ok'));
-    const id = t.open();
+    const id = t.open({ rdp: { ...DEFAULT_RDP, size: 'window' } });
     t.start(id, { width: 1501.6, height: 90 });
     await flush(10);
     expect(t.calls[0]!.opts).toMatchObject({ width: 1500, height: 200, domain: '', clipboard: true, audio: true });
@@ -755,14 +883,6 @@ describe('画面', () => {
     expect(v.frames).toEqual([{ x: 0, y: 0, w: 4, h: 2, first: 0 }]);
   });
 
-  it('切回这个标签时再调 start：跟随窗口大小时按新的画面区域改分辨率，不重新连接', async () => {
-    const { t, ctl, rec } = await connected();
-    ctl.start({ width: 900, height: 600 });
-    await flush(300);
-    expect(rec.resized).toEqual([[900, 600, 100]]);
-    expect(t.calls).toHaveLength(1);
-  });
-
   it('远程分辨率变了：更新状态，告诉视图后补一整幅', async () => {
     const { t, id, ctl, rec } = await connected();
     const v = recordingView();
@@ -777,31 +897,14 @@ describe('画面', () => {
     expect(v.frames.at(-1)).toMatchObject({ x: 0, y: 0, w: 6, h: 3 });
   });
 
-  it('跟随窗口大小：画面区域变了 250 毫秒后才请求改分辨率，只发最后一次；没变不发', async () => {
-    const { ctl, rec } = await connected();
-    ctl.resize(1000, 700);
-    ctl.resize(1201, 801);
-    await flush(249);
-    expect(rec.resized).toEqual([]);
-    await flush(1);
-    expect(rec.resized).toEqual([[1200, 801, 100]]);
-    rec.handlers.onResized(1200, 801);
-    ctl.resize(1200, 801);
-    await flush(300);
-    expect(rec.resized).toHaveLength(1);
-  });
-
-  it('缩放以适应窗口、原始大小：不改远程分辨率；切回跟随窗口时按最后的画面区域改', async () => {
+  it('显示方式只改画面怎么摆：不改远程分辨率，不存', async () => {
     const { t, id, ctl, rec } = await connected();
-    ctl.setDisplay('fit');
-    expect(t.info(id).rdp!.display).toBe('fit');
+    ctl.setDisplay('original');
+    expect(t.info(id).rdp!.display).toBe('original');
     ctl.resize(1000, 700);
     await flush(300);
     expect(rec.resized).toEqual([]);
-    ctl.setDisplay('original');
-    ctl.setDisplay('follow');
-    await flush(300);
-    expect(rec.resized).toEqual([[1000, 700, 100]]);
+    expect(t.calls).toHaveLength(1);
   });
 });
 
@@ -829,85 +932,321 @@ function rdpRecord(id: string, rdp: Partial<typeof DEFAULT_RDP>): ServerRecord {
   };
 }
 
-describe('屏幕缩放比例', () => {
-  it('devicePixelRatio × 100 取整；量不到时按 100', () => {
-    expect(rdpScale(1)).toBe(100);
-    expect(rdpScale(2)).toBe(200);
-    expect(rdpScale(1.25)).toBe(125);
-    expect(rdpScale(1.3333)).toBe(133);
-    expect(rdpScale(0.9)).toBe(90);
-    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) expect(rdpScale(bad)).toBe(100);
-  });
-
-  it('跟随窗口大小：连接时带上当前比例', async () => {
-    const screen = { dpr: 2 };
-    const t = setup(scripted(() => 'ok'), screen);
-    const id = t.open();
+describe('缩放和画质', () => {
+  const saved = () => hostsStore.get().servers[0]!.rdp;
+  /** 连上记录里的 srv，画面区域 2560 × 1600 */
+  async function open(rdp: Partial<typeof DEFAULT_RDP> = {}, size = { width: 2560, height: 1600 }) {
+    // 这一组按「按窗口大小」（以前的默认）测
+    hostsStore.set({ version: 1, folders: [], servers: [rdpRecord('srv', { size: 'window', ...rdp })] });
+    const t = setup(scripted(() => 'ok', size));
+    const id = t.open({ serverId: 'srv' });
     t.start(id, { width: 2560, height: 1600 });
-    await flush(10);
-    expect(t.calls[0]!.opts).toMatchObject({ width: 2560, height: 1600, scale: 200 });
-  });
-
-  it('固定分辨率连接时按 100%；切到跟随窗口大小后随调分辨率补上本机比例', async () => {
-    hostsStore.set({ version: 1, folders: [], servers: [rdpRecord('srvF', { size: 'fixed', width: 1920, height: 1080 })] });
-    const screen = { dpr: 2 };
-    const t = setup(scripted(() => 'ok', { width: 1920, height: 1080 }), screen);
-    const id = t.open({ serverId: 'srvF' });
-    t.start(id, { width: 2560, height: 1600 });
-    await flush(10);
-    expect(t.calls[0]!.opts).toMatchObject({ width: 1920, height: 1080, scale: 100 });
-    const ctl = t.manager.rdp(id)!;
-    ctl.setDisplay('follow');
     await flush(300);
-    expect(t.calls[0]!.resized).toEqual([[2560, 1600, 200]]);
+    expect(t.info(id).status).toBe('connected');
+    return { t, id, ctl: t.manager.rdp(id)!, rec: t.calls[0]! };
+  }
+
+  it('没设过的连接默认 100%、流畅优先；设过的按设置连', async () => {
+    const a = await open();
+    expect(a.rec.opts).toMatchObject({ width: 2560, height: 1600, scale: 100, video: true });
+    const b = await open({ scale: 150, quality: 'quality' });
+    expect(b.rec.opts).toMatchObject({ width: 2560, height: 1600, scale: 150, video: false });
   });
 
-  it('调分辨率带上当时的比例；大小没变、比例变了（拖到另一块屏幕）也重新调，都没变不发', async () => {
-    const screen = { dpr: 1 };
-    const t = setup(scripted(() => 'ok', { width: 1280, height: 720 }), screen);
-    const id = t.open();
-    t.start(id, { width: 1280, height: 720 });
-    await flush(10);
-    const ctl = t.manager.rdp(id)!;
-    const rec = t.calls[0]!;
-    expect(rec.opts.scale).toBe(100);
+  it('固定分辨率：按设置的大小，缩放照用', async () => {
+    const { rec } = await open({ size: 'fixed', width: 1920, height: 1080, scale: 125 }, { width: 1920, height: 1080 });
+    expect(rec.opts).toMatchObject({ width: 1920, height: 1080, scale: 125 });
+  });
 
-    // 大小、比例都没变：不发
-    ctl.resize(1280, 720);
+  it('改缩放：马上生效、不重新连接，记进连接记录，别的设置不动', async () => {
+    const { t, id, ctl, rec } = await open({ domain: 'CORP' });
+    ctl.setScale(150);
+    expect(t.info(id).rdp).toMatchObject({ scale: 150, quality: 'smooth' });
+    await flush(300);
+    expect(rec.resized).toEqual([[2560, 1600, 150]]);
+    expect(saved()).toEqual({ ...DEFAULT_RDP, size: 'window', domain: 'CORP', scale: 150 });
+    ctl.setScale(150);
+    await flush(300);
+    expect(rec.resized).toHaveLength(1);
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it('按窗口大小：连接时按画面区域定分辨率，之后改窗口大小不动它；改缩放时也不动', async () => {
+    const { t, id, ctl, rec } = await open();
+    expect(t.info(id).rdp!.display).toBe('fit');
+    ctl.resize(1000, 700);
     await flush(300);
     expect(rec.resized).toEqual([]);
-
-    // 拖到 Retina 屏上：画面区域（物理像素）翻倍，比例 200
-    screen.dpr = 2;
-    ctl.resize(2560, 1440);
+    ctl.setScale(125);
     await flush(300);
-    expect(rec.resized).toEqual([[2560, 1440, 200]]);
-    rec.handlers.onResized(2560, 1440);
-
-    // 只改比例（比如系统缩放从 200% 改到 150%，视图量到的物理像素没变）：也要重新调
-    screen.dpr = 1.5;
-    ctl.resize(2560, 1440);
-    await flush(300);
-    expect(rec.resized).toEqual([
-      [2560, 1440, 200],
-      [2560, 1440, 150],
-    ]);
-    ctl.resize(2560, 1440);
-    await flush(300);
-    expect(rec.resized).toHaveLength(2);
+    expect(rec.resized).toEqual([[2560, 1600, 125]]);
   });
 
-  it('重连时按重连那一刻的比例连', async () => {
-    const screen = { dpr: 1 };
-    const t = setup(scripted(() => 'ok'), screen);
+  it('切换画质：不动分辨率，自动重新连一次，不再问密码', async () => {
+    const { t, id, ctl, rec } = await open();
+    ctl.setQuality('quality');
+    expect(t.info(id).status).toBe('connecting');
+    await flush(300);
+    expect(rec.closed).toBe(1);
+    expect(t.calls).toHaveLength(2);
+    expect(t.calls[1]!.opts).toMatchObject({ password: 'pw', video: false, width: 2560, height: 1600 });
+    expect(rec.resized).toEqual([]);
+    expect(t.info(id)).toMatchObject({ status: 'connected', error: null });
+  });
+
+  it('没连着时改画质：只记下，下次连接用', async () => {
+    const { t, id, ctl } = await open();
+    t.manager.disconnect(id);
+    await flush(10);
+    ctl.setQuality('quality');
+    await flush(300);
+    expect(t.calls).toHaveLength(1);
+    expect(t.info(id).status).toBe('closed');
+    t.manager.reconnect(id);
+    await flush(300);
+    expect(t.calls[1]!.opts.video).toBe(false);
+  });
+
+  it('临时连接：这次会话里有效，不碰连接清单', async () => {
+    const t = setup(scripted(() => 'ok'));
     const id = t.open();
     t.start(id);
     await flush(10);
-    expect(t.calls[0]!.opts.scale).toBe(100);
-    screen.dpr = 2;
-    t.calls[0]!.handlers.onExit({ kind: 'network', message: null });
-    await until(() => t.calls.length === 2, 1100);
-    expect(t.calls[1]!.opts.scale).toBe(200);
+    t.manager.rdp(id)!.setScale(175);
+    await flush(300);
+    expect(t.calls[0]!.resized).toEqual([[1280, 720, 175]]);
+    expect(hostsStore.get().servers).toEqual([]);
+  });
+});
+
+describe('分辨率（工具栏「画面」菜单）', () => {
+  const saved = () => hostsStore.get().servers[0]!.rdp!;
+  /** 连上记录里的 srv：画面区域 2560 × 1600，服务器按要的分辨率给 */
+  async function open(rdp: Partial<typeof DEFAULT_RDP> = {}) {
+    hostsStore.set({ version: 1, folders: [], servers: [rdpRecord('srv', rdp)] });
+    const t = setup(scripted((o) => (o.width > 0 ? 'ok' : new Error('x')), { width: 2560, height: 1600 }));
+    const id = t.open({ serverId: 'srv' });
+    t.start(id, { width: 2560, height: 1600 });
+    await flush(10);
+    expect(t.info(id).status).toBe('connected');
+    return { t, id, ctl: t.manager.rdp(id)!, rec: t.calls[0]! };
+  }
+
+  it('新建的连接默认固定 1920 × 1080：不管窗口多大', async () => {
+    const t = setup(scripted(() => 'ok'));
+    const id = t.open();
+    expect(t.info(id).rdp!.resolution).toEqual({ size: 'fixed', width: 1920, height: 1080 });
+    t.start(id, { width: 2560, height: 1600 });
+    await flush(10);
+    expect(t.calls[0]!.opts).toMatchObject({ width: 1920, height: 1080 });
+  });
+
+  it('连着时选「固定」：马上改分辨率、不重连，记进连接设置（别的设置不动）；再选同样的不重复请求', async () => {
+    const { t, id, ctl, rec } = await open({ size: 'window', domain: 'CORP' });
+    ctl.setResolution('fixed', { width: 1600, height: 900 });
+    expect(rec.resized).toEqual([[1600, 900, 100]]);
+    expect(t.info(id).rdp!.resolution).toEqual({ size: 'fixed', width: 1600, height: 900 });
+    expect(saved()).toEqual({ ...DEFAULT_RDP, domain: 'CORP', size: 'fixed', width: 1600, height: 900 });
+    rec.handlers.onResized(1600, 900);
+    ctl.setResolution('fixed', { width: 1600, height: 900 });
+    // 改窗口大小不动固定的分辨率
+    ctl.resize(1000, 700);
+    await flush(300);
+    expect(rec.resized).toHaveLength(1);
+    expect(t.calls).toHaveLength(1);
+    // 单击「固定」本身（不带尺寸）用设置里的宽高
+    ctl.setResolution('follow');
+    expect(rec.resized.at(-1)).toEqual([1000, 700, 100]);
+    rec.handlers.onResized(1000, 700);
+    ctl.setResolution('fixed');
+    expect(rec.resized.at(-1)).toEqual([1600, 900, 100]);
+  });
+
+  it('服务器不支持改分辨率：保持现状，不报错，也不反复请求', async () => {
+    const { t, id, ctl, rec } = await open({ size: 'window' });
+    ctl.setResolution('fixed', { width: 1280, height: 720 });
+    expect(rec.resized).toEqual([[1280, 720, 100]]);
+    // 服务器没照办（没有 onResized）：缩放变了才再要一次
+    ctl.setScale(125);
+    await flush(300);
+    expect(rec.resized).toEqual([
+      [1280, 720, 100],
+      [1280, 720, 125],
+    ]);
+    expect(t.info(id)).toMatchObject({ status: 'connected', error: null });
+    expect(t.info(id).rdp).toMatchObject({ width: 2560, height: 1600 });
+  });
+
+  it('选「按窗口大小」：按现在的画面区域定一次并存下宽高，之后改窗口大小不动；下次连接仍按那时的窗口', async () => {
+    const { t, id, ctl, rec } = await open();
+    ctl.resize(1001, 700);
+    await flush(300);
+    expect(rec.resized).toEqual([]);
+    ctl.setResolution('window');
+    expect(rec.resized).toEqual([[1000, 700, 100]]);
+    expect(saved()).toMatchObject({ size: 'window', width: 1000, height: 700 });
+    expect(t.info(id).rdp!.resolution).toEqual({ size: 'window', width: 1000, height: 700 });
+    rec.handlers.onResized(1000, 700);
+    ctl.resize(800, 600);
+    await flush(300);
+    expect(rec.resized).toHaveLength(1);
+    // 再选一次：按现在的窗口重新定
+    ctl.setResolution('window');
+    expect(rec.resized.at(-1)).toEqual([800, 600, 100]);
+    // 手动重连：按连接这一刻的画面区域
+    t.manager.disconnect(id);
+    await flush(10);
+    ctl.resize(1200, 800);
+    t.manager.reconnect(id);
+    await flush(10);
+    expect(t.calls[1]!.opts).toMatchObject({ width: 1200, height: 800 });
+  });
+
+  it('选「跟随窗口大小」：马上按画面区域改，之后窗口停止变化 250 毫秒后才改、只发最后一次；没变不发', async () => {
+    const { ctl, rec } = await open({ size: 'fixed', width: 1920, height: 1080 });
+    ctl.resize(1400, 900);
+    await flush(300);
+    expect(rec.resized).toEqual([]);
+    ctl.setResolution('follow');
+    expect(rec.resized).toEqual([[1400, 900, 100]]);
+    expect(saved()).toMatchObject({ size: 'follow', width: 1920, height: 1080 });
+    rec.handlers.onResized(1400, 900);
+    ctl.resize(1000, 700);
+    ctl.resize(1201, 801);
+    await flush(249);
+    expect(rec.resized).toHaveLength(1);
+    await flush(1);
+    expect(rec.resized.at(-1)).toEqual([1200, 801, 100]);
+    rec.handlers.onResized(1200, 801);
+    ctl.resize(1200, 801);
+    await flush(300);
+    expect(rec.resized).toHaveLength(2);
+    // 再选一次不重复请求
+    ctl.setResolution('follow');
+    expect(rec.resized).toHaveLength(2);
+  });
+
+  it('跟随窗口大小：切回这个标签时（再调 start）按新的画面区域改，不重新连接；连接时按画面区域', async () => {
+    const { t, ctl, rec } = await open({ size: 'follow' });
+    expect(rec.opts).toMatchObject({ width: 2560, height: 1600 });
+    ctl.start({ width: 900, height: 600 });
+    await flush(300);
+    expect(rec.resized).toEqual([[900, 600, 100]]);
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it('没连着时选：只记下，不请求；下次连接按新的', async () => {
+    const { t, id, ctl, rec } = await open({ size: 'window' });
+    t.manager.disconnect(id);
+    await flush(10);
+    ctl.setResolution('fixed', { width: 1280, height: 800 });
+    expect(rec.resized).toEqual([]);
+    expect(t.calls).toHaveLength(1);
+    expect(t.info(id).status).toBe('closed');
+    t.manager.reconnect(id);
+    await flush(10);
+    expect(t.calls[1]!.opts).toMatchObject({ width: 1280, height: 800 });
+  });
+
+  it('正在连接时选：连上后按新选的改', async () => {
+    hostsStore.set({ version: 1, folders: [], servers: [rdpRecord('srv', { size: 'window' })] });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const inner = scripted(() => 'ok', { width: 2560, height: 1600 });
+    const t = setup({ connect: async (o, h) => (await gate, inner.connect(o, h)) });
+    const id = t.open({ serverId: 'srv' });
+    const ctl = t.manager.rdp(id)!;
+    t.start(id, { width: 2560, height: 1600 });
+    await flush(10);
+    ctl.setResolution('fixed', { width: 1600, height: 900 });
+    release();
+    await flush(300);
+    expect(t.calls[0]!.opts).toMatchObject({ width: 2560, height: 1600 });
+    expect(t.calls[0]!.resized).toEqual([[1600, 900, 100]]);
+  });
+
+  it('临时连接：这次会话里有效，重连也照用，不碰连接清单', async () => {
+    const t = setup(scripted(() => 'ok'));
+    const id = t.open();
+    t.start(id, { width: 1000, height: 700 });
+    await flush(10);
+    const ctl = t.manager.rdp(id)!;
+    ctl.setResolution('follow');
+    expect(t.calls[0]!.resized).toEqual([[1000, 700, 100]]);
+    expect(t.info(id).rdp!.resolution.size).toBe('follow');
+    t.manager.disconnect(id);
+    await flush(10);
+    t.manager.reconnect(id);
+    await flush(10);
+    expect(t.calls[1]!.opts).toMatchObject({ width: 1000, height: 700 });
+    expect(hostsStore.get().servers).toEqual([]);
+  });
+
+  it('连接管理器里改了分辨率：下次连接按新的，菜单跟着显示', async () => {
+    const { t, id } = await open({ size: 'window' });
+    t.manager.disconnect(id);
+    await flush(10);
+    hostsStore.set((d) => ({
+      ...d,
+      servers: d.servers.map((x) => ({ ...x, rdp: { ...x.rdp!, size: 'fixed', width: 1366, height: 768 } })),
+    }));
+    t.manager.reconnect(id);
+    await flush(10);
+    expect(t.calls[1]!.opts).toMatchObject({ width: 1366, height: 768 });
+    expect(t.info(id).rdp!.resolution).toEqual({ size: 'fixed', width: 1366, height: 768 });
+  });
+
+  it('migrateRdpTab：以前的显示方式「跟随窗口大小」换成分辨率跟随 + 缩放以适应窗口；别的原样，没有 resolution 的按设置补', () => {
+    const tab = { ...initialRdpState(DEFAULT_RDP), display: 'follow' } as unknown as RdpTabState;
+    const { resolution: _r, ...noRes } = tab;
+    expect(migrateRdpTab(noRes as RdpTabState, { ...DEFAULT_RDP, width: 1280, height: 800 })).toEqual({
+      tab: { ...tab, display: 'fit', resolution: { size: 'follow', width: 1280, height: 800 } },
+      follow: true,
+    });
+    expect(migrateRdpTab(noRes as RdpTabState, { ...DEFAULT_RDP, size: 'follow' }).follow).toBe(false);
+    const now = { ...initialRdpState(DEFAULT_RDP), display: 'original' as const };
+    expect(migrateRdpTab(now, { ...DEFAULT_RDP, size: 'window' })).toEqual({ tab: now, follow: false });
+  });
+});
+
+describe('性能信息', () => {
+  it('两次累计数之间的速率；时间没走、累计数变小时算不出来', () => {
+    const at = (ms: number, frames: number, bytes: number, videoFrames = 0) => ({ at: ms, frames, bytes, videoFrames, latencyMs: 32.4 });
+    expect(rdpRates(at(0, 10, 1000), at(2000, 70, 5000, 3))).toEqual({ fps: 30, down: 2000, latencyMs: 32.4, video: true });
+    expect(rdpRates(at(0, 10, 0), at(0, 20, 0))).toBeNull();
+    expect(rdpRates(at(0, 10, 0), at(1000, 5, 0))).toBeNull();
+    expect(rdpRatesText({ fps: 28, down: 3.2 * 1024 * 1024, latencyMs: 32.4, video: false })).toBe('28 帧/秒 · ↓ 3.2 MB/s · 延迟 32 ms');
+    expect(rdpRatesText({ fps: 0, down: 0, latencyMs: null, video: false })).toBe('0 帧/秒 · ↓ 0 B/s');
+  });
+
+  it('连着、视图挂着时每秒取一次；摘下视图、断开后停掉并清空', async () => {
+    let n = 0;
+    const inner = scripted(() => 'ok');
+    const t = setup({
+      connect: async (opts, handlers) =>
+        Object.assign(await inner.connect(opts, handlers), {
+          stats: async () => ({ bytes: ++n * 1000, frames: n * 25, videoFrames: 0, latencyMs: null }),
+        }),
+    });
+    const id = t.open();
+    t.start(id);
+    await flush(10);
+    const ctl = t.manager.rdp(id)!;
+    await flush(3000);
+    expect(n).toBe(0);
+    ctl.setView(recordingView().view);
+    await flush(1000);
+    expect(ctl.rates.get()).toEqual({ fps: 25, down: 1000, latencyMs: null, video: false });
+    ctl.setView(null);
+    expect(ctl.rates.get()).toBeNull();
+    const taken = n;
+    await flush(3000);
+    expect(n).toBe(taken);
+    ctl.setView(recordingView().view);
+    await flush(1000);
+    expect(ctl.rates.get()).not.toBeNull();
+    t.manager.disconnect(id);
+    expect(ctl.rates.get()).toBeNull();
   });
 });
 
@@ -952,6 +1291,30 @@ describe('键盘', () => {
     ctl.setView(null);
     ctl.releaseAll();
     expect(rec.input).toEqual([[{ t: 'releaseAll' }], [{ t: 'releaseAll' }]]);
+  });
+
+  it('暂停输入（高性能模式安装时在远程桌面里输入命令）：先松开按着的键，之后键盘、鼠标、打字都不发；应用快捷键照常；恢复后照常', async () => {
+    const { ctl, rec } = await connected();
+    ctl.key(ev('ShiftLeft', 'Shift', 'keydown', { shift: true }));
+    rec.input.length = 0;
+    ctl.pauseInput(true);
+    expect(ctl.inputPaused.get()).toBe(true);
+    expect(rec.input).toEqual([[{ t: 'releaseAll' }]]);
+    rec.input.length = 0;
+    // 吞掉：返回 true（视图拦下默认动作），但不发
+    expect(ctl.key(ev('KeyA', 'a', 'keydown'))).toBe(true);
+    expect(ctl.key(ev('KeyW', 'w', 'keydown', { meta: true }))).toBe(false);
+    ctl.input([{ t: 'move', x: 10, y: 10 }]);
+    ctl.sendCtrlAltDel();
+    expect(ctl.typeText('abc')).toBeNull();
+    expect(rec.input).toEqual([]);
+    expect(rec.typed).toEqual([]);
+    ctl.pauseInput(false);
+    expect(ctl.inputPaused.get()).toBe(false);
+    ctl.input([{ t: 'move', x: 20, y: 20 }]);
+    ctl.typeText('ok');
+    expect(rec.input).toEqual([[{ t: 'move', x: 20, y: 20 }]]);
+    expect(rec.typed).toEqual(['ok']);
   });
 
   it('Ctrl+Alt+Del 发一整组按下松开', async () => {

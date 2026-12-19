@@ -85,7 +85,7 @@ function describeInput(e: RdpInputEvent): string {
   return e.t;
 }
 
-function movable(screen = { dpr: 1 }) {
+function movable() {
   const links: Link[] = [];
   const connects: RdpConnectOptions[] = [];
   const adopts: { ref: string; facts: RdpFacts }[] = [];
@@ -164,7 +164,6 @@ function movable(screen = { dpr: 1 }) {
     new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, {
       connectStatus: new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS),
       mac: true,
-      devicePixelRatio: () => screen.dpr,
     });
   const open = (m: SessionManager, o: Partial<OpenSessionOptions> & { password?: string } = {}) => {
     const { password = 'pw', ...rest } = o;
@@ -289,11 +288,13 @@ describe('远程桌面移到别的窗口', () => {
     expect(link.closed).toBe(false);
   });
 
-  it('adopt_resizes_when_view_size_differs：跟随窗口大小时画面区域和原来的分辨率不同就照常改；相同、或不是跟随窗口时不改', async () => {
+  it('adopt_resizes_when_view_size_differs：分辨率跟随窗口大小时画面区域和原来的分辨率不同就照常改；相同、或不跟随时不改', async () => {
     const t = movable();
     const a = t.window();
     const b = t.window();
     const id = await t.connected(a);
+    a.rdp(id)!.setResolution('follow');
+    expect(t.links[0]!.resized).toEqual([]);
     const link = t.links[0]!;
     const { id: nid } = await t.move(a, id, b);
     b.rdp(nid)!.start({ width: 1001, height: 700 });
@@ -302,19 +303,37 @@ describe('远程桌面移到别的窗口', () => {
     await flush(1);
     expect(link.resized).toEqual([[1000, 700, 100]]);
 
-    // 缩放以适应窗口：不改
+    // 固定分辨率（临时连接的默认）：不改
     const id2 = await t.connected(a);
     const link2 = t.links[1]!;
-    a.rdp(id2)!.setDisplay('fit');
     const { id: nid2 } = await t.move(a, id2, b);
-    expect(t.info(b, nid2).rdp!.display).toBe('fit');
+    expect(t.info(b, nid2).rdp).toMatchObject({ display: 'fit', resolution: { size: 'fixed', width: 1920, height: 1080 } });
     b.rdp(nid2)!.start({ width: 1000, height: 700 });
     await flush(1000);
     expect(link2.resized).toEqual([]);
-    // 切回跟随窗口时照常改
-    b.rdp(nid2)!.setDisplay('follow');
-    await flush(300);
+    // 改成跟随窗口大小时马上按画面区域改
+    b.rdp(nid2)!.setResolution('follow');
     expect(link2.resized).toEqual([[1000, 700, 100]]);
+  });
+
+  it('以前的包：显示方式是「跟随窗口大小」、没有 resolution 时，换成分辨率跟随窗口大小、显示方式缩放以适应窗口，并写回连接设置', async () => {
+    const t = movable();
+    const a = t.window();
+    const b = t.window();
+    hostsStore.set({ version: 1, folders: [], servers: [] });
+    const id = await t.connected(a);
+    const link = t.links[0]!;
+    const pack = (await a.exportSession(id)) as RdpPack;
+    const { resolution: _drop, ...oldTab } = pack.rdp.tab;
+    const old = { ...pack, rdp: { ...pack.rdp, tab: { ...oldTab, display: 'follow' } } };
+    const decoded = decodePack(encodePack(old as unknown as RdpPack));
+    expect(decoded).not.toBeNull();
+    const nid = await b.importSession(decoded!, null);
+    expect(t.info(b, nid).rdp).toMatchObject({ display: 'fit', resolution: { size: 'follow' } });
+    expect(b.rdp(nid)!.rdpSettings.size).toBe('follow');
+    b.rdp(nid)!.start({ width: 1001, height: 700 });
+    await flush(300);
+    expect(link.resized).toEqual([[1000, 700, 100]]);
   });
 
   it('adopt_does_not_push_existing_clipboard：接上那一刻本机剪贴板里的内容不推过去，之后新复制的才推', async () => {
@@ -628,6 +647,8 @@ describe('远程桌面移到别的窗口', () => {
       [],
       { ...good, facts: { ...(good.facts as object), width: 'x' } },
       { ...good, tab: { ...(good.tab as object), display: 'stretch' } },
+      { ...good, tab: { ...(good.tab as object), resolution: { size: 'huge', width: 1920, height: 1080 } } },
+      { ...good, tab: { ...(good.tab as object), resolution: { size: 'fixed', width: 0, height: 1080 } } },
       { ...good, pointer: { kind: 'bitmap', w: 1, h: 1, hotX: 0, hotY: 0, rgba: 'x' } },
       { ...good, pointer: { kind: 'arrow' } },
       { ...good, trustOnce: 1 },
@@ -686,7 +707,6 @@ describe('远程桌面移到别的窗口', () => {
       new SessionManager(backend, { theme: {}, fontSize: 12, fontFamily: 'monospace', isLight: false }, {
         connectStatus: new Store<ConnectStatusData>(EMPTY_CONNECT_STATUS),
         mac: true,
-        devicePixelRatio: () => 1,
       });
     const a = win();
     const b = win();

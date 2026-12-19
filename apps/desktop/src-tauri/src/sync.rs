@@ -220,7 +220,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 }
 
 /// 本机默认名称，如“MacBook Pro”：Mac 用「系统设置 › 通用 › 关于本机」里的名称，其他平台用计算机名
-fn device_name() -> String {
+pub(crate) fn device_name() -> String {
     #[cfg(target_os = "macos")]
     if let Some(name) = command_output("/usr/sbin/scutil", &["--get", "ComputerName"]) {
         return name;

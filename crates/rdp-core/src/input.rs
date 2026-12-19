@@ -12,6 +12,21 @@ use crate::keymap;
 /// 「以键盘方式输入剪贴板文字」一次最多输入这么多个字符
 pub const TYPE_TEXT_MAX: usize = 1000;
 
+/// 一批最多输入这么多个字符（每个字符两个按键事件），批与批之间由宿主停一下，见 [`type_batches`]
+pub const TYPE_BATCH: usize = 10;
+
+/// 把要输入的文字切成几批，宿主隔一会儿发一批。Windows 的键盘缓冲区只放得下 100 个按键事件，一口气发得更多时，
+/// 后面的会盖掉前面的（2026-12-18 真机：第 7～32 个字符变成了第 57～82 个）。内核没有时钟，停顿由宿主做。
+/// 过长、为空的原样放在一批里，由 [`Input::type_text`] 报错；`\r\n` 不会切开
+pub fn type_batches(text: &str) -> Vec<String> {
+    if text.chars().count() > TYPE_TEXT_MAX || text.chars().all(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+        return vec![text.to_owned()];
+    }
+    // 先去掉会被丢掉的控制字符，免得有一批全是它们，被当成空文字报错
+    let kept: Vec<char> = text.replace("\r\n", "\n").chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t')).collect();
+    kept.chunks(TYPE_BATCH).map(|c| c.iter().collect()).collect()
+}
+
 /// 界面发来的一个输入事件，JSON 形如 `{"t":"key","code":"KeyA","down":true}`、`{"t":"releaseAll"}`。
 /// 坐标是远程画面上的像素，界面负责取整、限在画面范围内
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +308,26 @@ mod tests {
             [mouse(PointerFlags::VERTICAL_WHEEL, 255, 3, 4)]
         );
         assert_eq!(input.apply(&[InputEvent::Wheel { dx: 0, dy: 0, x: 3, y: 4 }]), []);
+    }
+
+    /// 一批不超过 Windows 键盘缓冲区的一小半；拼回去一个字不少；该报错的原样交出去
+    #[test]
+    fn type_batches_fit_the_keyboard_buffer() {
+        let text = r"powershell -NoProfile -ExecutionPolicy Bypass -File \\tsclient\EverShell\check.ps1";
+        let batches = type_batches(text);
+        assert_eq!(batches.concat(), text);
+        let mut input = Input::new();
+        for b in &batches {
+            assert!(input.type_text(b).unwrap().len() <= 2 * TYPE_BATCH);
+        }
+        assert_eq!(type_batches("a\r\nb"), ["a\nb"]);
+        assert_eq!(type_batches(&"\u{1b}".repeat(30)), ["\u{1b}".repeat(30)]);
+        assert_eq!(type_batches(&format!("{}ab", "\u{1b}".repeat(30))), ["ab"]);
+        assert_eq!(type_batches(""), [""]);
+        let long = "a".repeat(TYPE_TEXT_MAX + 1);
+        assert_eq!(type_batches(&long).concat(), long);
+        assert_eq!(type_batches(&long).len(), 1);
+        assert_eq!(type_batches(&"a".repeat(TYPE_TEXT_MAX)).len(), TYPE_TEXT_MAX / TYPE_BATCH);
     }
 
     #[test]

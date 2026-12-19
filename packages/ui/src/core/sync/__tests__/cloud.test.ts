@@ -59,6 +59,7 @@ describe('比较规则', () => {
     const names = { server: (id: string) => (id === 'srv_1' ? 'web-01' : null), key: (id: string) => (id === 'key_1' ? 'deploy' : null) };
     expect(secretLabel('srv_1.password', names)).toBe('「web-01」的登录密码');
     expect(secretLabel('key_1.privateKey', names)).toBe('「deploy」的私钥内容');
+    expect(secretLabel('srv_1.stream', names)).toBe('「web-01」的高性能模式凭据');
     expect(secretLabel('key_1.passphrase', names)).toBe('「deploy」的私钥密码');
     expect(secretLabel('srv_gone.password', names)).toBe('「srv_gone」的登录密码');
     expect(secretLabel('other', names)).toBe('other');

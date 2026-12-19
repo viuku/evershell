@@ -22,8 +22,8 @@ export interface CanvasLayout {
   pixelated: boolean;
 }
 
-/** 跟随窗口大小时，远程画面比区域小这么多物理像素以内算正好（控制器把宽取成偶数、去掉小数） */
-const FOLLOW_SLACK = 2;
+/** 远程画面比区域小这么多物理像素以内算正好（分辨率按窗口大小定时，控制器把宽取成偶数、去掉小数） */
+const EXACT_SLACK = 2;
 
 function validRatio(dpr: number): number {
   return Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
@@ -37,8 +37,8 @@ function snap(v: number, dpr: number): number {
 /**
  * 画面的摆法：
  * - 原始大小：一个远程像素对一个物理像素，比区域小时居中，大时从左上角开始、可以滚动；
- * - 缩放以适应窗口：整幅按比例缩放到正好放下（放大、缩小都做），居中；
- * - 跟随窗口大小：远程分辨率本来就按区域的物理像素请求，对上了就一比一；改大小还没生效（或服务器不支持改）时按比例缩放
+ * - 缩放以适应窗口：整幅按比例缩放到正好放下（放大、缩小都做），居中。远程分辨率正好等于区域的物理像素时
+ *   （分辨率按窗口大小、跟随窗口大小）一比一，不做插值；改大小还没生效（或服务器不支持改）时照常缩放
  */
 export function canvasLayout(mode: RdpDisplayMode, remote: Size, view: Size, devicePixelRatio: number): CanvasLayout {
   const dpr = validRatio(devicePixelRatio);
@@ -50,10 +50,9 @@ export function canvasLayout(mode: RdpDisplayMode, remote: Size, view: Size, dev
   const fit = Math.min(deviceW / remote.width, deviceH / remote.height);
   let scale: number;
   if (mode === 'original') scale = 1;
-  else if (mode === 'fit') scale = fit;
   else {
     const exact =
-      remote.width <= deviceW && remote.height <= deviceH && deviceW - remote.width <= FOLLOW_SLACK && deviceH - remote.height <= FOLLOW_SLACK;
+      remote.width <= deviceW && remote.height <= deviceH && deviceW - remote.width <= EXACT_SLACK && deviceH - remote.height <= EXACT_SLACK;
     scale = exact ? 1 : fit;
   }
   const width = (remote.width * scale) / dpr;

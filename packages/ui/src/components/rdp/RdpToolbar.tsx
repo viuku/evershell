@@ -1,10 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
-import type { RdpDisplayMode } from '../../core/rdp/controller';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
+import type { RdpQuality, RdpSize } from '../../core/hosts-store';
+import type { RdpDisplayMode, RdpResolution } from '../../core/rdp/controller';
 import { saveToolbarPos, toolbarPos } from '../../core/rdp/toolbar-pos';
 import type { SessionStatus } from '../../core/session-manager';
-import { BoltIcon, CheckIcon, ChevronDownIcon, ExitFullscreenIcon, FullscreenIcon, GearIcon, KeyboardIcon, PinIcon } from '../common/Icons';
+import { BoltIcon, ChevronDownIcon, ExitFullscreenIcon, FullscreenIcon, GearIcon, KeyboardIcon, PinIcon } from '../common/Icons';
 import { Dropdown } from '../common/Menu';
-import { boltAction, DISPLAY_MODES } from './rdp-text';
+import { Segmented, type SegmentOption } from '../common/Segmented';
+import { PictureMenu } from './PictureMenu';
+import { boltAction } from './rdp-text';
 import { DRAG_THRESHOLD, dragPos, handleLeft, toolbarLeft, ToolbarReveal } from './toolbar-geometry';
 
 // 远程桌面的工具栏（设计稿方案 C）：平时藏起来，画面顶端只留一道小横条；指针在横条上停 0.3 秒、或单击横条时滑出，
@@ -21,12 +24,19 @@ interface Props {
   name: string;
   status: SessionStatus;
   display: RdpDisplayMode;
+  resolution: RdpResolution;
+  quality: RdpQuality;
+  /** Windows 的缩放（百分比） */
+  scale: number;
   /** 画面区域的宽度（CSS 像素），摆横条和工具栏用 */
   viewWidth: number;
   /** 全屏时 macOS 菜单栏的高度：工具栏在它下面滑出，两样不抢位置 */
   topInset: number;
   fullscreen: boolean;
   onDisplay(mode: RdpDisplayMode): void;
+  onResolution(size: RdpSize, fixed?: { width: number; height: number }): void;
+  onQuality(quality: RdpQuality): void;
+  onScale(scale: number): void;
   onCtrlAltDel(): void;
   onTypeText(): void;
   /** 平台不支持全屏时为 null，不显示按钮 */
@@ -38,10 +48,20 @@ interface Props {
   onEditConnection: (() => void) | null;
   /** 操作完把焦点还给画面 */
   onDone(): void;
+  /**
+   * 「标准 | 高性能」（docs/specs/high-performance-v2.md）。平台没有高性能模式时不给，不显示
+   */
+  mode?: { value: 'standard' | 'performance'; options: SegmentOption<'standard' | 'performance'>[]; onChange(mode: 'standard' | 'performance'): void };
+  /** 换掉「画面」菜单的内容（高性能模式的码率、帧率、显示方式）；close 收起菜单 */
+  picture?: (close: () => void) => ReactNode;
+  /** 高性能模式不显示「Ctrl+Alt+Del」：Windows 不让普通程序模拟这组键（所有者 2026-12-19 定） */
+  hideCtrlAltDel?: boolean;
+  /** 工具栏的名字（无障碍），默认「远程桌面工具栏」 */
+  label?: string;
 }
 
 export function RdpToolbar(props: Props) {
-  const { sessionId, serverId, name, status, display, viewWidth, topInset, fullscreen } = props;
+  const { sessionId, serverId, name, status, viewWidth, topInset, fullscreen } = props;
   const [revealed, setRevealed] = useState(false);
   const reveal = useRef<ToolbarReveal | null>(null);
   reveal.current ??= new ToolbarReveal(setRevealed);
@@ -62,7 +82,6 @@ export function RdpToolbar(props: Props) {
 
   const visible = !dragging && (pinned || revealed || focusWithin);
   const bolt = boltAction(status);
-  const current = DISPLAY_MODES.find((m) => m.mode === display) ?? DISPLAY_MODES[0]!;
 
   const togglePin = () => {
     const next = !pinned;
@@ -139,13 +158,15 @@ export function RdpToolbar(props: Props) {
       <div
         ref={barRef}
         role="toolbar"
-        aria-label="远程桌面工具栏"
+        aria-label={props.label ?? '远程桌面工具栏'}
         className={`rdp-tb__bar${visible ? ' rdp-tb__bar--on' : ''}`}
         style={{ left: toolbarLeft(pos, viewWidth, barWidth), '--rdp-top': `${topInset}px` } as CSSProperties}
         onPointerEnter={() => reveal.current?.enter()}
         onPointerLeave={() => reveal.current?.leave()}
-        // 按钮按下时不抢画面的焦点（键盘照样能用 Tab 进来）
-        onMouseDown={(e) => e.preventDefault()}
+        // 按钮按下时不抢画面的焦点（键盘照样能用 Tab 进来）。下拉框、输入框除外：拦掉按下，它们就展不开、点不进去
+        onMouseDown={(e) => {
+          if (!(e.target as Element).closest('select, input, textarea')) e.preventDefault();
+        }}
         onFocus={() => setFocusWithin(true)}
         onBlur={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocusWithin(false);
@@ -154,8 +175,22 @@ export function RdpToolbar(props: Props) {
         <span className="rdp-tb__name ellipsis" data-tip={name}>
           {name}
         </span>
+        {props.mode && (
+          <Segmented
+            ariaLabel="模式"
+            role="group"
+            size="small"
+            className="rdp-tb__mode"
+            value={props.mode.value}
+            options={props.mode.options}
+            onChange={(m) => {
+              props.mode?.onChange(m);
+              props.onDone();
+            }}
+          />
+        )}
         <Dropdown
-          ariaLabel="画面显示方式"
+          ariaLabel="画面"
           trigger={(t) => (
             <button
               ref={t.ref}
@@ -165,29 +200,48 @@ export function RdpToolbar(props: Props) {
               aria-expanded={t['aria-expanded']}
               onClick={t.onClick}
             >
-              {current.label}
+              画面
               <ChevronDownIcon size={10} />
             </button>
           )}
-          panel={(close) => (
-            <DisplayMenu
-              value={display}
-              onPick={(mode) => {
+          panel={(close) => {
+            if (props.picture) return props.picture(close);
+            // 选完就收起，焦点还给画面
+            const pick =
+              <T,>(action: (v: T) => void) =>
+              (v: T) => {
                 close();
-                props.onDisplay(mode);
+                action(v);
                 props.onDone();
-              }}
-              onClose={() => {
-                close();
-                props.onDone();
-              }}
-            />
-          )}
+              };
+            return (
+              <PictureMenu
+                quality={props.quality}
+                scale={props.scale}
+                display={props.display}
+                resolution={props.resolution}
+                onQuality={pick(props.onQuality)}
+                onScale={pick(props.onScale)}
+                onDisplay={pick(props.onDisplay)}
+                onResolution={(size, fixed) => {
+                  close();
+                  props.onResolution(size, fixed);
+                  props.onDone();
+                }}
+                onClose={() => {
+                  close();
+                  props.onDone();
+                }}
+              />
+            );
+          }}
         />
-        <button type="button" className="btn rdp-tb__btn" disabled={status !== 'connected'} onClick={run(props.onCtrlAltDel)}>
-          <KeyboardIcon size={13} />
-          Ctrl+Alt+Del
-        </button>
+        {!props.hideCtrlAltDel && (
+          <button type="button" className="btn rdp-tb__btn" disabled={status !== 'connected'} onClick={run(props.onCtrlAltDel)}>
+            <KeyboardIcon size={13} />
+            Ctrl+Alt+Del
+          </button>
+        )}
         <button
           type="button"
           className="cmdbar__tool"
@@ -248,51 +302,5 @@ export function RdpToolbar(props: Props) {
         </button>
       </div>
     </>
-  );
-}
-
-/** 「跟随窗口大小 ▾」弹出的三项，每项下面一行小字说明（设计稿）。上下键移动，Esc 关闭 */
-function DisplayMenu({ value, onPick, onClose }: { value: RdpDisplayMode; onPick(mode: RdpDisplayMode): void; onClose(): void }) {
-  const refs = useRef<(HTMLButtonElement | null)[]>([]);
-  useEffect(() => {
-    const i = DISPLAY_MODES.findIndex((m) => m.mode === value);
-    // 只在打开时把焦点放到选中的那项
-    refs.current[Math.max(0, i)]?.focus();
-  }, []);
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      onClose();
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      const nodes = refs.current.filter((b): b is HTMLButtonElement => !!b);
-      const i = nodes.indexOf(document.activeElement as HTMLButtonElement);
-      const n = nodes.length;
-      nodes[(i + (e.key === 'ArrowDown' ? 1 : -1) + n) % n]?.focus();
-    }
-  };
-  return (
-    <div role="menu" aria-label="画面显示方式" className="menu rdp-display" onKeyDown={onKeyDown}>
-      {DISPLAY_MODES.map((m, i) => (
-        <button
-          key={m.mode}
-          ref={(el) => {
-            refs.current[i] = el;
-          }}
-          type="button"
-          role="menuitemradio"
-          aria-checked={m.mode === value}
-          className="menu__item rdp-display__item"
-          onMouseEnter={(e) => e.currentTarget.focus()}
-          onClick={() => onPick(m.mode)}
-        >
-          <span className="menu__check">{m.mode === value && <CheckIcon size={11} />}</span>
-          <span className="rdp-display__text">
-            <span>{m.label}</span>
-            <span className="rdp-display__desc">{m.desc}</span>
-          </span>
-        </button>
-      ))}
-    </div>
   );
 }

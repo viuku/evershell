@@ -1,0 +1,28 @@
+# 高性能组件的安装包 `EverShellHostSetup.exe`（docs/specs/high-performance-v2.md「安装包」）：单个文件，里面压缩嵌着
+# 被控端程序和图标程序，双击（或从「运行」窗口、远程桌面的共享盘）启动时由 Windows 弹出「用户账户控制」。
+# 安装、卸载的逻辑不在这里：解出被控端程序后调它的 `install` / `uninstall`（apps/host/src/install.rs）。
+# 嵌的数据由 `scripts/win-build.sh host-package` 准备（环境变量 EVERSHELL_SETUP_PAYLOAD）；没有时编出来的是空壳
+# （Mac 上照常 cargo check），运行时报「安装包不完整」。
+[package]
+name = "evershell-host-setup"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "EverShellHostSetup"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+sha2 = { version = "0.11", default-features = false }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_Compression",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }

@@ -59,7 +59,18 @@ const data: HostsData = {
       port: 3389,
       proto: 'rdp',
       user: 'Administrator',
-      rdp: { domain: 'CORP', size: 'fixed', width: 2560, height: 1440, clipboard: false, audio: 'off', cmdAsCtrl: false },
+      rdp: {
+        domain: 'CORP',
+        size: 'fixed',
+        width: 2560,
+        height: 1440,
+        clipboard: false,
+        audio: 'off',
+        cmdAsCtrl: false,
+        scale: 150,
+        quality: 'quality',
+        stream: { auto: true, bitrate: 'custom', bitrateMbps: 100, fps: 'custom', customFps: 100, lockOnDisconnect: true, resolution: 'display', width: 2560, height: 1440, scale: 150 },
+      },
     }),
     server('s5', { name: 'gone', host: '203.0.113.99', deletedAt: T }),
   ],
@@ -206,6 +217,18 @@ describe('remote desktop connections', () => {
     expect(file.servers[0]!.rdp).toEqual(DEFAULT_RDP);
     const out = importInto({ version: 1, folders: [], servers: [] }, { ...file, servers: [{ ...file.servers[0], rdp: undefined }] });
     expect(out.data.servers[0]).toMatchObject({ proto: 'rdp', rdp: DEFAULT_RDP });
+  });
+
+  it('an export written before 2026-12-19 still imports; the retired stream setting (access) is dropped', () => {
+    const file = buildExport(data, ['s4'], new Date(T));
+    const box = data.servers.find((s) => s.id === 's4')!;
+    const oldFile = JSON.parse(JSON.stringify(file)) as typeof file;
+    // 旧版导出的文件：高性能设置里带着旧做法的「允许访问」
+    (oldFile.servers[0]!.rdp!.stream as unknown as Record<string, unknown>).access = 'any';
+    const out = importInto({ version: 1, folders: [], servers: [] }, JSON.parse(JSON.stringify(oldFile)));
+    const copy = out.data.servers[0]!;
+    expect(copy.rdp).toEqual(box.rdp);
+    expect(copy.rdp!.stream).not.toHaveProperty('access');
   });
 
   it('overwriting an existing connection takes the imported rdp settings', () => {

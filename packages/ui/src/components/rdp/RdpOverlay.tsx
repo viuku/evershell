@@ -32,11 +32,12 @@ export function RdpOverlay({ session, onReconnect, onCancelRetry, onRetryNow }: 
   const now = useNow(!!session.rdp?.reconnect && session.status === 'connecting');
   const o = rdpOverlay(session, now);
   if (o.kind === 'none') return null;
-  // 后面是变灰的画面时放在卡片里，免得看不清；还没出过画面时直接写在底色上（设计稿「连接中」「断开」）
+  // 后面是变灰的画面时放在卡片里，免得看不清；还没出过画面时直接写在底色上（设计稿「连接中」「断开」）。
+  // 底色固定是黑的（styles/rdp.css），所以写在底色上的这种提示固定用深色配色，浅色界面里也看得清
   const card = o.kind === 'reconnect' || rdpDimmed(session);
   return (
     <div className="rdp-overlay">
-      <div className={`rdp-overlay__card${card ? '' : ' rdp-overlay__card--bare'}`} role="status" aria-live="polite">
+      <div className={`rdp-overlay__card${card ? '' : ' rdp-overlay__card--bare ap-dark'}`} role="status" aria-live="polite">
         {o.kind === 'connecting' && (
           <>
             <div className="rdp-overlay__title">

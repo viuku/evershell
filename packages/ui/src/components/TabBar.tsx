@@ -195,6 +195,7 @@ export function TabBar(props: Props) {
       inPair && on && 'tab--focus',
       !s && 'tab--newtab',
       t.info && 'tab--info',
+      s && !t.info && s.kind === 'rdp' && 'tab--rdp',
       group && 'tab--grouped',
       rows.rowStarts.has(t.id) && 'tab--row-start',
       menuState && menu?.id === t.id && 'tab--menu',

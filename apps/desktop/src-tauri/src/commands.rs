@@ -77,6 +77,42 @@ pub struct ConnectReply {
     legacy: Vec<ssh_core::LegacyAlgorithm>,
 }
 
+impl ConnectOpts {
+    /// 换成会话层的连接参数。密码、私钥从这里移进 Auth，不再复制；Auth 被丢弃时清零。
+    /// `on_question` 为 None 时服务器要人回答的提问会报错（高性能模式经 SSH 安装时就这样）
+    pub(crate) fn into_params(self, on_question: Option<session::OnQuestion>) -> Result<ConnectParams, ConnectError> {
+        let charset = match self.encoding.as_deref() {
+            None => Charset::Utf8,
+            Some(label) => Charset::from_label(label).ok_or_else(|| ConnectError::Message {
+                message: format!("不支持的字符编码：{}", ssh_core::untrusted(label, 40)),
+            })?,
+        };
+        Ok(ConnectParams {
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            auth: match self.auth {
+                AuthOpts::Password { password } => Auth::Password(password),
+                AuthOpts::Key { private_key, passphrase, password } => Auth::PrivateKey {
+                    pem: private_key,
+                    passphrase,
+                    password,
+                },
+            },
+            cols: self.cols,
+            rows: self.rows,
+            known_hosts: self.known_hosts,
+            options: SessionOptions {
+                keepalive_secs: self.keep_alive_secs,
+                term: self.term_type,
+                charset,
+                on_question,
+                legacy_algorithms: self.legacy_algorithms,
+            },
+        })
+    }
+}
+
 /// 连接失败。指纹问题、服务器只支持旧算法单独给出结构化信息，界面据此弹确认框或警告（tauri-backend.ts 的 connectError）
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -113,12 +149,6 @@ pub async fn ssh_connect(
     connect_id: Option<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<ConnectReply, ConnectError> {
-    let charset = match opts.encoding.as_deref() {
-        None => Charset::Utf8,
-        Some(label) => Charset::from_label(label).ok_or_else(|| ConnectError::Message {
-            message: format!("不支持的字符编码：{}", ssh_core::untrusted(label, 40)),
-        })?,
-    };
     let questions = on_event.clone();
     let on_question = move |id: u64, request: KbdRequest| {
         let body = serde_json::json!({ "kbd": { "id": id, "request": request } }).to_string();
@@ -126,30 +156,7 @@ pub async fn ssh_connect(
             log::debug!("前端已不在，丢弃提问: {e}");
         }
     };
-    // 密码、私钥从这里移进 Auth，不再复制；Auth 被丢弃时清零
-    let params = ConnectParams {
-        host: opts.host,
-        port: opts.port,
-        user: opts.user,
-        auth: match opts.auth {
-            AuthOpts::Password { password } => Auth::Password(password),
-            AuthOpts::Key { private_key, passphrase, password } => Auth::PrivateKey {
-                pem: private_key,
-                passphrase,
-                password,
-            },
-        },
-        cols: opts.cols,
-        rows: opts.rows,
-        known_hosts: opts.known_hosts,
-        options: SessionOptions {
-            keepalive_secs: opts.keep_alive_secs,
-            term: opts.term_type,
-            charset,
-            on_question: Some(Box::new(on_question)),
-            legacy_algorithms: opts.legacy_algorithms,
-        },
-    };
+    let params = opts.into_params(Some(Box::new(on_question)))?;
     // 输出走原始字节，前端拿到 ArrayBuffer；退出事件是一条小 JSON。同一条 Channel（经同一个出口）保证顺序
     let outlet = outlet::ssh_outlet(window.label(), outlet::channel_sink(on_event));
     let connected = state

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/desktop/src-tauri"]
+members = ["crates/*", "apps/desktop/src-tauri", "apps/host", "apps/host-setup"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -48,3 +48,13 @@ inherits = "release"
 opt-level = "s"
 lto = true
 codegen-units = 1
+
+# Windows 被控端 evershell-host.exe 的发行构建（照 airhand v0.5.1 客户端的 release 设置）：体积小、快。
+# `cargo build --profile host-release -p evershell-host`。不改通用的 release，桌面端不受影响
+[profile.host-release]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

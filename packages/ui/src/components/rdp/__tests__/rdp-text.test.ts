@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RdpTabState } from '../../../core/rdp/controller';
+import { parseRdpSizeKey, RDP_SIZE_CHOICES, rdpSizeKey, rdpSizeLabel, STREAM_RESOLUTION_LABELS } from '../../../core/connection-form';
 import { RECONNECT_WAITING_TEXT } from '../../../core/rdp/reconnect';
 import type { SessionInfo } from '../../../core/session-manager';
 import { boltAction, DISPLAY_MODES, rdpDimmed, rdpFooter, rdpOverlay, rdpSecurityLine, rdpWhere } from '../rdp-text';
@@ -15,7 +16,10 @@ function rdpState(patch: Partial<RdpTabState> = {}): RdpTabState {
     nla: false,
     reconnect: null,
     clipboardShared: false,
-    display: 'follow',
+    display: 'fit',
+    scale: 100,
+    quality: 'smooth',
+    resolution: { size: 'follow', width: 1920, height: 1080 },
     ...patch,
   };
 }
@@ -143,7 +147,24 @@ describe('锁和工具栏的文字', () => {
     expect(boltAction('error')).toEqual({ label: '重新连接', action: 'reconnect' });
   });
 
-  it('显示方式三项，顺序同设计稿', () => {
-    expect(DISPLAY_MODES.map((m) => m.label)).toEqual(['跟随窗口大小', '缩放以适应窗口', '原始大小']);
+  it('显示方式只剩两项（跟随窗口大小挪到了分辨率里），默认的缩放以适应窗口在最前', () => {
+    expect(DISPLAY_MODES.map((m) => m.label)).toEqual(['缩放以适应窗口', '原始大小']);
+  });
+
+  it('分辨率三项：菜单和连接设置用同样的名字，菜单里的说明对上设计稿', () => {
+    expect(RDP_SIZE_CHOICES.map((c) => [c.size, c.label])).toEqual([
+      ['fixed', '固定'],
+      ['window', '按窗口大小'],
+      ['follow', '跟随窗口大小'],
+    ]);
+    expect(RDP_SIZE_CHOICES.map((c) => c.menuDesc)).toEqual([null, '按当前窗口大小设置一次，之后保持不变', '调整窗口大小时，分辨率随之更改']);
+    expect(STREAM_RESOLUTION_LABELS).toEqual({ fixed: '固定', display: '与远程显示器相同' });
+  });
+
+  it('尺寸下拉框的值来回换算', () => {
+    expect(rdpSizeKey({ width: 1920, height: 1080 })).toBe('1920x1080');
+    expect(parseRdpSizeKey('2560x1440')).toEqual({ width: 2560, height: 1440 });
+    expect(parseRdpSizeKey('2560 x 1440')).toBeNull();
+    expect(rdpSizeLabel({ width: 1920, height: 1080 })).toBe('1920 × 1080');
   });
 });

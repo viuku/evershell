@@ -13,6 +13,7 @@ function options(host: string, extra: Partial<RdpConnectOptions> = {}): RdpConne
     width: 1280,
     height: 720,
     scale: 200,
+    video: true,
     clipboard: true,
     audio: false,
     knownHosts: '',

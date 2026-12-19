@@ -368,6 +368,17 @@ describe('导回：回收站和机密', () => {
     expect(r.keys.migratedServerKeys).toBe(false);
   });
 
+  it('高性能模式的凭据跟着服务器恢复，不当成旧式私钥；私钥库的条目没有这一种', () => {
+    const { raw } = exported({
+      hosts: { version: 1, folders: [], servers: [server('srv_k', { auth: 'key', keyId: 'key_a' }), server('srv_pw', { proto: 'rdp' })] },
+      keys: { version: 1, keys: [key('key_a', 'k', 'SHA256:k')], migratedServerKeys: true },
+    });
+    const ids = ['srv_k.stream', 'srv_pw.stream', 'srv_pw.password', 'key_a.stream'];
+    const r = planRestore(localState(), raw, ids, { vault: true, now: NOW }).resolve('local');
+    expect(r.secretWrites.map((w) => w.to)).toEqual(['srv_k.stream', 'srv_pw.stream', 'srv_pw.password']);
+    expect(r.changes.resetKeyMigration).toBe(false);
+  });
+
   it('服务器和私钥的编号撞了（机密编号共用一套）：备份里撞了的那条丢掉', () => {
     const local = localState({
       hosts: { version: 1, folders: [], servers: [server('srv_mine')] },
@@ -496,7 +507,7 @@ describe('导回：外观的比较', () => {
   });
 
   it('本机没存过、备份里的就是默认值：已存在，不写', () => {
-    const { raw } = exported({ terminalAppearance: { preset: 'system', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 12.5 }, appearanceMode: 'system' });
+    const { raw } = exported({ terminalAppearance: { preset: 'navy', custom: { bg: '#1E2B24', fg: '#D5E4D9' }, fontSize: 12.5 }, appearanceMode: 'system' });
     const plan = planRestore(localState(), raw, [], { vault: true, now: NOW });
     expect(row(plan.rows, 'appearance')).toEqual({ added: 0, existing: 2, different: 0, skipped: 0 });
     expect(plan.resolve('backup').terminalAppearance).toBeNull();
@@ -628,8 +639,8 @@ describe('导回：不可信的备份', () => {
     expect(r.history.map((h) => h.id)).toEqual(['his_3']);
     expect(r.recents).toEqual([]);
     expect(r.knownHostsAdd).toEqual([]);
-    // 外观逐项整理：不认识的配色换成默认的「跟随系统」，合规的颜色、字号留着
-    expect(r.terminalAppearance).toEqual({ preset: 'system', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: null });
+    // 外观逐项整理：不认识的配色换成默认的「深海蓝」，合规的颜色、字号留着
+    expect(r.terminalAppearance).toEqual({ preset: 'navy', custom: { bg: '#000000', fg: '#FFFFFF' }, fontSize: 13, fontFamily: null });
     expect([r.terminalBackground, r.appearanceMode]).toEqual([undefined, null]);
     expect(r.secretWrites).toEqual([{ from: 'srv_dup.password', to: 'srv_dup.password' }]);
   });
@@ -663,9 +674,11 @@ describe('要问平台有没有的机密编号', () => {
       'srv_a.password',
       'srv_a.privateKey',
       'srv_a.passphrase',
+      'srv_a.stream',
       'srv_t.password',
       'srv_t.privateKey',
       'srv_t.passphrase',
+      'srv_t.stream',
       'key_a.privateKey',
       'key_a.passphrase',
       'srv_b.password',

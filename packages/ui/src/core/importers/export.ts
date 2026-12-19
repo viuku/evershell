@@ -14,7 +14,7 @@ export interface ExportedFolder {
   name: string;
 }
 
-/** rdp 只在远程桌面连接（和带着远程桌面设置的记录）上有，只写认识的 7 个字段 */
+/** rdp 只在远程桌面连接（和带着远程桌面设置的记录）上有，只写认识的字段（normalizeRdp） */
 export type ExportedServer = Pick<
   ServerRecord,
   'id' | 'parentId' | 'name' | 'host' | 'port' | 'user' | 'note' | 'proto' | 'auth' | 'keyLabel' | 'advanced' | 'forwards' | 'rdp'

@@ -1,0 +1,24 @@
+# 高性能模式的「控制通道」（docs/specs/high-performance-v2.md「控制通道」）：已授权的主控端在被控端的同一个
+# UDP 端口上（ALPN `evershell-control/1`）查询状态、临时改显示分辨率和缩放、撤销自己的授权。
+# 这里是和传输、平台无关的协议：鉴权握手、消息、两端的收发。主控端和被控端共用；Mac 上编译和测试。
+[package]
+name = "hp-control"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 主控端和被控端的 airhand 身份是 X25519 密钥（Noise 用的）：用静态 DH 证明自己持有私钥。和 airhand-link 用同一个大版本
+curve25519-dalek = "4"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = { version = "0.11", default-features = false }
+getrandom = "0.3"
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, features = ["io-util", "time"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "time", "rt", "macros", "sync"] }
