@@ -146,7 +146,7 @@ describe('配置', () => {
         .trim();
     const read = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
     const files = readdirSync(new URL('../migrations/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort();
-    expect(files).toEqual(['0001_init.sql', '0002_settings.sql', '0003_auth_failures.sql']);
+    expect(files).toEqual(['0001_init.sql', '0002_settings.sql', '0003_auth_failures.sql', '0004_restore.sql']);
     const migrations = files.map((f) => strip(read(`migrations/${f}`)));
     expect(migrations.join('\n\n')).toBe(strip(read('schema.sql')));
   });

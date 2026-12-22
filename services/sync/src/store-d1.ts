@@ -7,6 +7,7 @@ import { type Row, type Stmt, sqlStore } from './store-sql.ts';
 export function d1Store(db: D1Database): Store {
   const prepare = (s: Stmt) => db.prepare(s.sql).bind(...s.params);
   return sqlStore({
+    tracksMigrations: true,
     async all(stmt) {
       const { results } = await prepare(stmt).all<Row>();
       return results;

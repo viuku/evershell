@@ -7,7 +7,7 @@
 import { mkdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname } from 'node:path';
-import { adminState } from './admin.ts';
+import { ADMIN_PASSWORD_MIN, adminState } from './admin.ts';
 import { createApp, readConfig, type Deps } from './app.ts';
 import { proxiedClientIp } from './limit.ts';
 import { loadSettings } from './settings.ts';
@@ -90,10 +90,9 @@ const server = createServer((req, res) => {
 });
 
 server.listen(port, () => {
-  void loadSettings(db.store, cfg.config).then((settings) => {
+  void Promise.all([loadSettings(db.store, cfg.config), adminState(db.store, cfg.config)]).then(([settings, admin]) => {
     const registration = { closed: '关闭', open: '开放', invite: '需要邀请码' }[settings.registration];
-    const admin = adminState(cfg.config);
-    const adminText = admin.ok ? '已启用（/admin）' : admin.reason === 'short' ? '未启用（ADMIN_PASSWORD 不足 12 个字符）' : '未启用';
+    const adminText = admin.ok ? '已启用（/admin）' : admin.reason === 'short' ? `未启用（ADMIN_PASSWORD 不足 ${ADMIN_PASSWORD_MIN} 个字符）` : '未启用';
     console.log(`EverShell 同步服务已启动：端口 ${port}，数据库 ${dbPath}，注册${registration}，管理后台${adminText}`);
   });
 });

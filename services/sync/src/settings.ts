@@ -3,8 +3,9 @@
 // 邀请码在库里是密文，只拿到数据库或备份看不到它；钥匙由 PEPPER 派生，PEPPER 不在库里。
 
 import type { Config } from './app.ts';
-import { enc, fromBase64, hmac, toBase64 } from './common.ts';
+import { enc, fromBase64, hmac, hmacWith, toBase64, toHex } from './common.ts';
 import type { Store } from './store.ts';
+import { ADMIN_VERIFIER_KEY } from './store-sql.ts';
 
 export type Registration = 'invite' | 'open' | 'closed';
 
@@ -23,6 +24,8 @@ export const INVITE_MAX = 64;
 const INVITE_INFO = 'evershell/sync/v1/invite';
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
+
+const ADMIN_PASSWORD_INFO = 'evershell/sync/v1/admin-password';
 
 type Raw = Record<string, string>;
 
@@ -85,6 +88,23 @@ export async function saveSettings(
   const invite = next.registration === 'invite' ? next.inviteCode : (await loadSettings(store, config)).inviteCode;
   if (invite !== '') values.invite_code = await sealInvite(config.pepper, invite);
   return store.saveSettings(values);
+}
+
+// ---- 管理密码（docs/specs/sync-admin.md「管理密码」） ----
+
+/** 管理密码存进库里的样子：hex(HMAC(HMAC(PEPPER, ADMIN_PASSWORD_INFO), 密码))，没有 PEPPER 猜不了 */
+export async function adminVerifier(pepper: string, password: string): Promise<string> {
+  return toHex(await hmacWith(await hmac(pepper, ADMIN_PASSWORD_INFO), password));
+}
+
+/** 在页面上改过的管理密码；没改过给 null */
+export async function loadAdminVerifier(store: Store): Promise<string | null> {
+  return (await store.getSettings())[ADMIN_VERIFIER_KEY] ?? null;
+}
+
+/** 返回 false 表示库里还没有 settings 表 */
+export function saveAdminVerifier(store: Store, verifier: string): Promise<boolean> {
+  return store.saveSettings({ [ADMIN_VERIFIER_KEY]: verifier });
 }
 
 // ---- 邀请码加密：AES-256-GCM，钥匙 = HMAC-SHA256(PEPPER, INVITE_INFO)，附加数据 INVITE_INFO ----
