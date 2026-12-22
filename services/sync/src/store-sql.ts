@@ -2,7 +2,19 @@
 // 各自只提供“执行一条”“在一个事务里执行一批”两个动作（store-d1.ts、store-sqlite.ts），
 // 这样 vitest 用 node:sqlite 测到的就是 D1 上跑的同一套 SQL。
 
-import type { AdminAccount, AdminDevice, DeviceRow, DumpRow, PulledRecord, PushRecord, PushResult, Store } from './store.ts';
+import { LATEST_SCHEMA, migrationNumber, MIGRATIONS, splitStatements } from './migrations.ts';
+import type {
+  AdminAccount,
+  AdminDevice,
+  DeviceRow,
+  DumpRow,
+  DumpTable,
+  FailureRow,
+  PulledRecord,
+  PushRecord,
+  PushResult,
+  Store,
+} from './store.ts';
 
 export type SqlValue = string | number | null;
 export type Row = Record<string, SqlValue>;
@@ -17,6 +29,8 @@ export interface SqlDriver {
   batch(stmts: Stmt[]): Promise<Row[][]>;
   /** 数据库文件的字节数：D1 用查询结果的 meta.size_after，node:sqlite 用 page_count * page_size；拿不到给 null */
   dbBytes(): Promise<number | null>;
+  /** 表结构靠迁移升级、记在 d1_migrations 表里（D1）；自建版每次启动执行 schema.sql，不用记 */
+  tracksMigrations: boolean;
 }
 
 /** 服务器替 history 集合只留最新的这么多条（按时间戳） */
@@ -30,11 +44,61 @@ const num = (v: SqlValue | undefined): number => Number(v ?? 0);
 
 /** 还没跑 0002 迁移的库没有 settings 表（D1 报 “no such table: settings”，node:sqlite 一样） */
 const noSettingsTable = (e: unknown) => e instanceof Error && /no such table:? *settings/i.test(e.message);
+/** 还没跑 0004 迁移的库没有恢复用的暂存表 */
+const noRestoreTable = (e: unknown) => e instanceof Error && /no such table:? *restore_/i.test(e.message);
+/** 不是用 wrangler 的迁移建的 D1 库没有这张表 */
+const noMigrationsTable = (e: unknown) => e instanceof Error && /no such table:? *d1_migrations/i.test(e.message);
+const isDuplicate = (e: unknown) => e instanceof Error && /UNIQUE constraint failed/i.test(e.message);
 
-// 备份读的列，顺序和表结构一致；备份文件里的 INSERT 照这个顺序写
-const ACCOUNT_COLUMNS = 'id, name, verifier, salt, kdf, wrapped_key, seq, used_bytes, created_at';
-const SESSION_COLUMNS = 'token_hash, account_id, device_id, device_name, platform, created_at, last_seen_at';
-const RECORD_COLUMNS = 'account_id, collection, id, hlc, deleted, data, size, seq';
+/** 管理后台改过的管理密码在 settings 里的键：不进备份，恢复备份时也不动（settings.ts） */
+export const ADMIN_VERIFIER_KEY = 'admin_verifier';
+
+/**
+ * 备份的表和列，顺序和表结构一致（测试会核对）。备份文件里的 INSERT 照这个顺序写，
+ * 恢复时只认这些表名列名，SQL 里也只拼这里的常量
+ */
+export const DUMP_COLUMNS: Record<DumpTable, Record<string, 'int' | 'text'>> = {
+  accounts: {
+    id: 'int',
+    name: 'text',
+    verifier: 'text',
+    salt: 'text',
+    kdf: 'text',
+    wrapped_key: 'text',
+    seq: 'int',
+    used_bytes: 'int',
+    created_at: 'int',
+  },
+  sessions: {
+    token_hash: 'text',
+    account_id: 'int',
+    device_id: 'text',
+    device_name: 'text',
+    platform: 'text',
+    created_at: 'int',
+    last_seen_at: 'int',
+  },
+  records: {
+    account_id: 'int',
+    collection: 'text',
+    id: 'text',
+    hlc: 'text',
+    deleted: 'int',
+    data: 'text',
+    size: 'int',
+    seq: 'int',
+  },
+  settings: { key: 'text', value: 'text' },
+};
+export const DUMP_TABLES = Object.keys(DUMP_COLUMNS) as DumpTable[];
+export const columnList = (table: DumpTable) => Object.keys(DUMP_COLUMNS[table]).join(', ');
+
+/** 按记录校正每个账号的序号和已用空间。备份文件末尾也写这一句，逐行认 */
+export const RECOUNT_LINES = [
+  'UPDATE accounts SET',
+  '  used_bytes = (SELECT COALESCE(SUM(size), 0) FROM records WHERE records.account_id = accounts.id),',
+  '  seq = MAX(seq, (SELECT COALESCE(MAX(seq), 0) FROM records WHERE records.account_id = accounts.id))',
+];
 
 // 推送的每条记录在 JSON 里的字段：c 集合、i id、h 时间戳、s 大小（以及写入时的 d 墓碑、x 数据）。
 // 用一个 JSON 参数配 json_each 一次处理一整批，不受 D1 每条语句 100 个参数的限制。
@@ -201,6 +265,35 @@ export function sqlStore(db: SqlDriver): Store {
 
     async clearFailures(key) {
       await db.all(q('DELETE FROM auth_failures WHERE scope = ?1 AND network = ?2', key.scope, key.network));
+    },
+
+    async clearFailuresOf(by, value) {
+      const column = by === 'network' ? 'network' : 'scope';
+      await db.all(q(`DELETE FROM auth_failures WHERE ${column} = ?1`, value));
+    },
+
+    async listFailures(since, limit) {
+      // 合计用窗口函数在截断之前算，和 countFailures 数出来的一样
+      const rows = await db.all(
+        q(
+          `WITH pairs AS (
+             SELECT scope, network, COUNT(*) AS n, MAX(at) AS last_at
+             FROM auth_failures WHERE at > ?1 GROUP BY scope, network)
+           SELECT scope, network, n, last_at,
+             SUM(n) OVER (PARTITION BY network) AS network_n, SUM(n) OVER (PARTITION BY scope) AS scope_n
+           FROM pairs ORDER BY last_at DESC, scope, network LIMIT ?2`,
+          since,
+          limit,
+        ),
+      );
+      return rows.map(
+        (r): FailureRow => ({
+          scope: String(r.scope),
+          network: String(r.network),
+          lastAt: num(r.last_at),
+          counts: { pair: num(r.n), network: num(r.network_n), scope: num(r.scope_n) },
+        }),
+      );
     },
 
     async changePassword(accountId, s, keepTokenHash) {
@@ -389,12 +482,14 @@ export function sqlStore(db: SqlDriver): Store {
 
     async exportTables() {
       const [accounts, sessions] = await db.batch([
-        q(`SELECT ${ACCOUNT_COLUMNS} FROM accounts ORDER BY id`),
-        q(`SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY account_id, created_at, token_hash`),
+        q(`SELECT ${columnList('accounts')} FROM accounts ORDER BY id`),
+        q(`SELECT ${columnList('sessions')} FROM sessions ORDER BY account_id, created_at, token_hash`),
       ]);
       let settings: DumpRow[];
       try {
-        settings = await db.all(q('SELECT key, value FROM settings ORDER BY key'));
+        settings = await db.all(
+          q(`SELECT ${columnList('settings')} FROM settings WHERE key <> ?1 ORDER BY key`, ADMIN_VERIFIER_KEY),
+        );
       } catch (e) {
         if (!noSettingsTable(e)) throw e;
         settings = [];
@@ -404,10 +499,11 @@ export function sqlStore(db: SqlDriver): Store {
 
     async exportRecords(after, limit) {
       // 按主键的行值比较翻页，走主键索引（SQLite 文档「row values」的 scrolling window 写法）
-      if (!after) return db.all(q(`SELECT ${RECORD_COLUMNS} FROM records ORDER BY account_id, collection, id LIMIT ?1`, limit));
+      const columns = columnList('records');
+      if (!after) return db.all(q(`SELECT ${columns} FROM records ORDER BY account_id, collection, id LIMIT ?1`, limit));
       return db.all(
         q(
-          `SELECT ${RECORD_COLUMNS} FROM records WHERE (account_id, collection, id) > (?1, ?2, ?3)
+          `SELECT ${columns} FROM records WHERE (account_id, collection, id) > (?1, ?2, ?3)
            ORDER BY account_id, collection, id LIMIT ?4`,
           after.accountId,
           after.collection,
@@ -416,7 +512,148 @@ export function sqlStore(db: SqlDriver): Store {
         ),
       );
     },
+
+    async restoreBegin(id, now) {
+      try {
+        await db.batch([...clearStaging(), q('INSERT INTO restore_state (id, started_at) VALUES (?1, ?2)', id, now)]);
+        return 'ok';
+      } catch (e) {
+        if (noRestoreTable(e)) return 'not_migrated';
+        throw e;
+      }
+    },
+
+    async restoreAppend(id, rows, maxRecords) {
+      try {
+        // 暂存表只会整表清空、一直往后加，最大的 rowid 就是行数；用 COUNT(*) 每一块都要把前面的全扫一遍，
+        // 一次恢复就会用掉 D1 免费版每天读取行数的一大截
+        const [state] = await db.all(
+          q('SELECT (SELECT COALESCE(MAX(rowid), 0) FROM restore_records) AS n FROM restore_state WHERE id = ?1', id),
+        );
+        if (!state) return 'replaced';
+        if (num(state.n) + rows.records.length > maxRecords) return 'too_large';
+
+        const stmts: Stmt[] = [];
+        for (const table of DUMP_TABLES) {
+          if (rows[table].length === 0) continue;
+          // 一张表一条语句：整块当一个 JSON 参数传，请求体不超过 512 KB，转义以后也不到 D1 单个参数 2 MB 的上限
+          const values = Object.keys(DUMP_COLUMNS[table]).map((_, i) => `json_extract(j.value, '$[${i}]')`);
+          stmts.push(
+            q(
+              `INSERT INTO restore_${table} (${columnList(table)}) SELECT ${values.join(', ')}
+               FROM json_each(?1) AS j WHERE ${isCurrentRestore('?2')}`,
+              JSON.stringify(rows[table]),
+              id,
+            ),
+          );
+        }
+        // 上面查过以后、写入之前可能刚好有另一次恢复开始，所以写入也带着编号的条件，这里再确认一遍
+        stmts.push(q('SELECT 1 AS ok FROM restore_state WHERE id = ?1', id));
+        const out = await db.batch(stmts);
+        return out[out.length - 1].length ? 'ok' : 'replaced';
+      } catch (e) {
+        if (noRestoreTable(e)) return 'not_migrated';
+        if (isDuplicate(e)) return 'duplicate';
+        throw e;
+      }
+    },
+
+    async restoreCommit(id) {
+      const failed = (reason: 'orphan' | 'duplicate' | 'not_migrated' | 'replaced') => ({ ok: false, reason }) as const;
+      try {
+        const [check] = await db.all(
+          q(
+            `SELECT EXISTS (SELECT 1 FROM restore_sessions WHERE account_id NOT IN (SELECT id FROM restore_accounts))
+               OR EXISTS (SELECT 1 FROM restore_records WHERE account_id NOT IN (SELECT id FROM restore_accounts)) AS orphan
+             FROM restore_state WHERE id = ?1`,
+            id,
+          ),
+        );
+        if (!check) return failed('replaced');
+        if (num(check.orphan) !== 0) return failed('orphan');
+
+        // 每一句都带着编号的条件：检查以后暂存表要是被另一次恢复清空了，这里一行都不能删
+        const current = isCurrentRestore('?1');
+        const [[counts]] = await db.batch([
+          q(
+            `SELECT (SELECT COUNT(*) FROM restore_accounts) AS accounts, (SELECT COUNT(*) FROM restore_records) AS records
+             FROM restore_state WHERE id = ?1`,
+            id,
+          ),
+          q(`DELETE FROM records WHERE ${current}`, id),
+          q(`DELETE FROM sessions WHERE ${current}`, id),
+          q(`DELETE FROM accounts WHERE ${current}`, id),
+          q(`DELETE FROM settings WHERE key <> ?2 AND ${current}`, id, ADMIN_VERIFIER_KEY),
+          ...DUMP_TABLES.map((table) =>
+            q(`INSERT INTO ${table} (${columnList(table)}) SELECT ${columnList(table)} FROM restore_${table} WHERE ${current}`, id),
+          ),
+          q(`${RECOUNT_LINES.join('\n')} WHERE ${current}`, id),
+          ...DUMP_TABLES.map((table) => q(`DELETE FROM restore_${table} WHERE ${current}`, id)),
+          q('DELETE FROM restore_state WHERE id = ?1', id),
+        ]);
+        if (!counts) return failed('replaced');
+        return { ok: true, accounts: num(counts.accounts), records: num(counts.records) };
+      } catch (e) {
+        if (noRestoreTable(e)) return failed('not_migrated');
+        if (isDuplicate(e)) return failed('duplicate');
+        throw e;
+      }
+    },
+
+    async restoreCancel() {
+      try {
+        await db.batch(clearStaging());
+        return 'ok';
+      } catch (e) {
+        if (noRestoreTable(e)) return 'not_migrated';
+        throw e;
+      }
+    },
+
+    async schemaVersion() {
+      if (!db.tracksMigrations) return LATEST_SCHEMA;
+      const names = await appliedMigrations(db);
+      return names && Math.max(0, ...names.map(migrationNumber));
+    },
+
+    async migrate() {
+      if (!db.tracksMigrations) return LATEST_SCHEMA;
+      const applied = await appliedMigrations(db);
+      // 没有记账表时不知道哪些执行过，不敢动
+      if (!applied) return null;
+      for (const m of MIGRATIONS) {
+        if (applied.includes(m.name)) continue;
+        try {
+          await db.batch([
+            // 先记账：两个页面同时升级时，晚的那个在这里就因为名字重复整批退回，不会把迁移再执行一遍
+            q('INSERT INTO d1_migrations (name) VALUES (?1)', m.name),
+            ...splitStatements(m.sql).map((sql) => q(sql)),
+          ]);
+        } catch (e) {
+          if (!isDuplicate(e)) throw e;
+        }
+      }
+      return this.schemaVersion();
+    },
   };
+}
+
+/** SQL 条件：param 这个参数是当前这一次恢复的编号 */
+const isCurrentRestore = (param: string) => `EXISTS (SELECT 1 FROM restore_state WHERE restore_state.id = ${param})`;
+
+const clearStaging = (): Stmt[] => [
+  ...DUMP_TABLES.map((table) => q(`DELETE FROM restore_${table}`)),
+  q('DELETE FROM restore_state'),
+];
+
+/** wrangler 记账的已执行迁移；没有这张表时给 null */
+async function appliedMigrations(db: SqlDriver): Promise<string[] | null> {
+  try {
+    return (await db.all(q('SELECT name FROM d1_migrations'))).map((r) => String(r.name));
+  } catch (e) {
+    if (noMigrationsTable(e)) return null;
+    throw e;
+  }
 }
 
 function chunks(records: PushRecord[]): { offset: number; json: string }[] {

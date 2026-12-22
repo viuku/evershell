@@ -42,7 +42,7 @@ export interface Config {
   inviteCode: string | undefined;
   /** 空间上限的初始值，同上 */
   quotaBytes: number;
-  /** 管理后台的登录密码；不设或不足 12 个字符时后台关闭 */
+  /** 管理后台的登录密码；在页面上改过以后以数据库为准。都没有、或不足 8 个字符时后台关闭 */
   adminPassword?: string;
 }
 
@@ -65,6 +65,8 @@ export interface Deps {
   /** 网页备份最多读多少页 records、最多多少字节，测试里调小 */
   backupMaxPages?: number;
   backupMaxBytes?: number;
+  /** 网页恢复最多多少条记录，测试里调小 */
+  restoreMaxRecords?: number;
 }
 
 export type Resolved = { ok: true; deps: Deps } | { ok: false; message: string };

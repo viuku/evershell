@@ -5,7 +5,7 @@
 
 import type { Context } from 'hono';
 import { fail } from './common.ts';
-import type { Store } from './store.ts';
+import type { FailureCounts, FailureKey, Store } from './store.ts';
 
 export const FAIL_WINDOW = 15 * 60_000;
 /** 都看最近 15 分钟：同一网络同一对象、同一网络所有对象合计、同一对象所有网络合计 */
@@ -15,19 +15,32 @@ export const FAIL_LIMITS = { pair: 10, network: 30, scope: 100 } as const;
 export const SCOPE_INVITE = 'INVITE';
 export const SCOPE_ADMIN = 'ADMIN';
 
+/** 三条上限到了任何一条就是锁住 */
+export const isLocked = (n: FailureCounts) =>
+  n.pair >= FAIL_LIMITS.pair || n.network >= FAIL_LIMITS.network || n.scope >= FAIL_LIMITS.scope;
+
 /**
  * 到了任何一条上限就回 429。必须在核对凭据之前调：锁着的时候对的也不放行，
  * 不然锁住以后还能拿它验证猜没猜对
  */
 export async function checkFailures(store: Store, scope: string, network: string, now: number, message: string): Promise<void> {
   const n = await store.countFailures(scope, network, now - FAIL_WINDOW);
-  if (n.pair >= FAIL_LIMITS.pair || n.network >= FAIL_LIMITS.network || n.scope >= FAIL_LIMITS.scope) {
-    fail(429, 'too_many_attempts', message);
-  }
+  if (isLocked(n)) fail(429, 'too_many_attempts', message);
 }
 
 export function recordFailure(store: Store, scope: string, network: string, now: number): Promise<void> {
   return store.addFailure(scope, network, now, now - FAIL_WINDOW);
+}
+
+/**
+ * 管理员解除锁定：先删这一对的记录；还被「网络合计」或「对象合计」锁着时，再删掉这个网络、这个对象的全部记录，
+ * 保证解除以后不再锁着
+ */
+export async function unlock(store: Store, key: FailureKey, now: number): Promise<void> {
+  await store.clearFailures(key);
+  const n = await store.countFailures(key.scope, key.network, now - FAIL_WINDOW);
+  if (n.network >= FAIL_LIMITS.network) await store.clearFailuresOf('network', key.network);
+  if (n.scope >= FAIL_LIMITS.scope) await store.clearFailuresOf('scope', key.scope);
 }
 
 // ---- 请求方的 IP ----

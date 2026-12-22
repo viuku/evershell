@@ -98,6 +98,20 @@ export interface FailureCounts {
   scope: number;
 }
 
+export interface FailureRow extends FailureKey {
+  lastAt: number;
+  /** 和 countFailures 的三个次数一样：这一对、这个网络合计、这个对象合计 */
+  counts: FailureCounts;
+}
+
+/** 备份里的四张表，也是恢复时唯一认的表名 */
+export type DumpTable = 'accounts' | 'sessions' | 'records' | 'settings';
+/** 从备份解析出来的行：每行的值按 store-sql.ts 的 DUMP_COLUMNS 的顺序排 */
+export type RestoreRows = Record<DumpTable, (string | number)[][]>;
+
+/** not_migrated：没有暂存表；replaced：恢复编号不是当前这一次的 */
+export type RestoreFailure = 'not_migrated' | 'replaced';
+
 export interface Store {
   findAccount(name: string): Promise<AccountRow | null>;
   /** 账号已存在时返回 null，不抛错 */
@@ -122,6 +136,10 @@ export interface Store {
   addFailure(scope: string, network: string, at: number, before: number): Promise<void>;
   /** 清掉这个网络在这个对象下的失败记录（成功以后） */
   clearFailures(key: FailureKey): Promise<void>;
+  /** 清掉某个网络、或某个对象的全部失败记录（管理员解除锁定） */
+  clearFailuresOf(by: 'network' | 'scope', value: string): Promise<void>;
+  /** at > since 的失败记录按“对象 + 网络”合并，最近一次失败的在前 */
+  listFailures(since: number, limit: number): Promise<FailureRow[]>;
 
   /** 换登录凭据和包裹好的钥匙，并吊销除 keepTokenHash 以外的所有令牌，在一个事务里完成 */
   changePassword(
@@ -154,8 +172,30 @@ export interface Store {
   /** 一个事务里删掉账号的记录、会话、登录失败记录（各个网络的）和账号本身；账号不存在也不报错 */
   deleteAccount(accountId: number): Promise<void>;
 
-  /** 备份用：accounts、sessions 两张表的全部行（一个事务里读）和 settings 的全部行 */
+  /** 备份用：accounts、sessions 两张表的全部行（一个事务里读）和 settings 的全部行（不含管理密码） */
   exportTables(): Promise<{ accounts: DumpRow[]; sessions: DumpRow[]; settings: DumpRow[] }>;
   /** 备份用：按主键顺序读 records 的一页，after 是上一页最后一行的主键 */
   exportRecords(after: RecordKey | null, limit: number): Promise<DumpRow[]>;
+
+  // ---- 恢复备份（docs/specs/sync-admin.md「恢复备份」）。restoreCommit 之前只动暂存表 ----
+
+  /** 清空暂存表，记下新的恢复编号；之前没做完的那一次从此作废 */
+  restoreBegin(id: string, now: number): Promise<'ok' | 'not_migrated'>;
+  /** 一个事务里写进暂存表。too_large：记录总数会超过 maxRecords；duplicate：主键重复。不是 ok 时什么都没写 */
+  restoreAppend(id: string, rows: RestoreRows, maxRecords: number): Promise<'ok' | 'too_large' | 'duplicate' | RestoreFailure>;
+  /**
+   * 一个事务里用暂存表的内容换掉四张正式表（管理密码那一行不动），校正各账号的序号和已用空间，清空暂存表。
+   * orphan：有会话或记录不属于任何账号；duplicate：账号名重复。不是 ok 时正式表不变
+   */
+  restoreCommit(
+    id: string,
+  ): Promise<{ ok: true; accounts: number; records: number } | { ok: false; reason: 'orphan' | 'duplicate' | RestoreFailure }>;
+  restoreCancel(): Promise<'ok' | 'not_migrated'>;
+
+  // ---- 表结构版本（docs/specs/sync-admin.md「数据库结构版本和升级」） ----
+
+  /** 现在是第几版；D1 上没有迁移记账表、判断不了时给 null */
+  schemaVersion(): Promise<number | null>;
+  /** 执行还没执行的迁移并记账，返回执行以后的版本；自建版、版本未知时什么都不做 */
+  migrate(): Promise<number | null>;
 }

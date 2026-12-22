@@ -7,6 +7,7 @@ import { ADMIN_CSP } from '../src/admin.ts';
 import { ADMIN_CSS, ADMIN_HTML, ADMIN_JS } from '../src/admin/page.ts';
 import { createApp, type Config, type Runtime } from '../src/app.ts';
 import { SCHEMA_VERSION } from '../src/backup.ts';
+import { SERVICE_BUILD } from '../src/common.ts';
 import { cloudflareClientIp } from '../src/limit.ts';
 import { openInvite } from '../src/settings.ts';
 import { sqliteStore } from '../src/store-sqlite.ts';
@@ -149,14 +150,14 @@ describe('后台登录', () => {
     expect((await t.call('GET', '/admin')).status).toBe(200);
   });
 
-  it('管理密码短于 12 个字符：同样当作未启用，按字符算', async () => {
-    const t = setup({ adminPassword: '短短短短短短短短短短短' });
-    const res = await t.login('短短短短短短短短短短短');
+  it('管理密码短于 8 个字符：同样当作未启用，按字符算', async () => {
+    const t = setup({ adminPassword: '短短短短短短短' });
+    const res = await t.login('短短短短短短短');
     expect(res.status).toBe(403);
-    expect(res.json).toEqual({ error: 'admin_disabled', message: '管理密码过短：至少需要 12 个字符' });
-    // 12 个汉字够长（字节数早就超过 12，按字符数算）
-    const ok = setup({ adminPassword: '长长长长长长长长长长长长' });
-    expect((await ok.login('长长长长长长长长长长长长')).status).toBe(204);
+    expect(res.json).toEqual({ error: 'admin_disabled', message: '管理密码过短：至少需要 8 个字符' });
+    // 7 个汉字早就超过 8 个字节，但按字符数算不够；8 个够
+    const ok = setup({ adminPassword: '长长长长长长长长' });
+    expect((await ok.login('长长长长长长长长')).status).toBe(204);
   });
 
   it('密码错误：401 bad_password，失败记在 ADMIN 名下', async () => {
@@ -304,8 +305,195 @@ describe('登录 Cookie', () => {
       ['POST', '/admin/api/logout'],
       ['PUT', '/admin/api/settings'],
       ['DELETE', '/admin/api/accounts/1'],
+      ['PUT', '/admin/api/password'],
+      ['POST', '/admin/api/failures/clear'],
+      ['POST', '/admin/api/accounts/1/clear'],
+      ['POST', '/admin/api/migrate'],
+      ['POST', '/admin/api/restore/begin'],
+      ['POST', '/admin/api/restore/chunk?id=x&first=1'],
+      ['POST', '/admin/api/restore/commit'],
+      ['POST', '/admin/api/restore/cancel'],
     ]) {
       expect((await t.call(method, path, { body: method === 'PUT' ? {} : undefined })).status, path).toBe(401);
+    }
+  });
+});
+
+// ---- 管理密码 ----
+
+describe('改管理密码', () => {
+  const NEXT = '新密码 12345';
+  const change = (t: ReturnType<typeof setup>, current: unknown, next: unknown, ip?: string) =>
+    t.call('PUT', '/admin/api/password', { body: { current, next }, headers: ip ? { 'cf-connecting-ip': ip } : undefined });
+
+  it('成功：204 + 新 Cookie，旧 Cookie 失效，只认新密码，库里没有原文', async () => {
+    const t = setup();
+    await t.login();
+    const old = t.cookie;
+    const res = await change(t, ADMIN_PW, NEXT);
+    expect(res.status).toBe(204);
+    const set = res.headers.get('set-cookie') ?? '';
+    expect(set).toMatch(/^__Host-es_admin=\d+\.[0-9a-f]{64}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=43200$/);
+    expect((await t.call('GET', '/admin/api/overview', { cookie: old })).status).toBe(401);
+    t.setCookie(set.split(';')[0]);
+    expect((await t.call('GET', '/admin/api/overview')).status).toBe(200);
+
+    const { value } = t.raw.prepare("SELECT value FROM settings WHERE key = 'admin_verifier'").get() as { value: string };
+    expect(value).toMatch(/^[0-9a-f]{64}$/);
+    expect((await t.login(ADMIN_PW)).status).toBe(401);
+    expect((await t.login(NEXT)).status).toBe(204);
+    // 概况里不带出来
+    expect((await t.call('GET', '/admin/api/overview')).text).not.toContain(value);
+    // 再改一次也行
+    expect((await change(t, NEXT, 'third password')).status).toBe(204);
+    expect((await t.login('third password')).status).toBe(204);
+  });
+
+  it('改过以后 ADMIN_PASSWORD 删掉也没关系；删掉库里那一行就退回 ADMIN_PASSWORD', async () => {
+    const t = setup();
+    await t.login();
+    await change(t, ADMIN_PW, NEXT);
+    t.config.adminPassword = undefined;
+    expect((await t.login(NEXT)).status).toBe(204);
+    expect((await t.call('GET', '/admin/api/overview')).status).toBe(200);
+    t.raw.exec("DELETE FROM settings WHERE key = 'admin_verifier'");
+    expect((await t.call('GET', '/admin/api/overview')).status).toBe(401);
+    expect((await t.login(NEXT)).json.error).toBe('admin_disabled');
+    t.config.adminPassword = ADMIN_PW;
+    expect((await t.login(NEXT)).status).toBe(401);
+    expect((await t.login(ADMIN_PW)).status).toBe(204);
+  });
+
+  it('当前密码不对：403 bad_password 并计数，10 次后对的也回 429', async () => {
+    const t = setup();
+    await t.login();
+    for (let i = 0; i < 10; i++) {
+      const res = await change(t, 'nope nope nope', NEXT, '203.0.113.9');
+      expect(res.status).toBe(403);
+      expect(res.json).toEqual({ error: 'bad_password', message: '当前密码不正确' });
+    }
+    const blocked = await change(t, ADMIN_PW, NEXT, '203.0.113.9');
+    expect(blocked.status).toBe(429);
+    expect(blocked.json).toEqual({ error: 'too_many_attempts', message: '登录失败次数过多，请 15 分钟后重试' });
+    // 和登录算在一起
+    expect((await t.login(ADMIN_PW, '203.0.113.9')).status).toBe(429);
+    expect(t.raw.prepare('SELECT COUNT(*) AS n FROM settings').get()).toEqual({ n: 0 });
+    expect((await change(t, ADMIN_PW, NEXT, '198.51.100.7')).status).toBe(204);
+  });
+
+  it('新密码的校验', async () => {
+    const t = setup();
+    await t.login();
+    for (const [next, message] of [
+      ['1234567', '管理密码过短：至少需要 8 个字符'],
+      ['x'.repeat(257), '管理密码最多 256 个字符'],
+      ['1234\u00075678', '管理密码不能包含控制字符'],
+      ['', '请输入新密码'],
+      [12345678, '请输入新密码'],
+    ] as const) {
+      const res = await change(t, ADMIN_PW, next);
+      expect(res.status, String(next)).toBe(400);
+      expect(res.json).toEqual({ error: 'invalid', message });
+    }
+    expect((await change(t, 5, NEXT)).status).toBe(400);
+    expect(t.raw.prepare('SELECT COUNT(*) AS n FROM settings').get()).toEqual({ n: 0 });
+    expect((await change(t, ADMIN_PW, '12345678')).status).toBe(204);
+  });
+
+  it('没有 settings 表：409 not_migrated，密码不变', async () => {
+    const t = setup();
+    t.raw.exec('DROP TABLE settings');
+    await t.login();
+    const res = await change(t, ADMIN_PW, NEXT);
+    expect(res.status).toBe(409);
+    expect(res.json).toEqual({ error: 'not_migrated', message: '请先在「服务」中升级数据库' });
+    expect((await t.login(ADMIN_PW)).status).toBe(204);
+  });
+
+  it('保存“注册与空间”不影响管理密码；备份不带它', async () => {
+    const t = setup();
+    await t.login();
+    await change(t, ADMIN_PW, NEXT);
+    await t.login(NEXT);
+    expect((await t.call('PUT', '/admin/api/settings', { body: { registration: 'open', quotaMb: 5 } })).status).toBe(204);
+    const backup = await t.call('GET', '/admin/api/backup');
+    expect(backup.status).toBe(200);
+    expect(backup.text).toContain("'quota_mb'");
+    expect(backup.text).not.toContain('admin_verifier');
+    expect((await t.login(NEXT)).status).toBe(204);
+  });
+});
+
+// ---- 登录锁定 ----
+
+describe('登录锁定', () => {
+  const fail = (t: ReturnType<typeof setup>, scope: string, network: string, n: number, at = START) => {
+    const stmt = t.raw.prepare('INSERT INTO auth_failures (scope, network, at) VALUES (?1, ?2, ?3)');
+    for (let i = 0; i < n; i++) stmt.run(scope, network, at);
+  };
+  const list = async (t: ReturnType<typeof setup>) =>
+    (await t.call('GET', '/admin/api/overview')).json.failures as {
+      scope: string;
+      network: string;
+      count: number;
+      lastAt: number;
+      locked: boolean;
+    }[];
+  const unlock = (t: ReturnType<typeof setup>, body: Body) => t.call('POST', '/admin/api/failures/clear', { body });
+
+  it('按“对象 + 网络”合并，最近的在前，只算最近 15 分钟；这一对满 10 次算锁定', async () => {
+    const t = setup();
+    await t.login();
+    fail(t, 'ops', '203.0.113.9', 9, START - 2000);
+    fail(t, 'ops', '203.0.113.9', 1, START - 1000);
+    fail(t, 'INVITE', '', 9, START - 500);
+    fail(t, 'old', '198.51.100.7', 50, START - 15 * MIN);
+    expect(await list(t)).toEqual([
+      { scope: 'INVITE', network: '', count: 9, lastAt: START - 500, locked: false },
+      { scope: 'ops', network: '203.0.113.9', count: 10, lastAt: START - 1000, locked: true },
+    ]);
+    expect((await unlock(t, { scope: 'ops', network: '203.0.113.9' })).status).toBe(204);
+    expect((await unlock(t, { scope: 'INVITE', network: '' })).status).toBe(204);
+    expect(await list(t)).toEqual([]);
+  });
+
+  it('网络合计满 30 次：这个网络的每一行都锁着；删掉这一对就够时不多删，不够就清掉整个网络', async () => {
+    const t = setup();
+    await t.login();
+    for (let i = 0; i < 6; i++) fail(t, `u${i}`, '203.0.113.9', 5);
+    fail(t, 'u0', '198.51.100.7', 5);
+    const rows = await list(t);
+    expect(rows).toHaveLength(7);
+    for (const f of rows) expect(f.locked, f.network).toBe(f.network === '203.0.113.9');
+    // 30 - 5 = 25 次，够了
+    await unlock(t, { scope: 'u1', network: '203.0.113.9' });
+    expect(await list(t)).toHaveLength(6);
+    // 25 + 18 - 5 = 38 次，还锁着
+    fail(t, 'u8', '203.0.113.9', 9);
+    fail(t, 'u9', '203.0.113.9', 9);
+    await unlock(t, { scope: 'u4', network: '203.0.113.9' });
+    expect(await list(t)).toEqual([{ scope: 'u0', network: '198.51.100.7', count: 5, lastAt: START, locked: false }]);
+  });
+
+  it('对象合计满 100 次：解除以后这个对象不再锁着，别的对象不受影响', async () => {
+    const t = setup();
+    await t.login();
+    for (let i = 0; i < 25; i++) fail(t, 'ops', `203.0.113.${i}`, 5);
+    fail(t, 'dev', '203.0.113.1', 1);
+    expect((await list(t)).filter((f) => f.locked)).toHaveLength(25);
+    await unlock(t, { scope: 'ops', network: '203.0.113.1' });
+    expect(await list(t)).toEqual([{ scope: 'dev', network: '203.0.113.1', count: 1, lastAt: START, locked: false }]);
+  });
+
+  it('最多 200 行；参数不对回 400', async () => {
+    const t = setup();
+    await t.login();
+    for (let i = 0; i < 205; i++) fail(t, `u${i}`, `10.0.0.${i}`, 1, START - i);
+    const rows = await list(t);
+    expect(rows).toHaveLength(200);
+    expect(rows[0].scope).toBe('u0');
+    for (const body of [{}, { scope: 'ops' }, { scope: '', network: 'x' }, { scope: 1, network: 'x' }]) {
+      expect((await unlock(t, body)).status).toBe(400);
     }
   });
 });
@@ -358,6 +546,8 @@ describe('概况', () => {
         },
         { id: 3, name: 'empty', createdAt: START + 3000, usedBytes: 0, records: 0, lastSeenAt: null, devices: [] },
       ],
+      failures: [],
+      service: { build: SERVICE_BUILD, schema: { current: 4, latest: 4 } },
     });
   });
 
@@ -526,6 +716,25 @@ describe('删账号、移除设备', () => {
     for (const id of ['0', 'abc', '1.5', '-1', '01']) {
       expect((await t.call('DELETE', `/admin/api/accounts/${id}`)).status, id).toBe(400);
     }
+  });
+
+  it('清空账号：记录、会话删掉，序号和空间归零，账号保留，别的账号不受影响', async () => {
+    const t = setup();
+    const a = await t.register('ops', 1);
+    const b = await t.register('dev', 2);
+    await t.push(a, [rec('x', START), rec('y', START)]);
+    await t.push(b, [rec('z', START)]);
+    await t.login();
+    expect((await t.call('POST', '/admin/api/accounts/1/clear')).status).toBe(204);
+    expect((await t.call('GET', '/v1/account', { token: a })).status).toBe(401);
+    const { accounts } = (await t.call('GET', '/admin/api/overview')).json;
+    expect(accounts[0]).toMatchObject({ name: 'ops', records: 0, usedBytes: 0, devices: [] });
+    expect(accounts[1]).toMatchObject({ name: 'dev', records: 1 });
+    expect(t.raw.prepare('SELECT seq FROM accounts WHERE id = 1').get()).toEqual({ seq: 0 });
+    // 原来的同步密码照样能登录
+    expect((await t.userLogin('ops', 1)).status).toBe(200);
+    expect((await t.call('POST', '/admin/api/accounts/999/clear')).status).toBe(204);
+    expect((await t.call('POST', '/admin/api/accounts/abc/clear')).status).toBe(400);
   });
 
   it('移除设备：只吊销那台设备在这个账号下的令牌', async () => {
@@ -745,8 +954,12 @@ describe('页面', () => {
   it('文案照设计稿', () => {
     for (const text of [
       '管理密码在部署同步服务时设置，与各账号的同步密码无关。',
-      '单击账号查看其设备',
-      '修改邀请码不影响已注册的账号。',
+      '登录锁定',
+      '备份与恢复',
+      '管理密码',
+      '恢复备份…',
+      '升级数据库…',
+      '至少 8 个字符',
       '备份文件包含全部账号的数据，可用于恢复本服务。数据保持加密状态，服务器无法读取内容。',
       'Cloudflare 另外自动保留最近 30 天的恢复点，可恢复到其中任一时间。恢复方法见部署文档。',
       '备份文件中有账号名、设备名和同步时间，请妥善保管。',
@@ -756,6 +969,9 @@ describe('页面', () => {
       expect(ADMIN_HTML).toContain(text);
     }
     expect(ADMIN_HTML).not.toContain('迁移');
+    // 2026-12-23 起少写说明
+    expect(ADMIN_HTML).not.toContain('单击账号查看其设备');
+    expect(ADMIN_HTML).not.toContain('修改邀请码不影响已注册的账号。');
     for (const text of [
       '任何知道服务器地址的人均可注册账号。',
       '该设备将退出云同步，重新登录后才能继续同步。该设备上已有的数据不会被删除。',

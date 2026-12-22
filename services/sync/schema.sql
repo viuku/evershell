@@ -59,3 +59,48 @@ CREATE TABLE IF NOT EXISTS auth_failures (
 
 CREATE INDEX IF NOT EXISTS auth_failures_scope ON auth_failures (scope, at);
 CREATE INDEX IF NOT EXISTS auth_failures_network ON auth_failures (network, at);
+
+-- 0004：网页后台「恢复备份」的暂存表（docs/specs/sync-admin.md「恢复备份」）。平时是空的
+CREATE TABLE IF NOT EXISTS restore_accounts (
+  id INTEGER PRIMARY KEY,
+  name TEXT,
+  verifier TEXT,
+  salt TEXT,
+  kdf TEXT,
+  wrapped_key TEXT,
+  seq INTEGER,
+  used_bytes INTEGER,
+  created_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS restore_sessions (
+  token_hash TEXT PRIMARY KEY,
+  account_id INTEGER,
+  device_id TEXT,
+  device_name TEXT,
+  platform TEXT,
+  created_at INTEGER,
+  last_seen_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS restore_records (
+  account_id INTEGER,
+  collection TEXT,
+  id TEXT,
+  hlc TEXT,
+  deleted INTEGER,
+  data TEXT,
+  size INTEGER,
+  seq INTEGER,
+  PRIMARY KEY (account_id, collection, id)
+);
+
+CREATE TABLE IF NOT EXISTS restore_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS restore_state (
+  id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL
+);

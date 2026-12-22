@@ -5,6 +5,8 @@ import type { Context } from 'hono';
 
 /** GET /v1/info 返回的服务版本，备份文件头里也写它 */
 export const SERVICE_VERSION = 1;
+/** 发布日期，管理后台「服务」里显示。每次改了同步服务，部署前改成当天 */
+export const SERVICE_BUILD = '2026-12-23';
 
 export const MSG_UNAUTHORIZED = '登录已失效，请重新登录';
 export const MSG_TOO_MANY_ATTEMPTS = '登录失败次数过多，请 15 分钟后重试';

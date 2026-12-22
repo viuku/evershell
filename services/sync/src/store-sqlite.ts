@@ -27,6 +27,8 @@ export function sqliteStore(target: string | DatabaseSync): { store: Store; clos
   const run = (s: Stmt) => prepare(s.sql).all(...s.params) as Row[];
 
   const driver: SqlDriver = {
+    // 上面刚执行过 schema.sql，永远是最新版
+    tracksMigrations: false,
     async all(stmt) {
       return run(stmt);
     },
