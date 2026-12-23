@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, readConfig, type Config, type Resolved } from '../src/app.ts';
 import { cloudflareClientIp } from '../src/limit.ts';
 import type { Store } from '../src/store.ts';
+import { PULL } from '../src/store-sql.ts';
 import { sqliteStore } from '../src/store-sqlite.ts';
 
 const PEPPER = 'test-pepper-0123456789abcdef-0123456789';
@@ -772,6 +773,18 @@ describe('拉取', () => {
     const p4 = await t.pull(a, '?since=4');
     expect(p4.json).toMatchObject({ seq: 5, more: false });
     expect(p4.json.records.map((r: { id: string }) => r.id)).toEqual(['d']);
+  });
+
+  it('查询先取出这一页、再按序号逐条查记录，不遍历账号的全部记录', () => {
+    // D1 免费版按读过的行数算额度。计划要是反过来（先遍历账号的全部记录，每条再把这一页对一遍），
+    // 没有新内容的一次拉取也要读「记录数 × 3」行：462 条记录、每 30 秒拉一次，一天就用掉每日 500 万行的八成
+    // （2026-12-23 线上实测，docs/handbook/pitfalls.md）
+    const t = setup();
+    const plan = t.raw
+      .prepare(`EXPLAIN QUERY PLAN ${PULL}`)
+      .all(1, 0, 501, 4 * 1024 * 1024)
+      .map((row) => String(row.detail));
+    expect(plan.filter((line) => / r /.test(line))).toEqual(['SEARCH r USING INDEX records_seq (account_id=? AND seq=?)']);
   });
 
   it('参数不对回 invalid', async () => {
