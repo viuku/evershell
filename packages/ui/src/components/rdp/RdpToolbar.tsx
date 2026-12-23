@@ -80,6 +80,23 @@ export function RdpToolbar(props: Props) {
     if (w !== barWidth) setBarWidth(w);
   });
 
+  // 滑出期间盯着指针：在工具栏、横条之外动了或按下了，就照「离开」处理。只靠工具栏自己的离开事件不够（见 ToolbarReveal.away）
+  const handleRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!revealed) return;
+    const check = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (barRef.current?.contains(target) || handleRef.current?.contains(target))) return;
+      reveal.current?.away();
+    };
+    document.addEventListener('pointermove', check, true);
+    document.addEventListener('pointerdown', check, true);
+    return () => {
+      document.removeEventListener('pointermove', check, true);
+      document.removeEventListener('pointerdown', check, true);
+    };
+  }, [revealed]);
+
   const visible = !dragging && (pinned || revealed || focusWithin);
   const bolt = boltAction(status);
 
@@ -138,6 +155,7 @@ export function RdpToolbar(props: Props) {
   return (
     <>
       <button
+        ref={handleRef}
         type="button"
         className={`rdp-tb__handle${dragging ? ' rdp-tb__handle--drag' : ''}`}
         style={{ left: handleLeft(pos, viewWidth) }}

@@ -66,13 +66,15 @@ dependencies = [
 
 [[package]]
 name = "airhand-ctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-link",
  "airhand-proto",
+ "bytes",
  "hp-control",
  "hp-enroll",
  "log",
+ "png",
  "quinn",
  "rustls",
  "sha2 0.11.3",
@@ -1843,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "evershell-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-ctl",
  "airhand-link",
@@ -1882,6 +1884,7 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-video-toolbox",
  "percent-encoding",
+ "png",
  "rcgen",
  "rdp-core",
  "serde",
@@ -1900,14 +1903,14 @@ dependencies = [
 
 [[package]]
 name = "evershell-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-dock",
  "airhand-link",
  "airhand-proto",
  "anyhow",
- "arboard",
  "bytes",
+ "evershell-host-arboard",
  "fast_image_resize",
  "hp-control",
  "hp-enroll",
@@ -1933,8 +1936,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "evershell-host-arboard"
+version = "0.0.0"
+dependencies = [
+ "arboard",
+ "log",
+]
+
+[[package]]
 name = "evershell-host-setup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sha2 0.11.3",
  "windows",
@@ -2645,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "hp-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "curve25519-dalek 4.1.3",
  "getrandom 0.3.4",
@@ -2661,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "hp-enroll"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.3.4",
@@ -2678,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "hp-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-ctl",
  "airhand-link",
@@ -2702,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "hp-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airhand-ctl",
  "airhand-link",
@@ -5189,7 +5200,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6180,7 +6191,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "encoding_rs",
@@ -6248,7 +6259,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -7230,7 +7241,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",

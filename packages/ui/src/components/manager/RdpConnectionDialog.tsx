@@ -322,9 +322,8 @@ export function RdpConnectionDialog({ backend, target, onClose, onSaved, onStrea
             <div className="edit__stack">
               <label className="check">
                 <input type="checkbox" checked={form.rdp.clipboard} onChange={(e) => patchRdp({ clipboard: e.target.checked })} />
-                与本机共享文字
+                与本机共享剪贴板
               </label>
-              <span className="muted edit__hint">在本机复制的文字可粘贴到远程计算机中，反之亦然</span>
             </div>
             <label htmlFor="r-audio" className="lbl">
               声音
@@ -559,7 +558,6 @@ function StreamPage({
           <input type="checkbox" checked={value.lockOnDisconnect} onChange={(e) => onChange({ lockOnDisconnect: e.target.checked })} />
           锁定计算机
         </label>
-        <span className="muted edit__hint">{value.lockOnDisconnect ? '仅在主动断开时锁定；网络中断或本机睡眠时无法锁定' : '未勾选时，断开后屏幕保持解锁状态'}</span>
       </div>
       <span className="edit__rule" />
       <span className="lbl">授权</span>

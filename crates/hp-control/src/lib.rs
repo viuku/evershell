@@ -1,5 +1,5 @@
 //! 控制通道：已授权（已配对）的主控端经被控端的同一个端口（QUIC，ALPN [`ALPN`]）查询状态、临时改显示设置、
-//! 撤销自己的授权。
+//! 撤销自己的授权、设置断开时锁屏、把自己正连着的远程桌面会话接到那台电脑的屏幕上。
 //!
 //! ## 鉴权
 //!
@@ -34,6 +34,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
+
+mod handover;
+
+pub use handover::{
+    HANDOVER_CALL_WAIT, HANDOVER_DRIVE, HANDOVER_FILE, HANDOVER_HOST_LIMIT, HANDOVER_TEXT_LEN, HANDOVER_TOKEN_LEN,
+    HandoverToken,
+};
 
 /// 和内嵌中继、登记同一个端口，按 ALPN 分流
 pub const ALPN: &[u8] = b"evershell-control/1";
@@ -84,6 +91,18 @@ pub enum Request {
     Restore,
     /// 撤销本机的授权：被控端从已配对列表里删掉本机，正在进行的会话结束
     RevokeSelf,
+    /// 本机这一路连接结束时，被控端要不要锁屏。只对这一次连接有效（不落盘），只有它的会话在进行时才接受；
+    /// 断线后重连上来的沿用，再发一次就改掉；同一把公钥同时有几路连接时，任何一路要锁就锁。旧版被控端不认识：先看 [`Response::Status`] 的 `features`
+    /// 里有没有 [`Response::LOCK_ON_DISCONNECT`]，没有就不要发（对方会直接断开控制通道）
+    LockOnDisconnect { lock: bool },
+    /// 本机马上要主动断开：按上一条的设置，现在就锁屏，不等重连。回 [`Response::Left`]，说清锁上了没有：没设过、设的是
+    /// 不锁、还有别的主控端连着时都不锁。和上一条同一项 `features`
+    Leaving,
+    /// 把本机正连着的那个远程桌面会话接到那台电脑的屏幕上（不输密码、不锁屏）。被控端核对两件事都通过才接：会话的
+    /// 账户就是本机登记时验证过的那个；那条远程桌面连接的虚拟盘里有同一个口令（见 [`HandoverToken`]，发请求之前就要
+    /// 放好）。拿不准的一律回 [`Response::Error`]，主控端退回输密码的流程。旧版被控端不认识：先看 `features` 里有没有
+    /// [`Response::RDP_HANDOVER`]。要等很久，最多 [`HANDOVER_CALL_WAIT`]
+    HandOver { token: HandoverToken },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,9 +142,15 @@ pub enum Response {
         airhand_version: String,
         /// 本机的会话是不是正在进行
         session_active: bool,
+        /// 被控端会的、版本 1 之后加的事（见 [`Response::all_features`]）。旧版被控端不带这一项，读成空的；
+        /// 旧版主控端不认识这一项，忽略
+        #[serde(default)]
+        features: Vec<String>,
     },
     Displays(Vec<Display>),
     Done,
+    /// [`Request::Leaving`] 的回答。`locked`：被控端锁了屏，而且看到锁上了。不是真的话，要锁的主控端自己发锁屏键
+    Left { locked: bool },
     /// `code` 是给程序判断的种类（见 [`codes`]），`message` 给日志
     Error { code: String, message: String },
 }
@@ -144,9 +169,35 @@ pub mod codes {
     pub const FAILED: &str = "failed";
     /// 被控端暂时做不了（会话进程不在等）
     pub const UNAVAILABLE: &str = "unavailable";
+    /// 交接：没有符合条件的远程桌面会话
+    pub const NOT_FOUND: &str = "not-found";
+    /// 交接：会话锁着
+    pub const LOCKED: &str = "locked";
+    /// 交接：那台电脑的屏幕上登录着用户，或者符合条件的会话不止一个
+    pub const BUSY: &str = "busy";
+    /// 交接：核对不过（口令不一致、配对记录里没有可用的账户标识）
+    pub const DENIED: &str = "denied";
+    /// 交接：请求过于频繁，或者正在处理另一个
+    pub const RATE_LIMITED: &str = "rate-limited";
 }
 
 impl Response {
+    /// `features` 里的一项：会 [`Request::LockOnDisconnect`] 和 [`Request::Leaving`]
+    pub const LOCK_ON_DISCONNECT: &str = "lock-on-disconnect";
+
+    /// `features` 里的一项：会话进程接了剪贴板文件的管道，主控端公告的文件能在那台电脑上粘贴。没有这一项的旧版
+    /// 收到文件公告后粘贴不出来，主控端就不公告（只看有没有接，图标程序当时在不在运行不算）
+    pub const CLIPBOARD_FILES: &str = "clipboard-files";
+
+    /// `features` 里的一项：会 [`Request::HandOver`]
+    pub const RDP_HANDOVER: &str = "rdp-handover";
+
+    /// 这一版被控端会的、版本 1 之后加的全部事项，填进 [`Response::Status`] 的 `features`。控制协议的版本号
+    /// 不为它们改动：版本不同时两端互相拒绝，旧版被控端就连不上控制通道了
+    pub fn all_features() -> Vec<String> {
+        vec![Self::LOCK_ON_DISCONNECT.into(), Self::CLIPBOARD_FILES.into(), Self::RDP_HANDOVER.into()]
+    }
+
     pub fn error(code: &str, message: impl Into<String>) -> Self {
         Self::Error {
             code: code.into(),

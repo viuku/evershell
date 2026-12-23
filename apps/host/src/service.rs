@@ -6,6 +6,8 @@
 //!   见 ipc.rs）；控制台会话变了（切换用户、注销回到登录界面）就把它挪过去；它意外退出就按退避
 //!   （1 → 30 秒，运行超过一分钟从头算）重新启动。做法照 airhand v0.5.1 的 `winsvc/service.rs`。
 //! - 命名管道 [`ipc::CONTROL_PIPE`]（只许系统和管理员）上回答命令行的 `status`、`paired`、`revoke`。
+//! - 把远程桌面会话接到屏幕上以后，等不到主控端连上来就让会话进程锁屏，锁不了就自己断开那个会话（规则在 hp-host 的
+//!   `Guard`；状态放在这里，会话进程重启不影响；服务自己崩溃了靠状态目录里的标记接着办）。
 //! - 有新的主控端登记成功、撤销了谁，马上推给会话进程。
 
 use std::fs::File;
@@ -49,9 +51,9 @@ use windows::core::{HSTRING, PWSTR};
 use crate::ipc::{self, FromAgent, PairedRow, Request, Response, ToAgent};
 use crate::stats::{AgentStats, StatsLayer};
 use crate::vault::{DpapiHostKey, Vault};
-use crate::{common, install, secure};
+use crate::{common, install, pipeserve, secure};
 
-pub const SERVICE_NAME: &str = "EverShellHost";
+pub use crate::trayipc::SERVICE_NAME;
 
 struct SendHandle(SERVICE_STATUS_HANDLE);
 unsafe impl Send for SendHandle {}
@@ -146,24 +148,61 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         Ok(()) => NO_ERROR.0,
         Err(e) => {
             error!("服务启动失败：{e:#}");
+            event_log(&format!("服务启动失败：{e:#}"));
             1064 // ERROR_EXCEPTION_IN_SERVICE
         }
     };
     report(SERVICE_STOPPED, code, Duration::ZERO);
 }
 
+/// 记一条错误到 Windows 的「应用程序」事件日志。服务启动失败时用：状态目录不可信时我们自己的日志没有地方写
+fn event_log(text: &str) {
+    use windows::Win32::System::EventLog::{
+        DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+    };
+    let text = HSTRING::from(text);
+    unsafe {
+        if let Ok(h) = RegisterEventSourceW(None, &HSTRING::from(SERVICE_NAME)) {
+            let _ = ReportEventW(h, EVENTLOG_ERROR_TYPE, 0, 1, None, 0, Some(&[windows::core::PCWSTR(text.as_ptr())]), None);
+            let _ = DeregisterEventSource(h);
+        }
+    }
+}
+
 /// 当前会话进程，和服务的其余部分共用
-#[derive(Default)]
 struct AgentShared {
     writer: Mutex<Option<File>>,
     stats: Mutex<AgentStats>,
     info: Mutex<Option<(u32, u32, Instant)>>, // (会话, 进程号, 启动时间)
-    /// 转给会话进程、还在等回答的显示设置请求
+    /// 起好了（报过第一次状态）的会话进程的进程号，0 是没有
+    ready: AtomicU32,
+    /// 转给会话进程、还在等回答的请求（显示设置、断开时锁屏）
     pending: Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<hp_control::Response>>>,
     next_id: std::sync::atomic::AtomicU64,
+    /// 接到屏幕上的桌面由谁锁
+    guard: hp_host::Guard,
 }
 
 impl AgentShared {
+    /// `dir`：状态目录
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            writer: Mutex::default(),
+            stats: Mutex::default(),
+            info: Mutex::default(),
+            ready: AtomicU32::default(),
+            pending: Mutex::default(),
+            next_id: Default::default(),
+            guard: hp_host::Guard::open(dir),
+        }
+    }
+
+    /// 起好了的会话进程在哪个会话里
+    fn ready_session(&self) -> Option<u32> {
+        let (session, pid, _) = (*self.info.lock().unwrap())?;
+        (self.ready.load(Ordering::Acquire) == pid).then_some(session)
+    }
+
     fn send(&self, msg: &ToAgent) {
         let mut w = self.writer.lock().unwrap();
         if let Some(f) = w.as_mut()
@@ -176,7 +215,9 @@ impl AgentShared {
 
 fn run() -> Result<()> {
     let dir = secure::state_dir()?;
-    secure::ensure_dir(&dir, secure::STATE_SDDL)?;
+    // 里面的已配对列表决定谁能控制这台电脑：先核对目录是不是安装时建的那个，不是就不启动（这时日志也不往里写，
+    // 只记进 Windows 的事件日志）。一直占着它，直到服务停止
+    let _held = crate::statedir::Place::system()?.hold()?;
     let service_stats: crate::stats::Shared = Arc::default();
     crate::logging::init(&dir.join("logs"), "service.log", false, Some(StatsLayer(service_stats.clone())))
         .context("无法打开日志")?;
@@ -185,16 +226,19 @@ fn run() -> Result<()> {
         .enable_all()
         .build()
         .context("无法创建异步运行时")?;
-    let r = rt.block_on(serve(Vault { dir }, service_stats));
+    let agent = Arc::new(AgentShared::new(dir.clone()));
+    let r = rt.block_on(serve(Vault { dir }, service_stats, agent.clone()));
     if let Err(e) = &r {
         error!("服务退出：{e:#}");
+        // 没能启动（例如端口被占）：上次留下的、没锁的桌面这一次也没有会话进程来锁，服务自己断开它
+        agent.guard.rescue(&Screen(agent.clone()));
     }
     rt.shutdown_timeout(Duration::from_secs(5));
     info!("服务已停止");
     r
 }
 
-async fn serve(vault: Vault, service_stats: crate::stats::Shared) -> Result<()> {
+async fn serve(vault: Vault, service_stats: crate::stats::Shared, agent: Arc<AgentShared>) -> Result<()> {
     let config = vault.config()?;
     let paired = Arc::new(hp_host::FilePairedStore::open(
         vault.path("paired.json"),
@@ -209,19 +253,27 @@ async fn serve(vault: Vault, service_stats: crate::stats::Shared) -> Result<()> 
     cfg.listen = (std::net::Ipv6Addr::UNSPECIFIED, config.port).into();
     cfg.server_key = Some(vault.server_key()?);
     // 控制通道的处理函数要用到 HostCore（撤销）和会话进程：起来以后再放进去
-    let agent = Arc::new(AgentShared::default());
     let core_cell: Arc<OnceLock<Arc<HostCore>>> = Arc::default();
     cfg.control = Some(control_handler(core_cell.clone(), agent.clone()));
     let core = Arc::new(HostCore::start(cfg).context("无法启动内嵌中继")?);
     let _ = core_cell.set(core.clone());
     info!(port = core.local_addr().port(), paired = core.paired().len(), "内嵌中继和登记服务已启动");
     report(SERVICE_RUNNING, NO_ERROR.0, Duration::ZERO);
+    // 已经有人登录的会话里还没有图标程序的（刚安装、刚升级）：以该用户的身份拉起来（见 tray_launch.rs）
+    crate::tray_launch::spawn();
 
     let hello = {
         let core = core.clone();
         let actions = config.device_actions.clone();
         Arc::new(move || hello(&core, &actions)) as Arc<dyn Fn() -> ToAgent + Send + Sync>
     };
+    {
+        let agent = agent.clone();
+        std::thread::Builder::new()
+            .name("evershell-guard".into())
+            .spawn(move || guard_desktop(&agent, &agent.guard))
+            .context("无法创建线程")?;
+    }
     let sup = {
         let agent = agent.clone();
         tokio::task::spawn_blocking(move || supervise(&agent, &*hello))
@@ -286,6 +338,8 @@ fn hello(core: &HostCore, actions: &[String]) -> ToAgent {
         identity: airhand_link::secure::hex(airhand_link::host::Gate::identity(&*gate).private()),
         paired: keys(&gate),
         device_actions: actions.to_vec(),
+        // 由 spawn_agent 按它所在的会话填
+        unattended: false,
     }
 }
 
@@ -377,9 +431,70 @@ fn supervise(shared: &Arc<AgentShared>, hello: &(dyn Fn() -> ToAgent + Send + Sy
             None => std::thread::sleep(Duration::from_millis(500)),
         }
     }
+    // 从这里起不再接受新的接管；已经接过来、还没有着落的，服务自己断开它。断不开时下面停会话进程，它退出之前还会锁一次
+    shared.guard.stop(&Screen(shared.clone()));
     if let Some(a) = agent {
         info!("停止会话进程");
         a.stop(shared);
+    }
+}
+
+/// 接管以后的兜底（hp-host 的 `Guard`）要的系统接口，和会话进程那一头
+struct Screen(Arc<AgentShared>);
+
+impl hp_host::guard::Desktop for Screen {
+    fn console(&self) -> Option<u32> {
+        let c = unsafe { WTSGetActiveConsoleSessionId() };
+        (c != NO_SESSION && c != 0).then_some(c)
+    }
+    fn locked(&self, session: u32) -> Option<bool> {
+        crate::handover::locked(session)
+    }
+    fn logon_time(&self, session: u32) -> Option<i64> {
+        crate::handover::logon_time(session)
+    }
+    fn agent(&self) -> Option<(u32, bool)> {
+        let session = self.0.ready_session()?;
+        Some((session, self.0.stats.lock().unwrap().attended))
+    }
+    fn ask_lock(&self) {
+        self.tell(ToAgent::NobodyCame);
+    }
+    fn stop_waiting(&self) {
+        self.tell(ToAgent::StopWaiting);
+    }
+    fn disconnect(&self, session: u32) -> Result<(), String> {
+        crate::handover::disconnect(session)
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn unix_now(&self) -> u64 {
+        common::unix_now()
+    }
+    /// 只在服务停止时用：每次都告诉服务管理器还在停，不然它会当作卡住了
+    fn pause(&self, d: Duration) {
+        report(SERVICE_STOP_PENDING, NO_ERROR.0, Duration::from_secs(15));
+        std::thread::sleep(d);
+    }
+}
+
+impl Screen {
+    /// 另起线程发：会话进程卡住、不读管道时写会一直等，不能把看着桌面的线程拖住
+    fn tell(&self, msg: ToAgent) {
+        let shared = self.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("evershell-tell-agent".into())
+            .spawn(move || shared.send(&msg));
+    }
+}
+
+/// 接管以后没有着落的桌面，每半秒看一次。单独一个线程，不受起停会话进程的影响
+fn guard_desktop(shared: &Arc<AgentShared>, guard: &hp_host::Guard) {
+    let screen = Screen(shared.clone());
+    while !STOPPING.load(Ordering::Acquire) {
+        guard.watch(&screen);
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -498,10 +613,16 @@ fn spawn_agent(
 
         let mut writer = File::from_raw_handle(to_agent.0.0);
         std::mem::forget(to_agent);
-        ipc::write_frame(&mut writer, &hello()).context("无法把启动信息交给会话进程")?;
+        let mut first = hello();
+        if let ToAgent::Hello { unattended, .. } = &mut first {
+            *unattended = shared.guard.waiting(session);
+        }
+        ipc::write_frame(&mut writer, &first).context("无法把启动信息交给会话进程")?;
         *shared.writer.lock().unwrap() = Some(writer);
         *shared.info.lock().unwrap() = Some((session, pi.dwProcessId, Instant::now()));
         *shared.stats.lock().unwrap() = AgentStats::default();
+        shared.ready.store(0, Ordering::Release);
+        let pid = pi.dwProcessId;
 
         // 会话进程的回报
         let mut reader = File::from_raw_handle(from_agent.0.0);
@@ -513,7 +634,12 @@ fn spawn_agent(
                 while let Ok(m) = ipc::read_frame::<FromAgent>(&mut reader) {
                     match m {
                         FromAgent::Status(st) => {
+                            s.ready.store(pid, Ordering::Release);
                             let mut cur = s.stats.lock().unwrap();
+                            // 只看「刚说了锁不锁」这一下：接管之前说过的不算
+                            if st.settled && !cur.settled {
+                                s.guard.settled(session);
+                            }
                             // 「谁在控制本机」变了：记一笔（图标程序的变色就是跟着它）
                             if cur.active != st.active {
                                 info!(
@@ -541,11 +667,12 @@ fn spawn_agent(
     }
 }
 
-/// 控制通道（hp-control）的请求：状态和撤销在服务里答，显示设置转给会话进程
+/// 控制通道（hp-control）的请求：状态、撤销、交接在服务里答，其余（显示设置、断开时锁屏）转给会话进程
 fn control_handler(core: Arc<OnceLock<Arc<HostCore>>>, agent: Arc<AgentShared>) -> hp_host::ControlHandler {
     use hp_control::{Request, Response, codes};
-    Arc::new(move |key, req| {
-        let (core, agent) = (core.clone(), agent.clone());
+    let desk: Arc<hp_host::handover::Desk> = Arc::default();
+    Arc::new(move |hp_host::Caller { key, conn }, req| {
+        let (core, agent, desk) = (core.clone(), agent.clone(), desk.clone());
         Box::pin(async move {
             let Some(core) = core.get().cloned() else {
                 return Response::error(codes::UNAVAILABLE, "服务还没准备好");
@@ -556,6 +683,7 @@ fn control_handler(core: Arc<OnceLock<Arc<HostCore>>>, agent: Arc<AgentShared>) 
                     program_version: hp_host::PROGRAM_VERSION.into(),
                     airhand_version: hp_enroll::AIRHAND_VERSION.into(),
                     session_active: agent.stats.lock().unwrap().active.contains(&hex),
+                    features: Response::all_features(),
                 },
                 Request::RevokeSelf => match core.revoke(&key) {
                     Ok(_) => {
@@ -565,6 +693,7 @@ fn control_handler(core: Arc<OnceLock<Arc<HostCore>>>, agent: Arc<AgentShared>) 
                     }
                     Err(e) => Response::error(codes::FAILED, e.to_string()),
                 },
+                Request::HandOver { token } => hand_over(core, agent, &desk, key, token).await,
                 request => {
                     let id = agent.next_id.fetch_add(1, Ordering::Relaxed);
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -573,7 +702,7 @@ fn control_handler(core: Arc<OnceLock<Arc<HostCore>>>, agent: Arc<AgentShared>) 
                         agent.pending.lock().unwrap().remove(&id);
                         return Response::error(codes::UNAVAILABLE, "会话进程没有在运行");
                     }
-                    agent.send(&ToAgent::Display { id, key: hex, request });
+                    agent.send(&ToAgent::Display { id, key: hex, conn, request });
                     match tokio::time::timeout(Duration::from_secs(15), rx).await {
                         Ok(Ok(r)) => r,
                         _ => {
@@ -587,167 +716,214 @@ fn control_handler(core: Arc<OnceLock<Arc<HostCore>>>, agent: Arc<AgentShared>) 
     })
 }
 
-/// 通知区域图标程序的请求（见 trayipc.rs）：只回答当前控制台会话里的人
-async fn tray_server(core: Arc<HostCore>, agent: Arc<AgentShared>) {
-    use crate::trayipc::{self, Device, TrayRequest, TrayResponse};
-    use std::os::windows::io::AsRawHandle;
-    use tokio::net::windows::named_pipe::ServerOptions;
-    use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
-    // 交互式登录的用户（IU）能连；是不是控制台会话由下面核对
-    let attrs = match secure::security_attrs("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)") {
-        Ok(a) => a,
-        Err(e) => {
-            error!("无法建图标程序管道的权限：{e:#}");
-            return;
+/// 把这台主控端正连着的远程桌面会话接到屏幕上。规则在 hp-host 的 `handover`，系统接口在 handover.rs。
+/// 主控端中途走了，这个 future 会被丢掉（见 hp-host 的 `handle_control`）：还没接管的就不接了，已经接了的只再等
+/// 一小会儿就锁屏（见 hp-host 的 `HURRY`）
+async fn hand_over(
+    core: Arc<HostCore>,
+    agent: Arc<AgentShared>,
+    desk: &Arc<hp_host::handover::Desk>,
+    key: [u8; 32],
+    token: hp_control::HandoverToken,
+) -> hp_control::Response {
+    use hp_control::{Response, codes};
+    use hp_host::handover::{self, Refusal};
+
+    /// `cancelled`：不要再接管。`gone`：发请求的那条连接断了；超时不算，那时主控端收得到回答，马上会来连
+    #[derive(Default)]
+    struct OnDrop {
+        cancelled: Arc<AtomicBool>,
+        gone: Arc<AtomicBool>,
+        answered: bool,
+    }
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.cancelled.store(true, Ordering::Release);
+            if !self.answered {
+                self.gone.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let who = common::short(&key);
+    let result = match desk.begin(&key, Instant::now()) {
+        Err(r) => Err(r),
+        Ok(ticket) => {
+            let mut request = OnDrop::default();
+            let (cancelled, gone) = (request.cancelled.clone(), request.gone.clone());
+            let (a, b) = (agent.clone(), agent.clone());
+            let mut sys = crate::handover::Windows {
+                who: who.clone(),
+                agent: move || agent.ready_session(),
+                watch: move |t: &handover::Target| a.guard.begin(t.session, t.logon_time, gone.clone(), &Screen(a.clone())),
+                returned: move |session| b.guard.connect_returned(session, Instant::now()),
+            };
+            let work = tokio::task::spawn_blocking(move || {
+                // 干活的线程拿着名额：这边等不及先回答了，在它做完之前也不接下一个
+                let _ticket = ticket;
+                let sid = || core.paired().into_iter().find(|e| e.key == key).and_then(|e| e.sid);
+                let stop = || cancelled.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire);
+                handover::run(&mut sys, &token, &sid, &stop)
+            });
+            let result = match tokio::time::timeout(hp_control::HANDOVER_HOST_LIMIT, work).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err(Refusal::new(codes::UNAVAILABLE, "处理时出错")),
+                Err(_) => Err(Refusal::new(codes::UNAVAILABLE, "超时")),
+            };
+            request.answered = true;
+            result
         }
     };
-    let mut first = true;
-    loop {
-        let server = unsafe {
-            let mut sa = attrs.attrs;
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(trayipc::TRAY_PIPE, &mut sa as *mut _ as *mut _)
-        };
-        let mut server = match server {
-            Ok(s) => s,
-            Err(e) => {
-                error!("无法建图标程序的管道（可能被别的程序占了这个名字）：{e}");
-                return;
-            }
-        };
-        first = false;
-        if server.connect().await.is_err() {
-            continue;
+    match result {
+        Ok(t) => {
+            info!(key = %who, session = t.session, "已把远程桌面会话接到屏幕上");
+            Response::Done
         }
-        let (core, agent) = (core.clone(), agent.clone());
-        tokio::spawn(async move {
-            let mut client_session = u32::MAX;
-            let ok = unsafe {
-                GetNamedPipeClientSessionId(
-                    windows::Win32::Foundation::HANDLE(server.as_raw_handle()),
-                    &mut client_session,
-                )
-                .is_ok()
-            };
-            let console = unsafe { WTSGetActiveConsoleSessionId() };
-            let Ok(req) = ipc::read_frame_async::<TrayRequest>(&mut server).await else {
-                return;
-            };
-            let devices = || -> Vec<Device> {
-                core.paired()
-                    .into_iter()
-                    .map(|e| Device {
-                        id: airhand_link::secure::hex(&e.key[..6]),
-                        name: e.device,
-                        account: e.account,
-                        enrolled_at: e.enrolled_at,
-                    })
-                    .collect()
-            };
-            let resp = if !ok || client_session != console {
-                TrayResponse::Error("只有登录在这台电脑前的用户可以操作".into())
-            } else {
-                match req {
-                    TrayRequest::Status => {
-                        let active = agent.stats.lock().unwrap().active.clone();
-                        let all = devices();
-                        let controlling = core
-                            .paired()
-                            .into_iter()
-                            .zip(all.iter().cloned())
-                            .filter(|(e, _)| active.contains(&airhand_link::secure::hex(&e.key)))
-                            .map(|(_, d)| d)
-                            .collect();
-                        TrayResponse::Status { controlling, devices: all }
-                    }
-                    TrayRequest::Disconnect => {
-                        agent.send(&ToAgent::KickAll);
-                        info!("电脑前的人断开了所有会话");
-                        TrayResponse::Done
-                    }
-                    TrayRequest::Revoke(id) => {
-                        let id = id.to_ascii_lowercase();
-                        let hit: Vec<[u8; 32]> = core
-                            .paired()
-                            .into_iter()
-                            .filter(|e| id.len() >= 8 && airhand_link::secure::hex(&e.key).starts_with(&id))
-                            .map(|e| e.key)
-                            .collect();
-                        if hit.len() != 1 {
-                            TrayResponse::Error("找不到这台设备".into())
-                        } else {
-                            match core.revoke(&hit[0]) {
-                                Ok(_) => {
-                                    agent.send(&ToAgent::Revoke(airhand_link::secure::hex(&hit[0])));
-                                    warn!(key = %common::short(&hit[0]), "电脑前的人撤销了一台设备的授权");
-                                    TrayResponse::Done
-                                }
-                                Err(e) => TrayResponse::Error(e.to_string()),
-                            }
-                        }
-                    }
-                    TrayRequest::Stop => {
-                        warn!("电脑前的人要求停止被控端");
-                        STOPPING.store(true, Ordering::Release);
-                        report(SERVICE_STOP_PENDING, NO_ERROR.0, Duration::from_secs(15));
-                        if let Some(w) = WAKE.get() {
-                            w.notify_waiters();
-                        }
-                        TrayResponse::Done
-                    }
-                }
-            };
-            let _ = ipc::write_frame_async(&mut server, &resp).await;
-        });
+        Err(r) => {
+            warn!(key = %who, code = r.code, "没有把远程桌面会话接到屏幕上：{}", r.message);
+            r.into()
+        }
     }
 }
 
-/// 命令行的 `status`、`paired`、`revoke`
+/// 通知区域图标程序的请求（见 trayipc.rs）：只回答当前控制台会话里的人，别的会话的不读它发来的东西
+///
+/// 管道的访问控制见 pipesec.rs：交互式登录的用户（IU）能连，只能读写数据、不能再建实例。名字被别人占着时持续重试，
+/// 连接数、长度、时间都有上限（见 pipeserve.rs）
+async fn tray_server(core: Arc<HostCore>, agent: Arc<AgentShared>) {
+    use crate::pipesec;
+    use crate::trayipc::{self, TrayRequest, TrayResponse};
+    let refused = || TrayResponse::Error("只有登录在这台电脑前的用户可以操作".into());
+    let o = pipeserve::Options {
+        what: "图标程序的管道",
+        retry: pipeserve::RETRY,
+        max: pipeserve::MAX_CONNECTIONS,
+        // 只有一句固定的话，不会编不出来
+        refusal: pipeserve::frame(&refused()).unwrap_or_default(),
+    };
+    let create = |first| pipesec::create(trayipc::TRAY_PIPE, first);
+    pipeserve::serve(o, create, at_console, move |mut pipe| {
+        let (core, agent) = (core.clone(), agent.clone());
+        async move {
+            let Ok(req) =
+                pipeserve::read_request::<TrayRequest>(&mut pipe, trayipc::MAX_REQUEST, pipeserve::IO_WAIT).await
+            else {
+                return;
+            };
+            // 等它说话的这几秒里可能切换了用户：再核对一次
+            let resp = if at_console(&pipe) { answer_tray(req, &core, &agent) } else { refused() };
+            let _ = pipeserve::write_reply(&mut pipe, &resp, pipeserve::IO_WAIT).await;
+        }
+    })
+    .await;
+}
+
+/// 对面的进程在不在当前控制台会话里。取不到会话号、正在切换会话时都不算
+fn at_console(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
+    use crate::clippipe::os;
+    os::accept_session(os::client_session(pipe), unsafe { WTSGetActiveConsoleSessionId() })
+}
+
+fn answer_tray(
+    req: crate::trayipc::TrayRequest,
+    core: &HostCore,
+    agent: &AgentShared,
+) -> crate::trayipc::TrayResponse {
+    use crate::trayipc::{Device, TrayRequest, TrayResponse};
+    match req {
+        TrayRequest::Status => {
+            let active = agent.stats.lock().unwrap().active.clone();
+            let paired = core.paired();
+            let devices: Vec<Device> = paired
+                .iter()
+                .map(|e| Device {
+                    id: airhand_link::secure::hex(&e.key[..6]),
+                    name: e.device.clone(),
+                    account: e.account.clone(),
+                    enrolled_at: e.enrolled_at,
+                })
+                .collect();
+            let controlling = paired
+                .iter()
+                .zip(&devices)
+                .filter(|(e, _)| active.contains(&airhand_link::secure::hex(&e.key)))
+                .map(|(_, d)| d.clone())
+                .collect();
+            TrayResponse::Status { controlling, devices }
+        }
+        TrayRequest::Disconnect => {
+            agent.send(&ToAgent::KickAll);
+            info!("电脑前的人断开了所有会话");
+            TrayResponse::Done
+        }
+        TrayRequest::Revoke(id) => {
+            let id = id.to_ascii_lowercase();
+            let hit: Vec<[u8; 32]> = core
+                .paired()
+                .into_iter()
+                .filter(|e| id.len() >= 8 && airhand_link::secure::hex(&e.key).starts_with(&id))
+                .map(|e| e.key)
+                .collect();
+            let [key] = hit[..] else {
+                return TrayResponse::Error("找不到这台设备".into());
+            };
+            match core.revoke(&key) {
+                Ok(_) => {
+                    agent.send(&ToAgent::Revoke(airhand_link::secure::hex(&key)));
+                    warn!(key = %common::short(&key), "电脑前的人撤销了一台设备的授权");
+                    TrayResponse::Done
+                }
+                Err(e) => TrayResponse::Error(e.to_string()),
+            }
+        }
+        TrayRequest::Stop => {
+            warn!("电脑前的人要求停止被控端");
+            STOPPING.store(true, Ordering::Release);
+            report(SERVICE_STOP_PENDING, NO_ERROR.0, Duration::from_secs(15));
+            if let Some(w) = WAKE.get() {
+                w.notify_waiters();
+            }
+            TrayResponse::Done
+        }
+    }
+}
+
+/// 命令行的 `status`、`paired`、`revoke`。ACL 只许系统和管理员，不用再核对是谁
 async fn control_server(
     core: Arc<HostCore>,
     agent: Arc<AgentShared>,
     service_stats: crate::stats::Shared,
     port: u16,
 ) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let attrs = match secure::security_attrs("D:P(A;;GA;;;SY)(A;;GA;;;BA)") {
-        Ok(a) => a,
-        Err(e) => {
-            error!("无法建控制管道的权限：{e:#}");
-            return;
-        }
-    };
-    let mut first = true;
-    loop {
-        let server = unsafe {
-            let mut sa = attrs.attrs;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    let create = |first: bool| -> std::io::Result<NamedPipeServer> {
+        let attrs = secure::security_attrs("D:P(A;;GA;;;SY)(A;;GA;;;BA)").map_err(std::io::Error::other)?;
+        let mut sa = attrs.attrs;
+        unsafe {
             ServerOptions::new()
                 .first_pipe_instance(first)
                 .reject_remote_clients(true)
                 .create_with_security_attributes_raw(ipc::CONTROL_PIPE, &mut sa as *mut _ as *mut _)
-        };
-        let mut server = match server {
-            Ok(s) => s,
-            Err(e) => {
-                error!("无法建控制管道（可能被别的程序占了这个名字）：{e}");
-                return;
-            }
-        };
-        first = false;
-        if server.connect().await.is_err() {
-            continue;
         }
+    };
+    let o = pipeserve::Options {
+        what: "命令行的控制管道",
+        retry: pipeserve::RETRY,
+        max: pipeserve::MAX_CONNECTIONS,
+        refusal: Vec::new(),
+    };
+    pipeserve::serve(o, create, |_| true, move |mut pipe| {
         let (core, agent, stats) = (core.clone(), agent.clone(), service_stats.clone());
-        tokio::spawn(async move {
-            let Ok(req) = ipc::read_frame_async::<Request>(&mut server).await else {
+        async move {
+            let Ok(req) = pipeserve::read_request::<Request>(&mut pipe, ipc::MAX_REQUEST, pipeserve::IO_WAIT).await
+            else {
                 return;
             };
             let resp = answer(req, &core, &agent, &stats, port).await;
-            let _ = ipc::write_frame_async(&mut server, &resp).await;
-        });
-    }
+            let _ = pipeserve::write_reply(&mut pipe, &resp, pipeserve::IO_WAIT).await;
+        }
+    })
+    .await;
 }
 
 async fn answer(

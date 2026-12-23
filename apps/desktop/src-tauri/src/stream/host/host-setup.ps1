@@ -112,8 +112,12 @@ Write-Installed 'before'
 # 退出码 1223 表示「没有放行」（同 Windows 的 ERROR_CANCELLED），1224 表示安装包被换过
 $GoQ = $Go -replace "'", "''"
 $SetupQ = $Setup -replace "'", "''"
+# 提升后的 PowerShell 是全新的进程：先把模块路径收回到系统目录，再用任何命令。不然第一条命令触发自动加载时，
+# 会先去使用者「文档」里的模块目录找同名模块，本机的普通程序放一个假的就能以管理员身份运行（2026-12-23 实测）。
+# 设环境变量和下面查放行标记都只用 .NET，不经过命令
 $Inner = "`$ErrorActionPreference='Stop';" +
-    "if (-not (Test-Path -LiteralPath '$GoQ')) { exit 1223 };" +
+    "`$env:PSModulePath=[System.IO.Path]::Combine([Environment]::SystemDirectory,'WindowsPowerShell\v1.0\Modules');" +
+    "if (-not [System.IO.File]::Exists('$GoQ')) { exit 1223 };" +
     "`$s=[System.Security.Cryptography.SHA256]::Create();" +
     "`$f=[System.IO.File]::Open('$SetupQ',[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::Read);" +
     "`$h=([BitConverter]::ToString(`$s.ComputeHash(`$f)) -replace '-','').ToLowerInvariant();" +

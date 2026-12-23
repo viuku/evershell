@@ -5,6 +5,8 @@
 //!   本机身份（[`Identity`]）、记下的被控端公钥、配对码由调用方提供和保存，这里不碰磁盘。
 //! - **事件**：[`Session::recv`] 交出解析、检查过的画面帧、光标、声音包和会话事件（[`Event`]）。
 //! - **命令**：确认帧（[`Session::ack`]，越早越好，直接影响对方的码率控制）、要关键帧、键鼠输入、断开。
+//! - **剪贴板**：文字和图片两个方向，文件只有本机 → 被控端（[`clip_files`]）。用 airhand 的 `Frontend::Desktop`，但不碰系统剪贴板：本机剪贴板由桌面端读写，
+//!   这里只当转接口（[`clipboard`]、docs/specs/stream-clipboard.md）。
 //!
 //! **服务器给的一切都当不可信输入**：媒体包在 [`packet`] 里按我们的上限检查；对方报来的文字（电脑名、
 //! 显示器名、编码器名、提示里的说明）截短并去掉控制字符。不合格的画面包不交出去，这里替调用方确认它、
@@ -12,14 +14,20 @@
 //!
 //! airhand 用 `tracing` 打日志，这里用 `log`；两者都不记画面、按键和密钥。
 
+pub mod clip_files;
+pub mod clip_image;
+pub mod clipboard;
 pub mod control;
 pub mod enroll;
 pub mod packet;
 pub mod stats;
 
 use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use airhand_link::controller::{
@@ -36,6 +44,9 @@ pub use airhand_proto::handshake::RoutePolicy;
 pub const AIRHAND_VERSION: &str = hp_enroll::AIRHAND_VERSION;
 /// 被控端的默认端口（UDP，登记、控制、airhand 共用）
 pub const DEFAULT_PORT: u16 = hp_enroll::DEFAULT_PORT;
+pub use bytes::Bytes;
+pub use clip_files::FileFailure;
+pub use clipboard::RemoteImage;
 pub use control::{ControlClient, ControlFailure};
 pub use enroll::{
     EnrollFailure, EnrollRequest, Enrollment, Probe, VersionCheck, check_versions, enroll, probe,
@@ -256,6 +267,27 @@ impl Controller {
             tx,
             queued: queued.clone(),
         });
+        let outbox = Arc::new(clipboard::Outbox::default());
+        let inbox = Arc::new(clipboard::Inbox::default());
+        // 剪贴板由桌面端读写，这里只当转接口（见 clipboard 模块）
+        let frontend = Frontend::Desktop {
+            clipboard: Box::new(clipboard::Bridge::new(
+                outbox.clone(),
+                inbox.clone(),
+                Arc::downgrade(&ui),
+            )),
+            sync: options.clipboard,
+        };
+        let notify = Arc::downgrade(&ui);
+        let files = clip_files::Offers::new(Arc::new(move |name| {
+            if let Some(ui) = notify.upgrade() {
+                let event = Event::ClipboardFileError {
+                    name: file_name(name),
+                    reason: FileFailure::Expired,
+                };
+                ui.push_or_drop(event, 0);
+            }
+        }));
         let opts = ConnectOptions {
             route: options.route,
             host_key: target.host_key.clone(),
@@ -267,7 +299,7 @@ impl Controller {
         };
         let info = self
             .service
-            .connect(&target.code, opts, ui, Frontend::Browser)
+            .connect(&target.code, opts, ui, frontend)
             .await?;
         Ok(Session {
             sid: info.sid,
@@ -279,6 +311,10 @@ impl Controller {
                 resume: info.resume,
             },
             service: self.service.clone(),
+            outbox,
+            inbox,
+            files: Arc::new(files),
+            sync: Arc::new(AtomicBool::new(options.clipboard)),
             rx,
             queued,
             rejected: 0,
@@ -350,6 +386,8 @@ pub struct Options {
     pub draw_cursor: bool,
     pub audio: bool,
     pub route: RoutePolicy,
+    /// 和被控端同步剪贴板（文字、图片、文件）。关着时被控端复制的不交出来，本机交过来的图片、文件也不公告
+    pub clipboard: bool,
 }
 
 impl Default for Options {
@@ -364,6 +402,7 @@ impl Default for Options {
             draw_cursor: false,
             audio: true,
             route: RoutePolicy::Auto,
+            clipboard: false,
         }
     }
 }
@@ -551,6 +590,15 @@ pub enum Event {
     Notice(String),
     /// 被控端复制了文字（已去掉控制字符，换行统一成 `\n`；超过 [`MAX_CLIPBOARD_TEXT`] 字节的不交出来）
     Clipboard(String),
+    /// 被控端复制了图片（已按上限解码、由我们重新编码）。写完本机剪贴板以后把它丢掉，被控端才知道放好了
+    ClipboardImage(RemoteImage),
+    /// 剪贴板里的一个文件传不了。`name` **不可信**：取公告过的文件夹里的文件时，这个名字是被控端请求里写的
+    /// （已去掉控制字符和改变文字方向的字符、截短），只当纯文本显示，不进日志。
+    /// 图片也借文件那一套传，那时名字是 `clipboard.png`
+    ClipboardFileError {
+        name: String,
+        reason: FileFailure,
+    },
     /// 会话结束了。`retry`：对方没有主动断开，可以重连（[`Problem::is_final`] 的那些仍不该自动重连）。
     /// `reason` 的 `Display` 是英文，给日志看；给用户看的话由调用方按种类自己写
     Closed {
@@ -566,6 +614,10 @@ pub struct Session {
     sid: u32,
     info: SessionInfo,
     service: Arc<ControllerService>,
+    outbox: Arc<clipboard::Outbox>,
+    inbox: Arc<clipboard::Inbox>,
+    files: Arc<clip_files::Offers>,
+    sync: Arc<AtomicBool>,
     rx: mpsc::UnboundedReceiver<Item>,
     queued: Arc<AtomicUsize>,
     rejected: u64,
@@ -607,6 +659,10 @@ impl Session {
         SessionHandle {
             sid: self.sid,
             service: self.service.clone(),
+            outbox: self.outbox.clone(),
+            inbox: self.inbox.clone(),
+            files: self.files.clone(),
+            sync: self.sync.clone(),
         }
     }
 
@@ -639,6 +695,12 @@ impl Session {
 pub struct SessionHandle {
     sid: u32,
     service: Arc<ControllerService>,
+    outbox: Arc<clipboard::Outbox>,
+    inbox: Arc<clipboard::Inbox>,
+    files: Arc<clip_files::Offers>,
+    /// 连接时开了剪贴板同步（[`Options::clipboard`]），之后也没有关掉。库只在 `poll` 那条路上查这个开关，
+    /// 文字、文件不走那条路，要自己查
+    sync: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -675,15 +737,85 @@ impl SessionHandle {
     }
 
     /// 把本机复制的文字发给被控端（放进它的剪贴板）。空的、超过 [`MAX_CLIPBOARD_TEXT`] 的不发；
-    /// 网络慢、前面还排着好几次时 airhand 丢掉这一次
+    /// 没开剪贴板同步的也不发；网络慢、前面还排着好几次时 airhand 丢掉这一次
     pub fn set_clipboard(&self, text: String) {
-        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT {
+        // 本机剪贴板已经不是那些文件了，这段文字发不发都一样
+        self.files.revoke();
+        if !self.syncing() || text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT {
             return;
         }
+        // 比这段文字早、还没公告出去的图片不再公告，免得盖掉更新的文字
+        self.outbox.clear();
         let _ = self.service.command(Command::Clipboard {
             sid: self.sid,
             text,
         });
+    }
+
+    /// 把本机复制的图片交给被控端：`png` 必须已经是 8 位 RGBA 的 PNG（[`clip_image::encode`] 编的）。
+    /// airhand 下一次查看剪贴板时（最多 300 毫秒后）公告出去，被控端马上取回放进它的剪贴板。
+    /// 空的、超过 [`clip_image::MAX_PNG_BYTES`] 的不发（返回 false）；连接时没开剪贴板同步的不公告
+    pub fn set_clipboard_image(&self, png: Bytes) -> bool {
+        self.files.revoke();
+        self.outbox.put(png)
+    }
+
+    fn syncing(&self) -> bool {
+        self.sync.load(Ordering::SeqCst)
+    }
+
+    /// 被控端复制的图片收不收：只在这个会话的画面显示着时收，不收时直接告诉对方放好了、不留着。开始时不收
+    pub fn set_clipboard_images(&self, on: bool) {
+        self.inbox.set_images(on);
+    }
+
+    /// 关掉剪贴板同步，马上生效，这个会话里不能再打开：两个方向的文字、图片、文件都不再收发，公告过的文件撤销
+    /// （正在传的见 [`clip_files::REVOKE_GRACE`]）
+    pub fn stop_clipboard(&self) {
+        self.sync.store(false, Ordering::SeqCst);
+        self.inbox.close();
+        self.files.close();
+        let _ = self.service.command(Command::ClipboardSync {
+            sid: self.sid,
+            enabled: false,
+        });
+        self.clear_clipboard_files();
+    }
+
+    /// 把本机复制的文件、文件夹公告给被控端：只发名称、大小、修改时间，对方粘贴时才来取内容。
+    /// 马上撤销之前的公告；兑现公告了几项（见 [`clip_files::Offers::offer`]），没开剪贴板同步时为 0。
+    /// 查文件在阻塞线程上做，要在 tokio 的运行时里等；中途不等了也会做完，期间剪贴板又变了就不公告。
+    /// 公告以后、对方放好之前，airhand 把输入最多扣住 1 秒，之后的粘贴键不会赶在公告前面
+    pub fn set_clipboard_files(
+        &self,
+        paths: Vec<PathBuf>,
+    ) -> Pin<Box<dyn Future<Output = usize> + Send>> {
+        if !self.syncing() {
+            return Box::pin(std::future::ready(0));
+        }
+        self.outbox.clear();
+        let generation = self.files.revoke();
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                this.files.offer(generation, &paths, |provider| {
+                    this.service.offer_files(this.sid, provider).is_ok()
+                })
+            })
+            .await
+            .unwrap_or(0)
+        })
+    }
+
+    /// 本机剪贴板不再是之前公告的那些文件（换成了别的、清空了）：不再给对方读，正在传的文件除外（[`clip_files`]）。
+    /// 对方的剪贴板里还留着那几项，粘贴时会失败：协议里没有「清空对方剪贴板」的消息
+    pub fn clear_clipboard_files(&self) {
+        self.files.revoke();
+        self.outbox.clear();
+        // 还在等对方放好的话不等了，不再扣着输入
+        let _ = self
+            .service
+            .command(Command::ClipboardCleared { sid: self.sid });
     }
 
     pub fn set_audio(&self, enabled: bool) {
@@ -710,6 +842,9 @@ impl SessionHandle {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.inbox.close();
+        // 正在列的目录树不用列完
+        self.files.close();
         self.service.disconnect(self.sid);
     }
 }
@@ -732,6 +867,19 @@ impl Ui {
             return Err(UiClosed);
         }
         self.tx.send(Item { event, bytes }).map_err(|_| UiClosed)
+    }
+
+    /// 剪贴板的事件：同样算进排队的上限，排不下就丢掉它，不结束会话
+    fn push_or_drop(&self, event: Event, bytes: usize) {
+        if self.queued.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_QUEUED_BYTES {
+            self.queued.fetch_sub(bytes, Ordering::Relaxed);
+            log::info!("调用方取得太慢，丢掉一次远程剪贴板的内容");
+            return;
+        }
+        let _ = self.tx.send(Item {
+            event: Ok(event),
+            bytes,
+        });
     }
 }
 
@@ -844,7 +992,10 @@ fn convert(e: SessionEvent) -> Event {
             None => Event::Other("clipboard"),
         },
         SessionEvent::ClipboardFiles { .. } => Event::Other("clipboardFiles"),
-        SessionEvent::FileError { .. } => Event::Other("fileError"),
+        SessionEvent::FileError { name, error } => Event::ClipboardFileError {
+            name: file_name(&name),
+            reason: error.into(),
+        },
         SessionEvent::Mic { .. } => Event::Other("mic"),
         SessionEvent::Camera { .. } => Event::Other("camera"),
         SessionEvent::Privacy { .. } => Event::Other("privacy"),
@@ -870,6 +1021,15 @@ fn clean(s: &str) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_TEXT)
         .collect()
+}
+
+/// 显示用的文件名：[`clean`] 之外再去掉零宽字符、改变文字方向的字符、行和段的分隔符（能让名字看起来是另一个样子）
+fn file_name(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
+        .collect();
+    clean(&s)
 }
 
 /// 对方复制的文字：去掉控制字符（换行、制表符留着，`\r\n` 换成 `\n`），过长的不要
@@ -922,6 +1082,18 @@ mod tests {
     fn cleans_remote_text() {
         assert_eq!(clean("PC\u{1b}[31m\n名字"), "PC[31m名字");
         assert_eq!(clean(&"a".repeat(1000)).len(), MAX_TEXT);
+    }
+
+    /// 名字可能是对方请求里写的：清洗后才交出去
+    #[test]
+    fn file_errors_carry_a_cleaned_name() {
+        let Event::ClipboardFileError { name, reason } = convert(SessionEvent::FileError {
+            name: "a\u{202e}gp\u{61c}j\n.\u{200b}t\u{2028}x\u{2029}t".into(),
+            error: airhand_proto::files::FileError::Changed,
+        }) else {
+            panic!()
+        };
+        assert_eq!((name.as_str(), reason), ("agpj.txt", FileFailure::Changed));
     }
 
     #[test]

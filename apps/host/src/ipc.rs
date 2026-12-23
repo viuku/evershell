@@ -5,7 +5,8 @@
 //!    会话进程读到结束就退出。服务交给它：登记凭据、身份私钥、已配对的公钥、允许的设备操作；之后推送列表变化和撤销。
 //!    会话进程回报运行状态（`evershell-host status` 用）。
 //! 2. **命令行 ↔ 服务**（`status`、`paired`、`revoke`）：命名管道 [`CONTROL_PIPE`]，ACL 只许系统和管理员组；
-//!    服务建第一个实例（`FILE_FLAG_FIRST_PIPE_INSTANCE`），命令行连上后核对对面的进程就是服务（防止别的程序抢先用这个名字）。
+//!    服务建第一个实例（`FILE_FLAG_FIRST_PIPE_INSTANCE`），每次先建好下一个实例再处理连上的这一个；命令行打开时核对管道的
+//!    所有者（`pipesec::open`），连上后再核对对面的进程就是服务（防止别的程序抢先用这个名字）。
 
 use std::io::{Read, Write};
 
@@ -14,6 +15,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::stats::AgentStats;
 
 pub const CONTROL_PIPE: &str = r"\\.\pipe\EverShellHost.Control";
+/// 命令行的请求最多这么长：最长的是撤销，带一段公钥的十六进制
+pub const MAX_REQUEST: usize = 1024;
 /// 一帧最大多少字节（已配对列表最多 32 条，远小于它）
 const MAX_FRAME: usize = 1 << 20;
 
@@ -29,6 +32,8 @@ pub enum ToAgent {
         identity: String,
         paired: Vec<String>,
         device_actions: Vec<String>,
+        /// 会话进程所在的桌面刚从远程桌面接到屏幕上，还没有着落（见 hp-host 的 `Guard`）
+        unattended: bool,
     },
     /// 已配对的公钥（完整列表，替换原来的）
     Paired(Vec<String>),
@@ -36,10 +41,15 @@ pub enum ToAgent {
     Revoke(String),
     /// 结束所有正在进行的会话（电脑前的人点了「断开」），不改列表
     KickAll,
-    /// 控制通道转来的显示设置请求（`key` 是发请求的主控端公钥），会话进程回 [`FromAgent::DisplayReply`]
+    /// 桌面接到屏幕上以后，等满了还没有着落：锁屏
+    NobodyCame,
+    /// 不用再等了（锁上了、桌面不在屏幕上了……）
+    StopWaiting,
+    /// 控制通道转来的、由会话进程处理的请求：显示设置、断开时锁屏（`key` 是发请求的主控端公钥，`conn` 是哪一条控制连接），会话进程回 [`FromAgent::DisplayReply`]
     Display {
         id: u64,
         key: String,
+        conn: u64,
         request: hp_control::Request,
     },
 }
@@ -97,31 +107,5 @@ pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> std::io::Result<T> 
     }
     let mut body = zeroize::Zeroizing::new(vec![0u8; len]);
     r.read_exact(&mut body)?;
-    serde_json::from_slice(&body).map_err(std::io::Error::other)
-}
-
-pub async fn write_frame_async<T: Serialize>(
-    w: &mut (impl tokio::io::AsyncWrite + Unpin),
-    msg: &T,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let body = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
-    w.write_all(&(body.len() as u32).to_le_bytes()).await?;
-    w.write_all(&body).await?;
-    w.flush().await
-}
-
-pub async fn read_frame_async<T: DeserializeOwned>(
-    r: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> std::io::Result<T> {
-    use tokio::io::AsyncReadExt;
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len).await?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_FRAME {
-        return Err(std::io::Error::other("帧过大"));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
     serde_json::from_slice(&body).map_err(std::io::Error::other)
 }

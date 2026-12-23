@@ -166,7 +166,9 @@ async fn serve(a: Args) -> anyhow::Result<()> {
     )?;
 
     let sessions = Arc::new(Sessions::default());
-    let gate = DesktopGate::new(core.gate(), sessions.clone());
+    // 前台开发模式没有控制通道，没人能设「断开时锁屏」
+    let ending = Arc::new(hp_host::EndLock::new(false, Box::new(|_| false)));
+    let gate = DesktopGate::new(core.gate(), sessions.clone(), ending);
     let link = common::link_config(core.local_addr().port(), core.fingerprint())?;
     let host = common::session_loop(link, core.credential().reclaim(), gate, sessions);
     tokio::select! {

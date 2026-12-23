@@ -36,7 +36,8 @@ usage() {
 sync() {
   local tmp
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' RETURN
+  # 这个 trap 只管本函数：用完就撤，不然外层函数返回时还会再触发一次，那时 tmp 已经不存在（set -u 下报错）
+  trap 'rm -rf "${tmp:-}"; trap - RETURN' RETURN
   tar czf "$tmp/src.tgz" -C "$ROOT" --exclude ./target --exclude node_modules --exclude ./.git \
     --exclude ./build --exclude './apps/*/dist' --exclude './packages/*/dist' .
   scp -q "${SSH_OPTS[@]}" "$tmp/src.tgz" "$EVERSHELL_WIN_SSH:$DIR_FWD/evershell-src.tgz"

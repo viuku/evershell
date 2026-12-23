@@ -22,6 +22,7 @@ const base: StreamTabState = {
   fps: 120,
   refreshRate: 120,
   display: 'fit',
+  clipboardShared: true,
   settings: DEFAULT_STREAM,
 };
 

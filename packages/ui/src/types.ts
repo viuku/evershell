@@ -575,7 +575,7 @@ export interface RdpConnectOptions {
   scale: number;
   /** 允许 Windows 用视频方式（H.264）发画面；后端没有解码器时忽略。「画质优先」时为 false */
   video: boolean;
-  /** 打开文字剪贴板通道（连接设置「与本机共享文字」） */
+  /** 打开文字剪贴板通道（连接设置「与本机共享剪贴板」） */
   clipboard: boolean;
   /** 打开声音通道，声音经 onAudio 交给界面播放 */
   audio: boolean;
@@ -809,7 +809,7 @@ export interface StreamConnectOptions {
   audio: boolean;
   /** 断开时锁定那台计算机 */
   lockOnDisconnect: boolean;
-  /** 与本机共享文字（远程桌面的同名设置） */
+  /** 与本机共享剪贴板（远程桌面的同名设置） */
   clipboard?: boolean;
   signal?: AbortSignal;
 }
@@ -837,9 +837,31 @@ export interface StreamHandlers {
   onPointer?(pointer: StreamPointer, scale: number): void;
   /** 远程复制了文字（只在连接时 clipboard 为 true 时报）。后端已清掉控制字符、限长，界面只当纯文本写进本机剪贴板 */
   onClipboard?(text: string): void;
+  /**
+   * 远程复制的图片已由后端写进本机剪贴板（只在连接时 clipboard 为 true 时报；图片本身不经界面）。
+   * 界面据此知道两边的剪贴板现在都不是文字了（core/rdp/clipboard-sync.ts）
+   */
+  onClipboardImage?(size: { width: number; height: number }): void;
+  /**
+   * 剪贴板里的一个文件传不了（只在连接时 clipboard 为 true 时报）。name 是文件名，可能是远程请求里写的，不可信：
+   * 后端已清掉控制字符、限长，界面只当纯文本显示，不进日志。一次粘贴可能报很多次，提示几次由界面定
+   */
+  onClipboardFileError?(error: { name: string; reason: StreamFileErrorReason }): void;
+  /**
+   * 远程计算机上的高性能组件能不能粘贴本机公告的文件（旧版组件不能）。连上以后后端问过对方才知道，比 connect 兑现晚一点；
+   * 问不到时不报。每次连接重新报：报 true 之前一律当作不能，读本机剪贴板时不认文件（ClipboardPlatform.read 的 files），
+   * 也不调 sendClipboardFiles、clearClipboardFiles
+   */
+  onClipboardFiles?(supported: boolean): void;
   /** 连接还没完成、在等什么。在 connect 兑现之前报；兑现、失败后不再报 */
   onWaiting?(what: StreamWaiting): void;
 }
+
+/**
+ * 剪贴板里的文件为什么传不了：notFound 不在了；denied 没有读取权限；changed 复制后文件变了；io 读取出错；
+ * tooLarge 只能经中继传、超过中继的上限；expired 本机剪贴板已换成别的内容
+ */
+export type StreamFileErrorReason = 'notFound' | 'denied' | 'changed' | 'io' | 'tooLarge' | 'expired' | 'other';
 
 /** 连接期间在等什么：firstFrame 已连上高性能组件、在等第一帧画面。以后高性能组件能说清原因时再加（如正在唤醒屏幕） */
 export type StreamWaiting = 'firstFrame';
@@ -857,6 +879,31 @@ export interface StreamSession {
   readonly bitrateKbps: number;
   /** 本机剪贴板的文字有变化，交给远程（防止来回同步的判断由界面做，同 RdpSession.setClipboard）。连接时没开共享文字的会话没有这项 */
   setClipboard?(text: string): void;
+  /**
+   * 本机剪贴板是图片：让后端把它缓存的那张（token 是 ClipboardPlatform.read 给的 LocalClipImage.token）发给远程。
+   * 图片不经界面。剪贴板已经又变了（token 过时）、过大时 reject，界面不提示，下次读到新内容再发。
+   * 防止来回同步的判断由界面做（core/stream/clipboard-image.ts）。连接时没开共享文字的会话、平台不能读图片时没有这项
+   */
+  sendClipboardImage?(token: number): Promise<void>;
+  /**
+   * 本机剪贴板是文件：让后端把它缓存的那几项（token 是 ClipboardPlatform.read 给的 LocalClipFiles.token）公告给远程，
+   * 对方粘贴时才来取内容。路径不经界面。剪贴板已经又变了、文件都不在了时 reject，界面不提示。
+   * 公告以后不用使用者粘贴，远程就能读这些文件：什么时候公告由界面定（core/stream/clipboard-files.ts）。
+   * 有没有这项同 sendClipboardImage；有也要等 StreamHandlers.onClipboardFiles 报 true 以后才能调
+   */
+  sendClipboardFiles?(token: number): Promise<void>;
+  /** 本机剪贴板不再是公告过的那些文件：不再给远程读（正在传的文件除外，最多再传 5 分钟）。有没有这项同 sendClipboardFiles */
+  clearClipboardFiles?(): void;
+  /**
+   * 远程复制的图片要不要写进本机剪贴板（后端直接写，不经界面）：标签显示着才要，同文字。没说过时不写；
+   * 不要的时候到的图片丢弃，不留到再显示时。有没有这项同 sendClipboardImage
+   */
+  receiveClipboardImages?(on: boolean): void;
+  /**
+   * 使用者关掉了「与本机共享剪贴板」：马上停止两个方向的同步，撤销公告过的文件。这次连接里不能再打开。
+   * 连接时没开共享的会话没有这项
+   */
+  stopClipboard?(): void;
   /**
    * 连着改画质、帧率、分辨率，不断开重连。兑现定下的码率（kbps）；画面大小变了另经 onResized 通知。
    * 失败时 reject，界面退回重连
@@ -1049,6 +1096,13 @@ export interface StreamPlatform {
    * 界面无论成败都删掉本机保存的凭据。没有这项的平台只删本机的凭据
    */
   revokeSelf?(host: string, credential: string): Promise<void>;
+  /**
+   * 从标准模式切到高性能时不用再输 Windows 密码（docs/specs/stream-handover.md）：把 via 那条远程桌面的会话交回那台电脑的屏幕。
+   * 兑现 true：交接好了，远程桌面已经（或马上）断开，直接连高性能；兑现 false：没有接成，照旧断开远程桌面再连。
+   * 没接成的原因只在后端的运行记录里，不提示；不重试。最多要一分钟左右，signal 中止时尽快兑现 false。
+   * 没有这项的平台不尝试
+   */
+  handOver?(host: string, via: StreamVia, credential: string, signal?: AbortSignal): Promise<boolean>;
 }
 
 export interface SshBackend {
@@ -1154,11 +1208,59 @@ export interface SshBackend {
 }
 
 /** 本机剪贴板（SshBackend.clipboard）。桌面端实现在 apps/desktop/src/tauri-backend.ts，Rust 在 src-tauri/src/clipboard.rs */
+/**
+ * 远程桌面在什么时机去读本机剪贴板（core/rdp/clipboard-watch.ts）：视图挂上、画面得到焦点、窗口回到前台、
+ * 在画面上按键或按鼠标、定时兜底。只用来在运行记录里写明是哪个时机读到的，不影响读取本身
+ */
+export type ClipboardReadReason = 'mount' | 'focus' | 'window' | 'input' | 'poll';
+
 export interface ClipboardPlatform {
-  /** 剪贴板里的文字；没有文字（或超过 8 MiB、系统不允许读取）时为 null。读取失败时 reject */
-  readText(): Promise<string | null>;
+  /** 剪贴板里的文字；没有文字（或超过 8 MiB、系统不允许读取）时为 null。读取失败时 reject。reason 见 ClipboardReadReason */
+  readText(reason?: ClipboardReadReason): Promise<string | null>;
   /** 用这段文字替换剪贴板的内容。写入失败时 reject */
   writeText(text: string): Promise<void>;
+  /**
+   * 剪贴板里是文件、文字、图片还是都没有（高性能模式同步图片和文件用，docs/specs/stream-clipboard.md）。
+   * 同一次复制里有几种时按这个先后取一种。图片数据、文件路径留在平台里，这里只给描述和凭据，发给远程用
+   * StreamSession.sendClipboardImage、sendClipboardFiles。
+   * files：要不要认文件，只有对方能粘贴文件时才给 true（StreamHandlers.onClipboardFiles）。不给或 false 时当作没有文件：
+   * 访达里复制的文件照旧是文件名文字或图标图片。同一次复制换一种读法会重新判断，token 不变。
+   * 读取失败时 reject。没有这项的平台（网页端）只同步文字
+   */
+  read?(reason?: ClipboardReadReason, files?: boolean): Promise<LocalClip>;
+}
+
+/** ClipboardPlatform.read 的结果。每种都带凭据（token，见 LocalClipImage.token），按它认是不是同一次复制 */
+export type LocalClip =
+  | { kind: 'text'; token: number; text: string }
+  | { kind: 'image'; image: LocalClipImage }
+  | { kind: 'files'; files: LocalClipFiles }
+  | { kind: 'none'; token: number };
+
+/** 本机剪贴板里的文件（路径和文件名不在界面） */
+export interface LocalClipFiles {
+  /** 凭据，同 LocalClipImage.token */
+  token: number;
+  /** 选中了几项（文件夹算一项） */
+  count: number;
+  /** 是远程复制过来、后端写进本机剪贴板的：不要再公告回去（Windows → Mac 的文件还没做，现在总是 false） */
+  fromRemote: boolean;
+}
+
+/** 本机剪贴板里的图片（数据不在界面） */
+export interface LocalClipImage {
+  /** 凭据：剪贴板每变一次就不同（Mac 上是系统剪贴板的变更计数）。同一个 token 是同一张图片 */
+  token: number;
+  /** 尺寸（像素）；不知道时（数据过大没读、无法读取）为 null */
+  width: number | null;
+  height: number | null;
+  /** 是远程复制过来、后端写进本机剪贴板的：不要再发回去 */
+  fromRemote: boolean;
+  /**
+   * ready：已转成远程能用的格式，可以发；tooLarge：超过上限（PNG 32 MiB、单边 16384 像素、像素数据 64 MiB），不同步，
+   * 界面提示一次；unreadable：有图片但无法读取，不同步、不提示
+   */
+  status: 'ready' | 'tooLarge' | 'unreadable';
 }
 
 /** AI 发来的一次请求。闸门和业务都在 core/ai-channel.ts，平台只管收发 */

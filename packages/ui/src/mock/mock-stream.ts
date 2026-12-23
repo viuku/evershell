@@ -40,9 +40,13 @@ import { MOCK_RDP_PASSWORD, MOCK_RDP_USER } from './mock-rdp';
 //   不用 changed，假远程桌面拿它看证书改变）；down 连接时高性能组件没有响应；oldhost 连接时版本不一致（「更新」后能连）；
 // - slow 连上后约 3 秒才来第一帧（看「正在等待画面…」）；relink 每次连上 4 秒后断线（自动重连）；kicked 连上 4 秒后
 //   远程计算机上的用户断开了所有连接（不自动重连）；noscale 会话不能改那台显示器（「画面」菜单里缩放一组是灰的）；
+// - nofiles 旧版高性能组件，不能粘贴本机复制的文件（其余的连上以后稍等一会儿报能；网页端没有平台剪贴板，只在测试里看得出）；
+// - 从连着的远程桌面切过去时先交接会话（docs/specs/stream-handover.md），约 1 秒后交接成功，远程桌面由对方断开；
+//   refuse 被拒绝，退回输密码的流程：假画面的方块上写「登录界面」；
 // - legacy：保险箱里是 2026-12-19 以前的旧做法留下的凭据，读不出来，当作没有凭据（单击「高性能」重新验证）。
 // 连上以后：指针由本机画（假画面不画指针）：在白色方块上是手形、在任务栏上是文本光标、在左上角「游戏区」里藏起来，其余是箭头；
-// 在画面里按 ⌘C（Ctrl+C）假装远程复制了一段文字（开了「与本机共享文字」时写进本机剪贴板），本机复制的文字显示在任务栏上；
+// 在画面里按 ⌘C（Ctrl+C）假装远程复制了一段文字（开了「与本机共享剪贴板」时写进本机剪贴板），按 ⇧⌘C（Ctrl+Shift+C）假装
+// 远程复制了一张图片（只报「已写进本机剪贴板」，网页端不真写）；本机复制的文字、图片（平台能读图片时）显示在任务栏上；
 // 「画面」菜单里改画质、帧率、分辨率不断开（假画面任务栏上的帧率、大小跟着变），改缩放后假画面里的方块、文字跟着变大。
 // 凭据是一段 JSON：{"mock":2,"engine":"airhand","account":…,"enrolledAt":…,"hostVersion":…}。测试跑在 Node 里，没有 document 时不画。
 
@@ -119,6 +123,8 @@ export interface MockStreamOptions {
   now?: () => number;
   /** 本机显示器 */
   display?: LocalDisplay;
+  /** 交接成功时断开那条假远程桌面（ref 是 RdpSession.ref） */
+  takenOver?: (ref: string) => void;
 }
 
 export function createMockStream(opts: MockStreamOptions = {}): StreamPlatform & { readonly live: number } {
@@ -135,6 +141,8 @@ export function createMockStream(opts: MockStreamOptions = {}): StreamPlatform &
   const installed = new Set<string>();
   const updated = new Set<string>();
   const uninstalled = new Set<string>();
+  /** 最近一次交接被拒绝的主机：进去看到的是登录界面 */
+  const atLogin = new Set<string>();
   /** 最近一次「获取安装包…」的时刻（之后 MOCK_PACKAGE_INSTALL_MS 算作装好了；只有一份，不分主机） */
   let packageSavedAt: number | null = null;
   /** 那台电脑上现在有没有高性能组件 */
@@ -198,6 +206,21 @@ export function createMockStream(opts: MockStreamOptions = {}): StreamPlatform &
       await wait(step / 3);
       reenrolled.delete(host.toLowerCase());
     },
+    async handOver(host: string, via: StreamVia, _credential: string, signal?: AbortSignal): Promise<boolean> {
+      const key = host.toLowerCase();
+      try {
+        await wait(step, signal);
+      } catch {
+        return false;
+      }
+      if (!present(key) || has(key, 'refuse')) {
+        atLogin.add(key);
+        return false;
+      }
+      atLogin.delete(key);
+      opts.takenOver?.(via.ref);
+      return true;
+    },
     async enroll(req: StreamEnrollRequest, _existing: string | null, signal?: AbortSignal): Promise<string> {
       try {
         await wait(step, signal);
@@ -237,10 +260,17 @@ export function createMockStream(opts: MockStreamOptions = {}): StreamPlatform &
       if (live > 0) throw new StreamError('busy', '同一时间仅支持一个高性能会话');
       handlers.onWaiting?.('firstFrame');
       await wait(has(key, 'slow') ? MOCK_SLOW_FIRST_FRAME_MS : connectMs / 2, o.signal);
-      const session = new MockStreamSession(o, handlers, () => {
-        live--;
-      });
+      const session = new MockStreamSession(
+        o,
+        handlers,
+        () => {
+          live--;
+        },
+        atLogin.has(key),
+      );
       live++;
+      // 同真后端：连上以后问过对方才知道
+      session.later(step / 4, () => handlers.onClipboardFiles?.(!has(key, 'nofiles')));
       if (has(key, 'relink')) session.later(MOCK_DROP_AFTER_MS, () => session.end({ kind: 'network', message: '远程计算机长时间无响应', retry: true }));
       if (has(key, 'kicked')) session.later(MOCK_DROP_AFTER_MS, () => session.end({ kind: 'host', message: '远程计算机上的用户已断开所有连接', retry: false }));
       return session;
@@ -301,10 +331,23 @@ class MockStreamSession implements StreamSession {
   private scale = 100;
   private fps: number;
   readonly setClipboard?: (text: string) => void;
+  readonly sendClipboardImage?: (token: number) => Promise<void>;
+  readonly sendClipboardFiles?: (token: number) => Promise<void>;
+  readonly clearClipboardFiles?: () => void;
+  readonly receiveClipboardImages?: (on: boolean) => void;
+  readonly stopClipboard?: () => void;
+  /** 界面要不要远程复制的图片；关掉共享以后两样都不同步 */
+  private images = false;
+  private sharing: boolean;
+  /** 本机发过来的图片凭据（测试看） */
+  readonly sentImages: number[] = [];
+  /** 本机公告着的文件的凭据 */
+  private offeredFiles: number | null = null;
   private readonly started = Date.now();
   /** 最近报给界面的指针、按着的 Ctrl、本机复制过来的文字、假远程复制的次数 */
   private shape: MockCursor | null = null;
   private ctrl = false;
+  private shift = false;
   private localText = '';
   private copies = 0;
   private closed = false;
@@ -321,6 +364,8 @@ class MockStreamSession implements StreamSession {
     private readonly opts: StreamConnectOptions,
     private readonly handlers: StreamHandlers,
     private readonly onClose: () => void,
+    /** 停在登录界面（交接被拒绝） */
+    private readonly atLogin: boolean,
   ) {
     this.width = opts.width ?? MOCK_STREAM_WIDTH;
     this.height = opts.height ?? MOCK_STREAM_HEIGHT;
@@ -357,7 +402,33 @@ class MockStreamSession implements StreamSession {
         return current();
       };
     }
+    this.sharing = opts.clipboard === true;
+    if (opts.clipboard) {
+      this.receiveClipboardImages = (on) => (this.images = on);
+      this.stopClipboard = () => {
+        this.sharing = false;
+        this.offeredFiles = null;
+        this.localText = '';
+      };
+    }
     if (opts.clipboard) this.setClipboard = (text) => (this.localText = text.replace(/\s+/g, ' ').slice(0, 40));
+    if (opts.clipboard)
+      this.sendClipboardImage = async (token) => {
+        if (this.closed) throw new Error('连接已断开');
+        this.sentImages.push(token);
+        this.localText = `图片 ${token}`;
+      };
+    if (opts.clipboard) {
+      this.sendClipboardFiles = async (token) => {
+        if (this.closed) throw new Error('连接已断开');
+        this.offeredFiles = token;
+        this.localText = `文件 ${token}`;
+      };
+      this.clearClipboardFiles = () => {
+        this.offeredFiles = null;
+        this.localText = '';
+      };
+    }
     this.later(0, () => this.updateCursor());
   }
 
@@ -423,8 +494,16 @@ class MockStreamSession implements StreamSession {
       if (e.t === 'moveBy') this.pointer = { x: this.pointer.x + e.dx, y: this.pointer.y + e.dy };
       if (e.t === 'button' && e.down) this.clicks = [...this.clicks.slice(-7), { x: e.x, y: e.y }];
       if (e.t === 'key' && (e.code === 'ControlLeft' || e.code === 'ControlRight')) this.ctrl = e.down;
+      if (e.t === 'key' && (e.code === 'ShiftLeft' || e.code === 'ShiftRight')) this.shift = e.down;
       if (e.t === 'key' && e.down && this.ctrl && e.code === 'KeyC') {
-        if (this.opts.clipboard) this.handlers.onClipboard?.(`远程复制的文字 ${++this.copies}`);
+        if (this.sharing && this.shift) {
+          if (this.images) this.handlers.onClipboardImage?.({ width: 640, height: 480 });
+        } else if (this.sharing) this.handlers.onClipboard?.(`远程复制的文字 ${++this.copies}`);
+        continue;
+      }
+      // Ctrl+Shift+V：假装在远程粘贴本机公告的文件，取的时候失败
+      if (e.t === 'key' && e.down && this.ctrl && this.shift && e.code === 'KeyV' && this.offeredFiles !== null) {
+        this.handlers.onClipboardFileError?.({ name: '会议纪要.docx', reason: 'changed' });
         continue;
       }
       if (e.t === 'key' && e.down) {
@@ -517,7 +596,7 @@ class MockStreamSession implements StreamSession {
     g.fillRect(x * sx, y * sy, box * sx, box * sy);
     g.fillStyle = 'rgba(0,0,0,0.75)';
     g.font = `${Math.max(10, 40 * k * sy)}px -apple-system, sans-serif`;
-    g.fillText('假画面', (x + 40 * k) * sx, (y + 120 * k) * sy);
+    g.fillText(this.atLogin ? '登录界面' : '假画面', (x + 40 * k) * sx, (y + 120 * k) * sy);
     // 任务栏
     const bar = 64 * k;
     g.fillStyle = 'rgba(20,28,38,0.92)';
@@ -563,6 +642,7 @@ export const MOCK_STREAM_SERVERS: readonly { id: string; name: string; host: str
   { id: 'mock-hp-nopw', name: 'hp-nopw（未保存密码）', host: 'hp-nopw.lan', noPassword: true },
   { id: 'mock-hp-deny', name: 'hp-deny（安装时拒绝确认）', host: 'hp-absent-deny.lan' },
   { id: 'mock-hp-rekey', name: 'hp-rekey（身份已改变）', host: 'hp-rekey.lan', enrolled: true },
+  { id: 'mock-hp-refuse', name: 'hp-refuse（交接被拒绝）', host: 'hp-refuse.lan', enrolled: true },
   { id: 'mock-hp-relink', name: 'hp-relink（连上后断线）', host: 'hp-relink.lan', enrolled: true },
   { id: 'mock-hp-kicked', name: 'hp-kicked（被对方断开）', host: 'hp-kicked.lan', enrolled: true },
   { id: 'mock-hp-slow', name: 'hp-slow（直接进入，等待画面）', host: 'hp-slow.lan', enrolled: true, auto: true },

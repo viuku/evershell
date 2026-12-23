@@ -867,10 +867,11 @@ export function createMockBackend(): SshBackend {
   seedMockLegacyServer(secrets);
   // 高性能模式的演示连接（mock-stream.ts 的 MOCK_STREAM_SERVERS），按主机名触发各种情况
   seedMockStreamServers(secrets);
+  const rdp = createMockRdp();
   return {
     secrets,
-    rdp: createMockRdp(),
-    stream: createMockStream(),
+    rdp,
+    stream: createMockStream({ takenOver: (ref) => rdp.takenOver(ref) }),
     ...createMockFullscreen(),
     aiChannel: createMockAiChannel(),
     sync: createMockSyncPlatform(secrets, { fetch: createPreviewSyncFetch(), deriveDelayMs: 300 }),

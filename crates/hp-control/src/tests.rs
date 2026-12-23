@@ -149,6 +149,10 @@ fn requests_and_responses_round_trip() {
         Request::SetScale { display: "0:1:0".into(), percent: 150 },
         Request::Restore,
         Request::RevokeSelf,
+        Request::LockOnDisconnect { lock: true },
+        Request::LockOnDisconnect { lock: false },
+        Request::Leaving,
+        Request::HandOver { token: HandoverToken::generate() },
     ];
     for r in reqs {
         let s = serde_json::to_vec(&r).unwrap();
@@ -165,4 +169,128 @@ fn requests_and_responses_round_trip() {
     }]);
     let s = serde_json::to_vec(&d).unwrap();
     assert_eq!(serde_json::from_slice::<Response>(&s).unwrap(), d);
+}
+
+/// 旧版被控端的 `Status` 没有 `features`：读成空的，主控端据此知道不能发后来加的请求
+#[test]
+fn status_from_an_old_host_has_no_features() {
+    let old = r#"{"Status":{"program_version":"0.1.0","airhand_version":"0.5.1","session_active":true}}"#;
+    let Response::Status { features, session_active, .. } = serde_json::from_str(old).unwrap() else { panic!() };
+    assert!(features.is_empty());
+    assert!(session_active);
+}
+
+/// 两端按名字认，名字不能改
+#[test]
+fn feature_names_are_stable() {
+    assert_eq!(Response::all_features(), ["lock-on-disconnect", "clipboard-files", "rdp-handover"]);
+}
+
+/// 新版被控端的 `Status` 旧版主控端也读得懂（多出来的一项忽略）
+#[test]
+fn status_from_a_new_host_is_readable_by_an_old_controller() {
+    #[derive(Deserialize)]
+    enum OldResponse {
+        Status { program_version: String, airhand_version: String, session_active: bool },
+    }
+    let new = serde_json::to_vec(&Response::Status {
+        program_version: "0.1.0".into(),
+        airhand_version: "0.5.1".into(),
+        session_active: true,
+        features: Response::all_features(),
+    })
+    .unwrap();
+    let OldResponse::Status { program_version, airhand_version, session_active } = serde_json::from_slice(&new).unwrap();
+    assert_eq!((program_version.as_str(), airhand_version.as_str(), session_active), ("0.1.0", "0.5.1", true));
+}
+
+/// 旧版被控端收到不认识的请求时读帧出错（它随即断开控制通道），所以要先看 `features`
+#[tokio::test]
+async fn an_old_host_cannot_read_the_new_requests() {
+    #[derive(Deserialize, Debug)]
+    enum OldRequest {
+        #[allow(dead_code)]
+        Status,
+    }
+    for req in [Request::LockOnDisconnect { lock: true }, Request::Leaving, Request::HandOver { token: HandoverToken::generate() }] {
+        let (mut a, mut b) = duplex(1024);
+        write_frame(&mut a, &req).await.unwrap();
+        assert_eq!(read_frame::<OldRequest>(&mut b).await.unwrap_err(), Error::Protocol);
+    }
+}
+
+/// 交接的线上写法和原因码：两端按名字认，不能改
+#[test]
+fn handover_wire_names_are_stable() {
+    let text = "0123456789abcdef".repeat(4);
+    let json = format!(r#"{{"HandOver":{{"token":"{text}"}}}}"#);
+    let req: Request = serde_json::from_str(&json).unwrap();
+    assert_eq!(serde_json::to_string(&req).unwrap(), json);
+    assert_eq!(
+        [codes::NOT_FOUND, codes::LOCKED, codes::BUSY, codes::DENIED, codes::UNAVAILABLE, codes::RATE_LIMITED],
+        ["not-found", "locked", "busy", "denied", "unavailable", "rate-limited"]
+    );
+    assert_eq!((HANDOVER_DRIVE, HANDOVER_FILE), ("EverShell", "handover.txt"));
+    // 主控端等得比被控端的上限久，等得到它的回答
+    assert!(HANDOVER_CALL_WAIT > HANDOVER_HOST_LIMIT);
+    // 旧版主控端读得懂后来加的原因码（它本来就是字符串）
+    let e = serde_json::to_string(&Response::error(codes::BUSY, "x")).unwrap();
+    assert_eq!(e, r#"{"Error":{"code":"busy","message":"x"}}"#);
+}
+
+#[test]
+fn handover_token_text_is_strict() {
+    let t = HandoverToken::generate();
+    let text = t.text();
+    assert_eq!(text.len(), HANDOVER_TEXT_LEN);
+    assert_eq!(HandoverToken::parse(text.as_bytes()), Some(t.clone()));
+    assert_ne!(t, HandoverToken::generate());
+    let good = "ab".repeat(HANDOVER_TOKEN_LEN);
+    assert!(HandoverToken::parse(good.as_bytes()).is_some());
+    let bad = [
+        String::new(),
+        good[..63].into(),
+        format!("{good}0"),
+        format!("{good}\n"),
+        good.to_uppercase(),
+        format!(" {}", &good[1..]),
+        format!("+{}", &good[1..]),
+        format!("g{}", &good[1..]),
+        format!("\u{feff}{}", &good[3..]),
+        "é".repeat(32),
+    ];
+    for b in bad {
+        assert!(HandoverToken::parse(b.as_bytes()).is_none(), "{b:?}");
+        let json = serde_json::json!({ "HandOver": { "token": b } });
+        let e = serde_json::from_value::<Request>(json).unwrap_err().to_string();
+        assert!(b.len() < 8 || !e.contains(&b), "报错里不带内容");
+    }
+}
+
+/// 「要走了」的回答分得清锁没锁，两端按名字认
+#[test]
+fn leaving_is_answered_with_whether_it_locked() {
+    for (locked, json) in [(true, r#"{"Left":{"locked":true}}"#), (false, r#"{"Left":{"locked":false}}"#)] {
+        assert_eq!(serde_json::to_string(&Response::Left { locked }).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Response>(json).unwrap(), Response::Left { locked });
+    }
+}
+
+/// 只差一位（头、中、尾）都不相等
+#[test]
+fn handover_tokens_differ_in_any_bit() {
+    let base = "00".repeat(HANDOVER_TOKEN_LEN);
+    let t = HandoverToken::parse(base.as_bytes()).unwrap();
+    for i in [0, 31, 63] {
+        let mut other = base.clone().into_bytes();
+        other[i] = b'1';
+        assert_ne!(t, HandoverToken::parse(&other).unwrap());
+    }
+}
+
+#[test]
+fn handover_token_stays_out_of_debug_output() {
+    let t = HandoverToken::generate();
+    let shown = format!("{:?}", Request::HandOver { token: t.clone() });
+    assert!(!shown.contains(&t.text()[..8]), "{shown}");
 }

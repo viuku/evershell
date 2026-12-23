@@ -160,11 +160,13 @@
 | `relay-key.bin` | 中继的服务器密钥 | 同上，种类 2 |
 | `relay-cert.der`、`relay-cert-key.bin` | 中继证书（明文 DER）和它的私钥（机密文件，种类 3，PKCS#8） | 两个只剩一个时拒绝启动 |
 | `paired.json` | 已配对列表 | 见上表 |
+| `anchor.bin` | 信物（2026-12-23，`apps/host/src/statedir.rs`）：证明这个目录是安装时建的，不是别人换上的 | 32 个随机字节；SHA-256（十六进制）记在 `HKLM\SOFTWARE\EverShell\Host` 的 `StateAnchor`。对不上、缺一个，服务都不启动，重装时另建目录。卸载时一起删，`--keep-state` 一起留 |
 | `config.json` | 设置：`format: "evershell-host-config"`、`version: 1`、`port`、`device_actions`（`lock`、`restart`、`shutdown`，默认只有 `lock`） | 没有这个文件时全用默认值；多了字段、版本不认识都拒绝 |
 | `display-restore.json` | 临时改过的显示设置的原值（会话进程崩溃后补还原用）：`format: "evershell-host-display-restore"`、`version: 1`、`changes` 每条是显示器编号、原来和改成的分辨率（宽、高、刷新率）、原来和改成的缩放百分比 | 还原完就删；格式不认识就删掉不用 |
+| `pending-lock.json` | 「待锁」标记（2026-12-23，`crates/hp-host/src/pending.rs`）：远程桌面会话接到屏幕上、还没有着落时才有。`format: "evershell-host-pending-lock"`、`version: 1`、会话号、那次登录的时刻、写下的时刻（Unix 秒），不含账户名 | 有了着落就删；格式不认识就删掉不用 |
 | `logs\service.log`、`logs\agent.log` | 服务和会话进程的日志 | 5 MB 轮转，保留 3 个旧文件 |
 
-机密文件版本不认识、种类不对、解不开都拒绝启动（不生成新的）；文件不存在才生成。安装包在「设置 → 应用」里登记 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EverShellHost`（名称、版本、卸载命令等，卸载时删掉），在运行它的管理员账户的临时目录里写 `EverShellHostSetup.log`（不含机密，卸载不删）。图标程序的开机启动登记在 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 的 `EverShellHostTray`（`uninstall` 删掉）。`uninstall` 默认连这个目录一起删，`--keep-state` 保留（之后重装，已配对的主控端不用重新登记）。
+机密文件版本不认识、种类不对、解不开都拒绝启动（不生成新的）；文件不存在才生成。安装包在「设置 → 应用」里登记 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EverShellHost`（名称、版本、卸载命令等，卸载时删掉），在 `%SystemRoot%\Temp` 里写 `EverShellHostSetup.log`（不含机密，卸载不删）。图标程序的开机启动登记在 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 的 `EverShellHostTray`（`uninstall` 删掉）。`uninstall` 默认连这个目录一起删，`--keep-state` 保留（之后重装，已配对的主控端不用重新登记）。
 
 前台开发模式 `evershell-host --run`（2026-12-19）把这几样放在 `--state` 给的目录（默认 `D:\dev\run`），私钥和服务器密钥是明文的十六进制文件，另外写一个 `host-info.txt`（端口、中继证书指纹、被控端公钥，给主控端的试验程序读）和日志；文件清单见 `apps/host/src/state.rs` 开头。只给开发用。
 

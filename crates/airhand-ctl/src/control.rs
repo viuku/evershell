@@ -7,7 +7,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use hp_control::{Display, Mode, Request, Response, Scale, codes};
+pub use hp_control::{
+    Display, HANDOVER_CALL_WAIT, HANDOVER_DRIVE, HANDOVER_FILE, HANDOVER_TEXT_LEN, HandoverToken, Mode, Request,
+    Response, Scale, codes,
+};
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;

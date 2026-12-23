@@ -143,11 +143,34 @@ done
 | `host/mic/`、`host/camera.rs`、`host/gamepad.rs` 和 airhand-dock（USB/IP） | 虚拟 USB 麦克风、摄像头、手柄、键鼠要装 usbip-win2 驱动，第一版不装 | 同名替身回答「不支持」；键鼠注入直接引用的 airhand-dock 换成同名的空库 `apps/host/airhand-dock-stub`，注入走 SendInput |
 | `host/virtual_display/`（含驱动的安装和设置、防窥、扩展屏） | 第一版不装虚拟显示器 | `shim/virtual_display.rs`：不补屏、没有防窥和扩展屏，和上游「没有驱动」时一样 |
 | `config.rs`、`config/` | 约 3000 行配置文件读写 | `shim/config.rs` 只给被控端代码读的三项（结束后锁屏：关；不自动睡眠：关；版本号） |
-| `winsvc/`（服务、`--agent`、托盘的命名管道） | 第 ④ 块的服务自己写；上游这套还用 `tauri::async_runtime` | `shim/winsvc.rs`：`is_agent()` 为 false |
+| `winsvc/`（服务、`--agent`、托盘的命名管道） | 第 ④ 块的服务自己写；上游这套还用 `tauri::async_runtime` | `shim/winsvc.rs`：`is_agent()` 只在会话进程里为真；其中 `winsvc/clip.rs`（剪贴板里的文件经托盘读写）改写进了 `apps/host/src/clippipe/`，见下面「借来改写的文件」（2026-12-20） |
 | `host/device_action.rs`（拷了，但不用） | 已配对的主控端请求锁屏、重启、关机，上游一律照办 | `shim/device_action.rs` 按设置放行，默认只有锁屏（2026-12-19 第 ④ 块）；挂在 `main.rs` 的 `host` 模块里，好调用上游的 `ending::lock_now` |
 | 托盘、界面、控制台、自动更新、卸载、登录项、`e2e.rs`、macOS 和 Linux 的被控端文件 | 被控端不要界面；只编 Windows | 不需要 |
 
-接到我们的程序上不用改上游文件：要改的地方都换成了替身。原来以为要把 `tauri::async_runtime` 换成 tokio，实际只有没拷的 `host/mod.rs` 和 `winsvc/` 用它。
+接到我们的程序上不用改上游文件：要改的地方都换成了替身。原来以为要把 `tauri::async_runtime` 换成 tokio，实际只有没拷的 `host/mod.rs` 和 `winsvc/` 用它（`winsvc/clip.rs` 改写时换成了 tokio）。
+
+`clipboard`、`clipfiles` 两个模块也编进图标程序 `evershell-host-tray`（`apps/host/src/tray_main.rs` 里同样用 `#[path]` 引）：剪贴板里的文件要以登录用户的身份放、读。它们自带的测试借图标程序在 Windows 上跑得了（`cargo test -p evershell-host --bin evershell-host-tray`），被控端程序整包跑不了。
+
+剪贴板写入的记录：`apps/host` 引用的 `arboard` 是一层薄壳（`apps/host/arboard-shim`，包名 `evershell-host-arboard`，依赖名仍叫 `arboard`），vendor 里的 `arboard::…` 解析到它，写入时记一条不含内容的日志，不改 vendor（2026-12-20）。
+
+#### 借来改写的文件
+
+不是原样放进 vendor、而是改写后放进我们自己目录的上游代码（2026-12-20）。文件开头写了来源，[licensing.md](../docs/handbook/licensing.md#借来的代码) 的表里记了一行。
+
+**`apps/host/src/clippipe/`** ← 上游 `client/src-tauri/src/winsvc/clip.rs`（同一提交 `204c9062…`，v0.5.1，MIT，sqlpxc；约 1060 行）。会话进程（SYSTEM）经命名管道请图标程序（登录用户）放、读剪贴板里的文件。相对上游的差异：
+
+- 拆成四个文件：`mod.rs`（两边共用的消息、帧、连接）、`agent.rs`（上游的「被控端一侧」）、`tray.rs`（上游的「托盘一侧」）、`os.rs`（管道的建立、打开和核对）。两个程序都编整个目录，各用一半。
+- 管道名 `\\.\pipe\airhand-clip-<会话>` 改成 `\\.\pipe\evershell-host-clip-<会话>`。
+- 上游借 `super::ipc::{my_session, create, open_pipe}`（它的 `winsvc/ipc.rs`）建管道、打开、核对所有者；我们自己写在 `os.rs`，ACL、第一个实例、不许网络连接、只要读和写数据的权限、所有者必须是系统或管理员组都照上游。会话号核对、所有者核对改成纯函数（`accept_session`、`owner_trusted`），本进程的会话号取不到时一律拒绝（上游取不到时当作会话 0）。
+- `tauri::async_runtime::spawn` 换成图标程序里自己起的一个线程加 tokio 运行时（`tray::start`）。
+- 「同一时刻只认最近连上的那个」收紧：被顶掉的旧连接再来要主控端的文件时回「已失效」（上游照样替它取）；新图标程序连上时清掉旧的那些打开着的文件（文件编号是图标程序选的，两个图标程序的编号会重）；旧连接断开时不清当前连接的（上游会清）。
+- 帧头的编码、解码拆成 `encode_head`、`parse_head`（写之前也查上限）；不是 Unicode 的路径的过滤拆成 `json_paths`。
+- **消息上限按所等的内容分档**（2026-12-23）：平时的消息 128 KiB、不带数据，只有在等的回答才放宽（文件清单 8 MiB、目录 16 MiB、数据是请求的长度且最多 1 MiB），收到以后收回；上游对所有消息用同一个上限。
+- **新连接接上时关掉旧连接**（2026-12-23）：上游只是不再认它，管道一直开着。另外给排队的消息、等回答的请求、同时做的事都加了上限，到了就断开。
+- **错误只传种类、不传对方的文字**（2026-12-23）：上游把错误说明原样传过来写进日志，对方能借换行冒充别的日志记录；现在是固定的几种，不认识的连消息都解析不了。
+- 日志改成中文；`warn` / `info` / `debug` 的级别照上游，`agent.rs` 里「图标程序已断开」从 debug 提到 info。
+- 测试：上游三条（帧往返、经管道读本机文件、读剪贴板里复制了哪些文件〔动真剪贴板，`#[ignore]`〕）照搬；新加帧头上限、过长的帧、坏帧、消息的 JSON 形状、不是 Unicode 的路径、等回答、只认最近连上的、公告范围以外的路径读不到、会话号和所有者的判断、ACL 里交互式用户没有建实例的权限、真建一个管道看会话号。
+
 
 **补丁**：`airhand-host.patch`（1 个文件，+27/−7，2026-12-19 第 ⑤ 块）。`src/host/capture/dxgi.rs` 的 `DxgiCapturer::next`：`AcquireNextFrame` 等新画面的整段时间都占着 D3D 设备的锁，编码器和采集共用这个设备，画面静止时采集线程一轮接一轮地等，硬件编码器建一个要 5～9 秒（第一帧就这么慢，查证过程见[规格](../docs/specs/high-performance-v2.md#唤醒屏幕和第一帧2026-12-19)）。改成上一次没等到新画面时不等待地查、查不到在锁外睡 2 毫秒，画面在动时照原样等。上游的行为没有别的变化。**重新生成**：原版的 `client/src-tauri/`（只要上面那 38 个文件）放进 `a/airhand-host`，`vendor/airhand/airhand-host` 拷进 `b/airhand-host`，在上一级 `diff -ruN a/airhand-host b/airhand-host > airhand-host.patch`。**重放**：在原版目录里 `patch -p2 < airhand-host.patch`，结果应当和 `vendor/airhand/airhand-host` 完全一样（`diff -r`）。
 

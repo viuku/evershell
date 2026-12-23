@@ -66,4 +66,28 @@ describe('ClipboardSync', () => {
     expect(sync.hasBaseline).toBe(true);
     expect(sync.localChanged('a')).toBe('a');
   });
+
+  it('剪贴板换成图片以后（高性能模式）：再复制和以前一样的文字也推', () => {
+    const sync = new ClipboardSync('a');
+    expect(sync.localChanged('b')).toBe('b');
+    // 本机复制了图片、发给了远程
+    sync.localOther();
+    sync.remoteOther();
+    expect(sync.localChanged('b')).toBe('b');
+  });
+
+  it('远程的图片写进本机以后：复制和远程以前一样的文字也推', () => {
+    const sync = new ClipboardSync(null);
+    sync.fromRemote('x');
+    sync.localOther();
+    sync.remoteOther();
+    expect(sync.localChanged('x')).toBe('x');
+  });
+
+  it('第一次读到的是图片：它就是基准，之后复制的文字照推', () => {
+    const sync = new ClipboardSync();
+    sync.localOther();
+    expect(sync.hasBaseline).toBe(true);
+    expect(sync.localChanged('a')).toBe('a');
+  });
 });

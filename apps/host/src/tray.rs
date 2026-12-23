@@ -6,7 +6,10 @@
 //! 将指针悬停在图标上时提示「EverShell 高性能组件」，被控时「EverShell 高性能组件：「设备名」正在远程控制」。
 //! 文字跟随系统语言，先只有中文和英文（其余用英文）。
 //!
-//! 每秒经命名管道问一次服务（见 trayipc.rs）。服务没在运行时图标照常在，菜单只剩「退出」。
+//! 每秒经命名管道问一次服务（见 trayipc.rs）。服务没在运行时图标照常在，菜单只剩「退出」。服务在运行、管道却连不上时
+//! （例如别的账户占住了管道名）另有说法，不能写成「未运行」：这时远程控制照常进行（见 [`Link`]）。
+//!
+//! 另有一个后台线程替会话进程以登录用户的身份读写剪贴板里的文件（见 clippipe），和菜单、图标互不影响。
 
 use std::sync::Mutex;
 
@@ -44,43 +47,102 @@ const ICON_IDLE_DARK: &[u8] = include_bytes!("../assets/tray-idle-dark.ico");
 const ICON_IDLE_LIGHT: &[u8] = include_bytes!("../assets/tray-idle-light.ico");
 const ICON_ACTIVE: &[u8] = include_bytes!("../assets/tray-active.ico");
 
+/// 和服务的联系
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Link {
+    /// 服务没在运行
+    #[default]
+    Stopped,
+    Running,
+    /// 服务在运行，但管道连不上：谁在控制不知道，断开、撤销都做不了
+    Unreachable,
+}
+
+/// 连续几次（每秒一次）连不上才算 [`Link::Unreachable`]：服务刚启动、管道正忙时偶尔失败一次，不闪
+const UNREACHABLE_AFTER: u32 = 3;
+
+/// 问过一次之后是什么状态。`failures`：连续第几次没问到（问到了是 0）；`service_running`：服务管理器说在不在运行，
+/// 没问到才去查
+fn next_link(prev: Link, failures: u32, service_running: impl FnOnce() -> bool) -> Link {
+    if failures == 0 {
+        Link::Running
+    } else if !service_running() {
+        Link::Stopped
+    } else if failures >= UNREACHABLE_AFTER {
+        Link::Unreachable
+    } else {
+        prev
+    }
+}
+
+/// 问服务管理器：服务在不在运行。交互式登录的普通用户默认就有查询的权限。查不到（没安装、没权限）当作没有
+fn service_running() -> bool {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_STATUS,
+    };
+    unsafe {
+        let Ok(m) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let mut st = SERVICE_STATUS::default();
+        let running = OpenServiceW(m, &HSTRING::from(trayipc::SERVICE_NAME), SERVICE_QUERY_STATUS).is_ok_and(|s| {
+            let ok = QueryServiceStatus(s, &mut st).is_ok();
+            let _ = CloseServiceHandle(s);
+            ok && st.dwCurrentState == SERVICE_RUNNING
+        });
+        let _ = CloseServiceHandle(m);
+        running
+    }
+}
+
 /// 文字（中文、英文）
 struct Texts {
     zh: bool,
 }
 
 impl Texts {
-    fn tip(&self, controlling: &[Device], running: bool) -> String {
-        match (running, controlling.first()) {
-            (false, _) if self.zh => "EverShell 高性能组件（未运行）".into(),
-            (false, _) => "EverShell high-performance component (not running)".into(),
-            (true, None) if self.zh => "EverShell 高性能组件".into(),
-            (true, None) => "EverShell high-performance component".into(),
-            (true, Some(d)) if self.zh => {
+    fn tip(&self, controlling: &[Device], link: Link) -> String {
+        match (link, controlling.first()) {
+            (Link::Stopped, _) if self.zh => "EverShell 高性能组件（未运行）".into(),
+            (Link::Stopped, _) => "EverShell high-performance component (not running)".into(),
+            (Link::Unreachable, _) if self.zh => "EverShell 高性能组件（无法连接）".into(),
+            (Link::Unreachable, _) => "EverShell high-performance component (cannot connect)".into(),
+            (Link::Running, None) if self.zh => "EverShell 高性能组件".into(),
+            (Link::Running, None) => "EverShell high-performance component".into(),
+            (Link::Running, Some(d)) if self.zh => {
                 format!("EverShell 高性能组件：「{}」正在远程控制", d.name)
             }
-            (true, Some(d)) => format!(
+            (Link::Running, Some(d)) => format!(
                 "EverShell high-performance component: “{}” is controlling this computer",
                 d.name
             ),
         }
     }
-    fn header(&self, controlling: &[Device], running: bool) -> String {
-        match (running, controlling) {
-            (false, _) if self.zh => "高性能组件未运行".into(),
-            (false, _) => "The component is not running".into(),
-            (true, []) if self.zh => "当前无人连接".into(),
-            (true, []) => "No one is connected".into(),
-            (true, [d]) if self.zh => format!("「{}」正在远程控制", d.name),
-            (true, [d]) => format!("“{}” is controlling this computer", d.name),
-            (true, [d, ..]) if self.zh => {
+    fn header(&self, controlling: &[Device], link: Link) -> String {
+        match (link, controlling) {
+            (Link::Stopped, _) if self.zh => "高性能组件未运行".into(),
+            (Link::Stopped, _) => "The component is not running".into(),
+            (Link::Unreachable, _) => self.unreachable().into(),
+            (Link::Running, []) if self.zh => "当前无人连接".into(),
+            (Link::Running, []) => "No one is connected".into(),
+            (Link::Running, [d]) if self.zh => format!("「{}」正在远程控制", d.name),
+            (Link::Running, [d]) => format!("“{}” is controlling this computer", d.name),
+            (Link::Running, [d, ..]) if self.zh => {
                 format!("「{}」等 {} 台设备正在远程控制", d.name, controlling.len())
             }
-            (true, [d, ..]) => format!(
+            (Link::Running, [d, ..]) => format!(
                 "“{}” and {} more are controlling this computer",
                 d.name,
                 controlling.len() - 1
             ),
+        }
+    }
+    fn unreachable(&self) -> &'static str {
+        if self.zh {
+            "无法连接高性能组件"
+        } else {
+            "Cannot connect to the component"
         }
     }
     fn disconnect(&self) -> &'static str {
@@ -178,7 +240,9 @@ impl Texts {
 
 #[derive(Default)]
 struct State {
-    running: bool,
+    link: Link,
+    /// 连续几次没问到
+    failures: u32,
     controlling: Vec<Device>,
     devices: Vec<Device>,
     shown: Option<(bool, String)>,
@@ -268,8 +332,8 @@ fn refresh(hwnd: HWND, add: bool) {
         let st = STATE.lock().unwrap();
         let st = st.as_ref().expect("已初始化");
         (
-            st.running && !st.controlling.is_empty(),
-            t.tip(&st.controlling, st.running),
+            st.link == Link::Running && !st.controlling.is_empty(),
+            t.tip(&st.controlling, st.link),
         )
     };
     let light = light_taskbar();
@@ -309,20 +373,30 @@ fn refresh(hwnd: HWND, add: bool) {
 }
 
 fn poll() {
-    let (running, controlling, devices) = match trayipc::ask(&TrayRequest::Status) {
-        Ok(TrayResponse::Status {
-            controlling,
-            devices,
-        }) => (true, controlling, devices),
-        // 不是控制台会话里的人：服务在运行，但不告诉它细节
-        Ok(_) => (true, Vec::new(), Vec::new()),
-        Err(_) => (false, Vec::new(), Vec::new()),
-    };
+    let answer = trayipc::ask(&TrayRequest::Status);
     let mut st = STATE.lock().unwrap();
-    let st = st.as_mut().expect("已初始化");
-    st.running = running;
-    st.controlling = controlling;
-    st.devices = devices;
+    st.as_mut().expect("已初始化").update(answer, service_running);
+}
+
+impl State {
+    fn update(&mut self, answer: std::io::Result<TrayResponse>, service_running: impl FnOnce() -> bool) {
+        self.failures = if answer.is_ok() { 0 } else { self.failures.saturating_add(1) };
+        let link = next_link(self.link, self.failures, service_running);
+        match answer {
+            Ok(TrayResponse::Status { controlling, devices }) => {
+                self.controlling = controlling;
+                self.devices = devices;
+            }
+            // 刚连不上的一两秒：先留着上次的
+            Err(_) if link == Link::Running => {}
+            // 不是控制台会话里的人：服务在运行，但不告诉它细节
+            _ => {
+                self.controlling.clear();
+                self.devices.clear();
+            }
+        }
+        self.link = link;
+    }
 }
 
 fn message(hwnd: HWND, text: &str, title: &str, yes_no: bool) -> bool {
@@ -341,27 +415,25 @@ fn message(hwnd: HWND, text: &str, title: &str, yes_no: bool) -> bool {
     }
 }
 
-fn act(hwnd: HWND, req: TrayRequest) {
+/// 请服务做一件事，做不成就提示。返回做成没有
+fn act(hwnd: HWND, req: TrayRequest) -> bool {
     let t = texts();
-    match trayipc::ask(&req) {
-        Ok(TrayResponse::Done) => {}
-        Ok(TrayResponse::Error(e)) => {
-            message(hwnd, &t.failed(&e), t.title(), false);
-        }
-        Ok(_) => {}
-        Err(e) => {
-            message(hwnd, &t.failed(&e.to_string()), t.title(), false);
-        }
-    }
+    let error = match trayipc::ask(&req) {
+        Ok(TrayResponse::Error(e)) => e,
+        Ok(_) => return true,
+        Err(_) => t.unreachable().into(),
+    };
+    message(hwnd, &t.failed(&error), t.title(), false);
+    false
 }
 
 fn show_menu(hwnd: HWND) {
     poll();
     let t = texts();
-    let (running, controlling, devices) = {
+    let (link, controlling, devices) = {
         let st = STATE.lock().unwrap();
         let st = st.as_ref().expect("已初始化");
-        (st.running, st.controlling.clone(), st.devices.clone())
+        (st.link, st.controlling.clone(), st.devices.clone())
     };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -372,10 +444,10 @@ fn show_menu(hwnd: HWND) {
             menu,
             MF_STRING | MF_GRAYED,
             1,
-            &t.header(&controlling, running),
+            &t.header(&controlling, link),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        if running {
+        if link == Link::Running {
             let grey = if controlling.is_empty() {
                 MF_GRAYED
             } else {
@@ -416,7 +488,9 @@ fn show_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         let cmd = cmd.0 as u32;
         match cmd {
-            CMD_DISCONNECT => act(hwnd, TrayRequest::Disconnect),
+            CMD_DISCONNECT => {
+                act(hwnd, TrayRequest::Disconnect);
+            }
             CMD_REVOKE_CURRENT => {
                 for d in &controlling {
                     if message(hwnd, &t.revoke_confirm(d), t.revoke_title(), true) {
@@ -425,14 +499,14 @@ fn show_menu(hwnd: HWND) {
                 }
             }
             CMD_EXIT => {
-                if running
-                    && !controlling.is_empty()
+                if !controlling.is_empty()
                     && !message(hwnd, &t.exit_confirm(&controlling), t.exit_title(), true)
                 {
                     return;
                 }
-                if running {
-                    act(hwnd, TrayRequest::Stop);
+                // 连不上服务时停不了它：图标留着，不能让人以为已经停了
+                if link != Link::Stopped && !act(hwnd, TrayRequest::Stop) && link == Link::Unreachable {
+                    return;
                 }
                 let nid = notify_data(hwnd);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -492,6 +566,8 @@ pub fn main() -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    // 替会话进程读写剪贴板里的文件（后台线程，连不上会话进程就每秒再试，见 clippipe/tray.rs）
+    crate::clippipe::tray::start();
     *STATE.lock().unwrap() = Some(State::default());
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else {
@@ -552,11 +628,88 @@ fn single_instance() -> Option<Instance> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     unsafe {
+        // 服务按这个名字（从会话 0 看是 `Session\<会话>\EverShellHost.Tray`）判断某个会话里有没有图标程序，见 tray_launch.rs
         let h = CreateMutexW(None, true, w!("Local\\EverShellHost.Tray")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = windows::Win32::Foundation::CloseHandle(h);
             return None;
         }
         Some(Instance(h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device() -> Device {
+        Device {
+            id: "0123456789ab".into(),
+            name: "Mac".into(),
+            account: "a".into(),
+            enrolled_at: 0,
+        }
+    }
+
+    fn status() -> std::io::Result<TrayResponse> {
+        Ok(TrayResponse::Status {
+            controlling: vec![device()],
+            devices: vec![device()],
+        })
+    }
+
+    fn failed() -> std::io::Result<TrayResponse> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    /// 三种状态：问得到是在运行；问不到时看服务管理器，服务没在运行、在运行但连不上要分开
+    #[test]
+    fn stopped_and_unreachable_are_told_apart() {
+        let mut st = State::default();
+        st.update(status(), || panic!("问到了就不用查服务管理器"));
+        assert_eq!((st.link, st.controlling.len()), (Link::Running, 1));
+
+        // 偶尔一两次连不上不算，内容先留着
+        for _ in 1..UNREACHABLE_AFTER {
+            st.update(failed(), || true);
+            assert_eq!((st.link, st.controlling.len()), (Link::Running, 1));
+        }
+        st.update(failed(), || true);
+        assert_eq!(st.link, Link::Unreachable);
+        assert!(st.controlling.is_empty() && st.devices.is_empty(), "不知道的不显示");
+
+        // 恢复以后重新计
+        st.update(status(), || panic!());
+        st.update(failed(), || true);
+        assert_eq!(st.link, Link::Running);
+
+        // 服务停了：马上显示未运行
+        st.update(failed(), || false);
+        assert_eq!((st.link, st.controlling.len()), (Link::Stopped, 0));
+        // 服务刚启动、管道还没建好：先不说连不上
+        st.failures = 0;
+        st.update(failed(), || true);
+        assert_eq!(st.link, Link::Stopped);
+    }
+
+    /// 别的会话里的人：服务在运行，但没有细节
+    #[test]
+    fn a_refusal_means_running_without_details() {
+        let mut st = State::default();
+        st.update(status(), || panic!());
+        st.update(Ok(TrayResponse::Error("no".into())), || panic!());
+        assert_eq!((st.link, st.controlling.len(), st.devices.len()), (Link::Running, 0, 0));
+    }
+
+    /// 三种状态的文字各不相同，连不上时不说「未运行」，也不说谁在控制
+    #[test]
+    fn each_state_has_its_own_words() {
+        let t = Texts { zh: true };
+        assert_eq!(t.header(&[device()], Link::Unreachable), "无法连接高性能组件");
+        assert_eq!(t.tip(&[device()], Link::Unreachable), "EverShell 高性能组件（无法连接）");
+        assert_eq!(t.header(&[], Link::Stopped), "高性能组件未运行");
+        assert_eq!(t.header(&[], Link::Running), "当前无人连接");
+        let t = Texts { zh: false };
+        assert_eq!(t.header(&[device()], Link::Unreachable), "Cannot connect to the component");
     }
 }

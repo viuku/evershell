@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ClipboardPlatform } from '../../../types';
-import { readLocalClipboard, writeLocalClipboard } from '../local-clipboard';
+import { readLocalClip, readLocalClipboard, writeLocalClipboard } from '../local-clipboard';
 
 /** 浏览器的 navigator.clipboard，记下调了几次 */
 function stubBrowser(text: string) {
@@ -80,5 +80,21 @@ describe('writeLocalClipboard', () => {
     expect(browser.writeText).toHaveBeenCalledWith('指纹');
     vi.stubGlobal('navigator', {});
     await expect(writeLocalClipboard('指纹', null)).rejects.toThrow('剪贴板不可用');
+  });
+});
+
+describe('readLocalClip', () => {
+  it('平台能分辨文字和图片时用它；没有这项时返回 undefined（调用方改读文字）；读取失败返回 null', async () => {
+    const image = { kind: 'image', image: { token: 3, width: 2, height: 2, fromRemote: false, status: 'ready' } } as const;
+    const p: ClipboardPlatform = { ...platform('x'), read: vi.fn(async () => image) };
+    expect(await readLocalClip(p, 'input')).toEqual(image);
+    // 不说要认文件时不认
+    expect(p.read).toHaveBeenLastCalledWith('input', false);
+    await readLocalClip(p, 'input', true);
+    expect(p.read).toHaveBeenLastCalledWith('input', true);
+    expect(await readLocalClip(platform('x'))).toBeUndefined();
+    expect(await readLocalClip(null)).toBeUndefined();
+    const failing: ClipboardPlatform = { ...platform('x'), read: async () => Promise.reject(new Error('读取失败')) };
+    expect(await readLocalClip(failing)).toBeNull();
   });
 });

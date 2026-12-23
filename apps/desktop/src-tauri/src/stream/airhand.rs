@@ -6,27 +6,31 @@
 //!   （每路最多每 [`KEYFRAME_GAP`] 一次）。等第一帧最多 [`FIRST_FRAME_WAIT`]，之前一直是「正在等待画面」。
 //! - **指针**：对方单独发形状和可见性（[`CursorState`]），推给界面设成本机指针；不请对方把指针画进视频。
 //! - **键鼠**：界面的输入事件不变，这里换成 airhand 要的：W3C 按键名原样、坐标按画面大小归一、滚轮 120 一格（纵向正数向上）。
-//! - **剪贴板**：只有文字，两个方向；防止来回同步的逻辑在界面（`core/rdp/clipboard-sync.ts`），和标准模式一样。
+//! - **剪贴板**：文字和图片，两个方向（docs/specs/stream-clipboard.md）。文字防止来回同步的逻辑在界面（`core/rdp/clipboard-sync.ts`），
+//!   和标准模式一样；图片不经网页：本机的由 `crate::clipboard` 读好、缓存，界面按凭据让这里发（[`Active::set_clipboard_image`]），
+//!   远程来的由 [`ImageSink`] 直接写进本机剪贴板，写完才告诉对方放好了。文件只有本机 → 远程，路径同样不经网页
+//!   （[`Active::set_clipboard_files`]），本机剪贴板换成别的以后撤销（[`Active::clear_clipboard_files`]）。
 //! - **改设置**：画质、帧率、分辨率用 airhand 的设置命令在现有会话上改（[`AirSession`] 的 `apply_settings`），不重连。
 //! - **断线**：对方的 `Closed { reason, retry }` 换成界面的 [`Exit`]；重连凭证记在 `host::HostHub`，下次连接带上。
 //!
 //! 来自对方的一切当不可信输入：媒体包、文字在 airhand-ctl 里检查过；这里再限指针的缩放、剪贴板的长度。
 //! 控制码、中继地址、身份私钥不进日志。
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use airhand_ctl::{
-    CodecPreference, CursorImage, CursorShape, CursorUpdate, CursorVisibility, Event as AirEvent, Input, MouseButton, Options, Problem,
-    RoutePolicy, SessionHandle, VideoCodec as AirCodec,
+    Bytes, CodecPreference, CursorImage, CursorShape, CursorUpdate, CursorVisibility, Event as AirEvent, FileFailure, Input, MouseButton, Options,
+    Problem, RemoteImage, RoutePolicy, SessionHandle, VideoCodec as AirCodec,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use super::session::{
-    Active, BoxFut, ConnectOpts, ConnectReply, Core, Event, Exit, ExitKind, FrameAction, InputEvent, LOCK_GRACE, LiveStats, Pointer, StatsReply,
-    StreamError, VideoSetup, ViewRect, Waiting, check_text, requested_size,
+    Active, BoxFut, ConnectOpts, ConnectReply, Core, Event, Exit, ExitKind, FileErrorReason, FrameAction, InputEvent, LOCK_GRACE, LiveStats, Pointer,
+    StatsReply, StreamError, VideoSetup, ViewRect, Waiting, check_text, requested_size,
 };
 use super::video::Codec;
 use super::view::Rect;
@@ -48,6 +52,8 @@ const AUDIO_SAMPLES_PER_PACKET: u32 = 960;
 const AUDIO_GAP_MAX: u32 = 5;
 /// 按键名最长多少（W3C 的名字都很短）
 const KEY_CODE_MAX: usize = 32;
+/// 公告本机文件时最多等多久。命令排在界面的输入链里，后面的按键等着它；文件在很慢的磁盘上时不能一直挡着
+const FILES_OFFER_WAIT: Duration = Duration::from_secs(1);
 /// 一次输入最多几个事件（界面每帧合并一次，正常远小于它）
 const INPUT_MAX: usize = 4096;
 
@@ -63,6 +69,16 @@ pub trait Link: Send + Sync {
     fn request_keyframe(&self, stream: u8);
     fn input(&self, events: Vec<Input>);
     fn clipboard(&self, text: String);
+    /// 本机复制的图片（已是被控端认的 PNG）。超限、空的不收，返回 false
+    fn clipboard_image(&self, png: Bytes) -> bool;
+    /// 公告本机复制的文件，兑现公告了几项。之前的公告在调用时就撤销；中途不等了也会做完
+    fn clipboard_files(&self, paths: Vec<PathBuf>) -> BoxFut<'static, usize>;
+    /// 撤销公告过的文件
+    fn clear_clipboard_files(&self);
+    /// 远程复制的图片收不收（标签显示着才收）
+    fn clipboard_images(&self, on: bool);
+    /// 关掉剪贴板共享：两个方向都不再收发，公告过的文件撤销
+    fn stop_clipboard(&self);
     /// 连着改画质
     fn settings(&self, options: &Options);
     fn disconnect(&self);
@@ -80,6 +96,21 @@ impl Link for SessionHandle {
     }
     fn clipboard(&self, text: String) {
         SessionHandle::set_clipboard(self, text);
+    }
+    fn clipboard_image(&self, png: Bytes) -> bool {
+        SessionHandle::set_clipboard_image(self, png)
+    }
+    fn clipboard_files(&self, paths: Vec<PathBuf>) -> BoxFut<'static, usize> {
+        SessionHandle::set_clipboard_files(self, paths)
+    }
+    fn clear_clipboard_files(&self) {
+        SessionHandle::clear_clipboard_files(self);
+    }
+    fn clipboard_images(&self, on: bool) {
+        SessionHandle::set_clipboard_images(self, on);
+    }
+    fn stop_clipboard(&self) {
+        SessionHandle::stop_clipboard(self);
     }
     fn settings(&self, options: &Options) {
         SessionHandle::set_quality(self, options);
@@ -103,7 +134,10 @@ impl Link for SessionHandle {
 /// 返回 airhand 的设置和告诉界面的码率
 pub fn options(opts: &ConnectOpts) -> (Options, u32) {
     let q = SettingsUpdate { width: opts.width, height: opts.height, fps: opts.fps, bitrate_kbps: opts.bitrate_kbps };
-    quality(&q, opts.audio)
+    let (mut o, kbps) = quality(&q, opts.audio);
+    // 剪贴板（文字、图片、文件）跟「与本机共享剪贴板」走
+    o.clipboard = opts.clipboard;
+    (o, kbps)
 }
 
 /// 连着改的画质（界面的 `StreamSettings`，stream_apply_settings 的参数）：写法同连接参数里的这几项
@@ -132,6 +166,8 @@ pub fn quality(q: &SettingsUpdate, audio: bool) -> (Options, u32) {
         draw_cursor: false,
         audio,
         route: RoutePolicy::Auto,
+        // 连着改画质时不动（见 apply_settings），连接时由 options 定
+        clipboard: false,
     };
     (o, bitrate_kbps)
 }
@@ -401,6 +437,27 @@ pub fn error_kind(e: &airhand_ctl::Error) -> &'static str {
     }
 }
 
+fn file_error(e: FileFailure) -> FileErrorReason {
+    match e {
+        FileFailure::NotFound => FileErrorReason::NotFound,
+        FileFailure::Denied => FileErrorReason::Denied,
+        FileFailure::Changed => FileErrorReason::Changed,
+        FileFailure::Io => FileErrorReason::Io,
+        FileFailure::TooLarge => FileErrorReason::TooLarge,
+        FileFailure::Expired => FileErrorReason::Expired,
+        FileFailure::Other => FileErrorReason::Other,
+    }
+}
+
+// ---------------------------------------------------------------- 远程来的图片
+
+/// 把远程复制的图片写进本机剪贴板（真的在 manager.rs，经 `crate::clipboard`；测试里换成假的）
+pub trait ImageSink: Send + Sync {
+    /// 不阻塞：另起任务写，写完（成功或失败）以后丢掉 `image`（这时才告诉对方放好了），再调 `done(写成了没有)`。
+    /// 动手写的那一刻再看一次 `RemoteImage::wanted`：标签可能刚切走、共享可能刚关掉，不要了就不写
+    fn write(&self, image: RemoteImage, done: Box<dyn FnOnce(bool) + Send>);
+}
+
 // ---------------------------------------------------------------- 收事件
 
 /// 会话事件的落点：在收事件的任务上一条一条处理（测试里直接喂事件）
@@ -408,6 +465,7 @@ pub struct Pump {
     core: Arc<Core>,
     link: Arc<dyn Link>,
     shared: Arc<Shared>,
+    images: Arc<dyn ImageSink>,
     fps: u32,
     codec: Option<AirCodec>,
     decoder_failed: bool,
@@ -448,11 +506,12 @@ impl Shared {
 }
 
 impl Pump {
-    pub fn new(core: Arc<Core>, link: Arc<dyn Link>, shared: Arc<Shared>, fps: u32) -> Self {
+    pub fn new(core: Arc<Core>, link: Arc<dyn Link>, shared: Arc<Shared>, images: Arc<dyn ImageSink>, fps: u32) -> Self {
         Self {
             core,
             link,
             shared,
+            images,
             fps,
             codec: None,
             decoder_failed: false,
@@ -541,7 +600,35 @@ impl Pump {
             }
             AirEvent::Clipboard(text) => {
                 if self.shared.clipboard.load(Ordering::Relaxed) {
+                    log::info!("[{}] 剪贴板：收到远程复制的文字，交给界面", self.tag());
                     self.core.emit(Event::Clipboard(text));
+                } else {
+                    log::info!("[{}] 剪贴板：收到远程复制的文字，未开启与本机共享剪贴板，丢弃", self.tag());
+                }
+            }
+            AirEvent::ClipboardImage(image) => {
+                let (width, height) = (image.width, image.height);
+                if !self.shared.clipboard.load(Ordering::Relaxed) {
+                    // 丢掉时 airhand-ctl 告诉对方放好了
+                    log::info!("[{}] 剪贴板：收到远程复制的图片，未开启与本机共享剪贴板，丢弃", self.tag());
+                    return;
+                }
+                log::info!("[{}] 剪贴板：收到远程复制的图片（{width} × {height}），写进本机剪贴板", self.tag());
+                let core = self.core.clone();
+                self.images.write(
+                    image,
+                    Box::new(move |ok| {
+                        if ok {
+                            core.emit(Event::ClipboardImage { width, height });
+                        }
+                    }),
+                );
+            }
+            AirEvent::ClipboardFileError { name, reason } => {
+                // 文件名不进记录。一次粘贴里可能有很多个文件都失败，逐个记在 debug 级别；界面只提示一次
+                log::debug!("[{}] 剪贴板：一个文件传不了（{reason:?}）", self.tag());
+                if self.shared.clipboard.load(Ordering::Relaxed) {
+                    self.core.emit(Event::ClipboardFileError { name, reason: file_error(reason) });
                 }
             }
             AirEvent::Hello { os, version, displays, current, codecs } => {
@@ -675,7 +762,7 @@ impl Active for AirSession {
 
     fn set_clipboard(&self, text: String) -> Result<(), String> {
         if !self.shared.clipboard.load(Ordering::Relaxed) {
-            return Err("未开启与本机共享文字".into());
+            return Err("未开启与本机共享剪贴板".into());
         }
         if self.closing() || self.core.is_done() {
             return Ok(());
@@ -687,6 +774,59 @@ impl Active for AirSession {
         }
         self.link.clipboard(text);
         Ok(())
+    }
+
+    fn set_clipboard_image(&self, png: Bytes, width: u32, height: u32) -> Result<(), String> {
+        if !self.shared.clipboard.load(Ordering::Relaxed) {
+            return Err("未开启与本机共享剪贴板".into());
+        }
+        if self.closing() || self.core.is_done() {
+            return Ok(());
+        }
+        if !self.link.clipboard_image(png) {
+            return Err("图片过大".into());
+        }
+        log::info!("[{}] 剪贴板：本机复制的图片（{width} × {height}）已交给高性能连接发往远程", self.id);
+        Ok(())
+    }
+
+    fn set_clipboard_files(&self, paths: Vec<PathBuf>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            if !self.shared.clipboard.load(Ordering::Relaxed) {
+                return Err("未开启与本机共享剪贴板".into());
+            }
+            if self.closing() || self.core.is_done() {
+                return Ok(());
+            }
+            let asked = paths.len();
+            match tokio::time::timeout(FILES_OFFER_WAIT, self.link.clipboard_files(paths)).await {
+                Ok(0) => return Err("文件已不存在，或本机剪贴板又变了".into()),
+                Ok(n) if n < asked => log::info!("[{}] 剪贴板：本机复制的文件（{asked} 项）已公告给远程 {n} 项，其余的不在了或重名", self.id),
+                Ok(n) => log::info!("[{}] 剪贴板：本机复制的文件（{n} 项）已公告给远程", self.id),
+                Err(_) => log::info!("[{}] 剪贴板：读取本机复制的文件（{asked} 项）的信息较慢，读完再公告给远程", self.id),
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_clipboard_files(&self) {
+        if self.closing() || self.core.is_done() {
+            return;
+        }
+        self.link.clear_clipboard_files();
+        log::info!("[{}] 剪贴板：本机剪贴板不再是之前的文件，已撤销公告", self.id);
+    }
+
+    fn receive_clipboard_images(&self, on: bool) {
+        self.link.clipboard_images(on);
+    }
+
+    fn stop_clipboard(&self) {
+        // 先关这一层：正排着的、之后来的命令和事件都不再放行
+        if self.shared.clipboard.swap(false, Ordering::SeqCst) {
+            self.link.stop_clipboard();
+            log::info!("[{}] 剪贴板：已关闭与本机共享剪贴板，不再同步，公告过的文件已撤销", self.id);
+        }
     }
 
     fn set_view(&self, rect: ViewRect) {
@@ -704,7 +844,8 @@ impl Active for AirSession {
         }
         let mut current = lock(&self.shared.options);
         let audio = current.as_ref().is_some_and(|o| o.audio);
-        let (next, bitrate_kbps) = quality(&q, audio);
+        let (mut next, bitrate_kbps) = quality(&q, audio);
+        next.clipboard = current.as_ref().is_some_and(|o| o.clipboard);
         log::info!(
             "[{}] 连着改画质：{} 帧/秒，码率上限 {bitrate_kbps} kbps，短边上限 {}",
             self.id,
@@ -725,12 +866,12 @@ impl Active for AirSession {
         }
     }
 
-    fn close(&self) -> BoxFut<'_, ()> {
+    fn close(&self, host_locked: bool) -> BoxFut<'_, ()> {
         Box::pin(async move {
             if !self.begin_close() {
                 return;
             }
-            if self.lock_on_disconnect {
+            if self.lock_on_disconnect && !host_locked {
                 self.link.input(lock_keys());
                 tokio::time::sleep(LOCK_GRACE).await;
             }
@@ -741,11 +882,11 @@ impl Active for AirSession {
         })
     }
 
-    fn abandon(&self) {
+    fn abandon(&self, host_locked: bool) {
         if !self.begin_close() {
             return;
         }
-        if self.lock_on_disconnect {
+        if self.lock_on_disconnect && !host_locked {
             self.link.input(lock_keys());
             std::thread::sleep(LOCK_GRACE);
         }
@@ -770,6 +911,7 @@ impl Drop for DisconnectOnDrop {
 }
 
 /// 已连上高性能组件的会话：开始收事件、等第一帧。失败时会话已断开（调用方再 [`Core::shutdown`]）
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     session: airhand_ctl::Session,
     core: Arc<Core>,
@@ -778,6 +920,7 @@ pub async fn run(
     bitrate_kbps: u32,
     id: &str,
     owner: &str,
+    images: Arc<dyn ImageSink>,
 ) -> Result<(Arc<AirSession>, ConnectReply), StreamError> {
     log::info!("[{id}] 已连上高性能组件（{}），等待第一帧画面", session.info().host_os);
     core.emit(Event::Waiting(Waiting::FirstFrame));
@@ -791,7 +934,7 @@ pub async fn run(
     shared.clipboard.store(opts.clipboard, Ordering::Relaxed);
     *lock(&shared.options) = Some(options.clone());
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-    let mut pump = Pump::new(core.clone(), link.clone(), shared.clone(), u32::from(options.fps));
+    let mut pump = Pump::new(core.clone(), link.clone(), shared.clone(), images, u32::from(options.fps));
     tokio::spawn(async move {
         let mut session = session;
         let mut closed = false;

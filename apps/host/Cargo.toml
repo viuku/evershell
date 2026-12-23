@@ -45,7 +45,9 @@ anyhow = "1"
 # 下面这些是 airhand 被控端代码要的，版本照上游 client/src-tauri/Cargo.toml
 bytes = "1"
 rand = "0.9"
-arboard = { version = "3", features = ["image-data"], default-features = false }
+# 剪贴板库 arboard 经一层薄壳引用：写进剪贴板时记一条不含内容的日志（见 arboard-shim/src/lib.rs）。
+# 依赖名仍叫 arboard，vendor 里的 `arboard::…` 不用改
+arboard = { package = "evershell-host-arboard", path = "arboard-shim" }
 png = "0.18"
 openh264 = "0.9"
 openh264-sys2 = "0.9"
@@ -73,6 +75,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
   "Win32_System_Console",
   "Win32_System_Environment",
+  "Win32_System_EventLog",
   "Win32_System_RemoteDesktop",
   "Win32_System_Pipes",
   "Win32_Storage_FileSystem",

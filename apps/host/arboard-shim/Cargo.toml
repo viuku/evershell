@@ -1,0 +1,18 @@
+# arboard（剪贴板库）的一层薄壳，给高性能模式的 Windows 被控端 apps/host 用，见 src/lib.rs。
+# apps/host/Cargo.toml 里以 `arboard = { package = "evershell-host-arboard", … }` 引用它：
+# vendor 里 airhand 被控端的源文件写的是 `arboard::…`，解析到这里，一个字不用改。
+# 只在 Windows 上有内容；别的平台上是空库（工作区在 Mac 上照常 cargo check）。
+[package]
+name = "evershell-host-arboard"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+# 版本、特性和 apps/host 原来直接引用的一样（照上游 airhand v0.5.1 的 client/src-tauri/Cargo.toml）
+arboard = { version = "3", features = ["image-data"], default-features = false }
+log = { workspace = true }

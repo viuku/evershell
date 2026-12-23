@@ -62,6 +62,37 @@ describe('ToolbarReveal：什么时候滑出、收回', () => {
     expect(changes).toEqual([true, false]);
   });
 
+  it('离开事件没来：指针在外面动了就开始收回，继续动不重新计时', () => {
+    r.showNow();
+    r.away();
+    vi.advanceTimersByTime(HIDE_DELAY_MS - 100);
+    r.away();
+    r.away();
+    vi.advanceTimersByTime(99);
+    expect(r.shown).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(changes).toEqual([true, false]);
+  });
+
+  it('在外面动过之后又回到工具栏上：不收回', () => {
+    r.showNow();
+    r.away();
+    vi.advanceTimersByTime(HIDE_DELAY_MS - 1);
+    r.enter();
+    vi.advanceTimersByTime(5000);
+    expect(r.shown).toBe(true);
+  });
+
+  it('还没滑出时指针在外面动：不滑出、不计时', () => {
+    r.away();
+    vi.advanceTimersByTime(5000);
+    expect(changes).toEqual([]);
+    r.enter();
+    r.away();
+    vi.advanceTimersByTime(REVEAL_DELAY_MS);
+    expect(r.shown).toBe(true);
+  });
+
   it('路过横条（不到 0.3 秒就离开）不滑出', () => {
     r.enter();
     vi.advanceTimersByTime(100);

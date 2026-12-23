@@ -3,6 +3,8 @@ import { createMockRdp } from '../../../mock/mock-rdp';
 import { createMockStream, mockEnrolledCredential, mockLegacyCredential } from '../../../mock/mock-stream';
 import {
   StreamError,
+  type LocalClip,
+  type RdpHandlers,
   type SecretStore,
   type SshBackend,
   type StreamConnectOptions,
@@ -77,6 +79,12 @@ interface Spy {
   closed: number;
   /** 本机推给远程的剪贴板文字 */
   clips: string[];
+  /** 本机发给远程的图片凭据 */
+  images: number[];
+  /** 公告给远程的文件凭据，撤销记成 'clear' */
+  files: (number | 'clear')[];
+  /** 远程复制的图片收不收；关掉共享记成 'stop' */
+  receiving: (boolean | 'stop')[];
   /** 连着改的画质 */
   applied: StreamSettings[];
   /** 设成 true 时连着改画质失败 */
@@ -85,7 +93,7 @@ interface Spy {
 
 /** 包一层：记下每次 connect 的参数和对会话的调用 */
 function spyStream(inner: StreamPlatform): { platform: StreamPlatform; spy: Spy } {
-  const spy: Spy = { connects: [], handlers: [], views: [], inputs: [], closed: 0, clips: [], applied: [], failApply: false };
+  const spy: Spy = { connects: [], handlers: [], views: [], inputs: [], closed: 0, clips: [], images: [], files: [], receiving: [], applied: [], failApply: false };
   const platform: StreamPlatform = {
     ...inner,
     describeCredential: (c) => inner.describeCredential(c),
@@ -94,6 +102,11 @@ function spyStream(inner: StreamPlatform): { platform: StreamPlatform; spy: Spy 
       spy.handlers.push(handlers);
       const s = await inner.connect(opts, handlers);
       const setClipboard = s.setClipboard?.bind(s);
+      const sendClipboardImage = s.sendClipboardImage?.bind(s);
+      const sendClipboardFiles = s.sendClipboardFiles?.bind(s);
+      const clearClipboardFiles = s.clearClipboardFiles?.bind(s);
+      const receiveClipboardImages = s.receiveClipboardImages?.bind(s);
+      const stopClipboard = s.stopClipboard?.bind(s);
       const wrapped: StreamSession = {
         width: s.width,
         height: s.height,
@@ -107,6 +120,38 @@ function spyStream(inner: StreamPlatform): { platform: StreamPlatform; spy: Spy 
               setClipboard: (t: string) => {
                 spy.clips.push(t);
                 setClipboard(t);
+              },
+            }
+          : {}),
+        ...(sendClipboardImage
+          ? {
+              sendClipboardImage: (token: number) => {
+                spy.images.push(token);
+                return sendClipboardImage(token);
+              },
+            }
+          : {}),
+        ...(sendClipboardFiles && clearClipboardFiles
+          ? {
+              sendClipboardFiles: (token: number) => {
+                spy.files.push(token);
+                return sendClipboardFiles(token);
+              },
+              clearClipboardFiles: () => {
+                spy.files.push('clear');
+                clearClipboardFiles();
+              },
+            }
+          : {}),
+        ...(receiveClipboardImages && stopClipboard
+          ? {
+              receiveClipboardImages: (on: boolean) => {
+                spy.receiving.push(on);
+                receiveClipboardImages(on);
+              },
+              stopClipboard: () => {
+                spy.receiving.push('stop');
+                stopClipboard();
               },
             }
           : {}),
@@ -135,12 +180,15 @@ function setup(o: { stream?: StreamPlatform; windows?: boolean } = {}) {
   const secrets = memorySecrets();
   const rdp = createMockRdp();
   let rdpConnects = 0;
+  /** 每次连远程桌面时给后端的回调，用来假装对方断开 */
+  const rdpHandlers: RdpHandlers[] = [];
   const { platform, spy } = spyStream(o.stream ?? createMockStream({ stepMs: 0, connectMs: 0, display: { refreshRate: 120, width: 3024, height: 1964 } }));
   const backend = {
     secrets,
     rdp: {
       connect: (opts: Parameters<typeof rdp.connect>[0], h: Parameters<typeof rdp.connect>[1]) => {
         rdpConnects++;
+        rdpHandlers.push(h);
         return rdp.connect(opts, h);
       },
     },
@@ -165,7 +213,7 @@ function setup(o: { stream?: StreamPlatform; windows?: boolean } = {}) {
     });
   const info = (id: string): SessionInfo => manager.getSnapshot().tabs.find((t) => t.id === id)!.session!;
   const enrolled = (id: string) => secrets.map.set(secretKeys.stream(id), mockEnrolledCredential('admin'));
-  return { manager, secrets, spy, open, info, enrolled, rdpConnects: () => rdpConnects };
+  return { manager, secrets, spy, open, info, enrolled, rdpHandlers, rdpConnects: () => rdpConnects };
 }
 
 const flush = (ms: number) => vi.advanceTimersByTimeAsync(ms);
@@ -175,6 +223,11 @@ async function until(cond: () => boolean, max = 5000): Promise<void> {
     await flush(10);
   }
 }
+/** 读到的本机剪贴板：每次都是新复制的（凭据不同） */
+let clipSeq = 1000;
+const textClip = (text: string, token = ++clipSeq): LocalClip => ({ kind: 'text', token, text });
+const noneClip = (): LocalClip => ({ kind: 'none', token: ++clipSeq });
+const filesClip = (token: number): LocalClip => ({ kind: 'files', files: { token, count: 1, fromRemote: false } });
 const VIEW = { x: 0, y: 30, width: 1280, height: 720, visible: true };
 
 describe('高性能模式：有没有', () => {
@@ -375,6 +428,225 @@ describe('工具栏上切换', () => {
   });
 });
 
+describe('从连着的远程桌面切过去：交接会话', () => {
+  interface HandOverCall {
+    host: string;
+    ref: string;
+    credential: string;
+    signal: AbortSignal;
+    done(ok: boolean): void;
+    fail(e: Error): void;
+  }
+
+  /** 标准模式连着的标签；交接由测试决定什么时候、怎么结束 */
+  async function tab(o: { credential?: boolean; host?: string } = {}) {
+    const calls: HandOverCall[] = [];
+    const inner = createMockStream({ stepMs: 0, connectMs: 0 });
+    const s = setup({
+      stream: {
+        ...inner,
+        handOver: (host, via, credential, signal) =>
+          new Promise((done, fail) => calls.push({ host, ref: via.ref, credential, signal: signal!, done, fail })),
+      },
+    });
+    const srv = rdpServer('srv_a', o.host ?? 'hp-ready.lan');
+    hostsStore.set({ version: 1, folders: [], servers: [srv] });
+    if (o.credential !== false) s.enrolled(srv.id);
+    s.secrets.map.set(secretKeys.password(srv.id), 'pw');
+    const id = s.open(srv);
+    s.manager.rdp(id)!.start({ width: 1280, height: 720 });
+    await until(() => s.info(id).status === 'connected');
+    const seen: { status: string; error: string | null }[] = [];
+    s.manager.subscribe(() => {
+      const t = s.manager.getSnapshot().tabs.find((x) => x.id === id)?.session;
+      if (t) seen.push({ status: t.status, error: t.error });
+    });
+    // 第一次连要问证书，算两次
+    return { ...s, before: s.rdpConnects(), id, srv, calls, seen, ctl: s.manager.stream(id)!, rdpCtl: s.manager.rdp(id)! };
+  }
+
+  const taken = { kind: 'server', message: '该会话已在其他连接中登录' } as const;
+
+  it('接成了：交接期间远程桌面留着、界面是「正在连接」；对方断开远程桌面不当成出错，之后直接连高性能', async () => {
+    const t = await tab();
+    const ref = t.rdpCtl.sessionRef;
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    expect(t.calls[0]).toMatchObject({ host: 'hp-ready.lan', ref, credential: mockEnrolledCredential('admin') });
+    expect(t.ctl.state.get()).toMatchObject({ mode: 'performance', phase: 'connecting', waiting: null, notice: null, failure: null });
+    expect(t.ctl.holding).toBe(true);
+    expect(t.rdpCtl.connected).toBe(true);
+    expect(t.spy.connects).toHaveLength(0);
+    // 远程桌面先断，「完成」后到
+    t.rdpHandlers.at(-1)!.onExit(taken);
+    await flush(20_000);
+    expect(t.info(t.id)).toMatchObject({ status: 'connecting', error: null });
+    expect(t.rdpConnects()).toBe(t.before);
+    t.calls[0]!.done(true);
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.rdpCtl.standingBy).toBe(true);
+    expect(t.calls).toHaveLength(1);
+    expect(t.spy.connects).toHaveLength(1);
+    expect(t.rdpConnects()).toBe(t.before);
+    expect(t.seen.every((x) => x.error === null && (x.status === 'connecting' || x.status === 'connected'))).toBe(true);
+    expect(t.ctl.state.get().notice).toBeNull();
+  });
+
+  it('没接成（对方拒绝、后端报错）：断开远程桌面、照旧连高性能，不提示，只试一次', async () => {
+    for (const end of [(c: HandOverCall) => c.done(false), (c: HandOverCall) => c.fail(new Error('会话已移到其他窗口'))]) {
+      const t = await tab();
+      void t.ctl.switchTo('performance');
+      await until(() => t.calls.length === 1);
+      expect(t.rdpCtl.connected).toBe(true);
+      end(t.calls[0]!);
+      await until(() => t.ctl.state.get().phase === 'live');
+      expect(t.rdpCtl.connected).toBe(false);
+      expect(t.rdpCtl.standingBy).toBe(true);
+      expect(t.ctl.state.get()).toMatchObject({ notice: null, failure: null });
+      expect(t.calls).toHaveLength(1);
+      expect(t.seen.every((x) => x.error === null)).toBe(true);
+    }
+  });
+
+  it('交接期间网络断了：不倒计时重连远程桌面', async () => {
+    const t = await tab();
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    t.rdpHandlers.at(-1)!.onExit({ kind: 'network', message: '连接已被重置' });
+    await flush(20_000);
+    expect(t.info(t.id)).toMatchObject({ status: 'connecting', error: null });
+    expect(t.info(t.id).rdp!.reconnect).toBeNull();
+    expect(t.rdpConnects()).toBe(t.before);
+    t.calls[0]!.done(false);
+    await until(() => t.ctl.state.get().phase === 'live');
+  });
+
+  it('刚验证完 Windows 账户自动进入的也交接，用刚存下的凭据', async () => {
+    const t = await tab({ credential: false });
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    expect(t.calls[0]!.credential).toBe(t.secrets.map.get(secretKeys.stream(t.srv.id)));
+    t.calls[0]!.done(true);
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.ctl.enroll.state.get().kind).toBe('idle');
+  });
+
+  it('交接中切回标准：中止交接，重新连远程桌面；晚到的结果不算', async () => {
+    const t = await tab();
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    void t.ctl.switchTo('standard');
+    expect(t.calls[0]!.signal.aborted).toBe(true);
+    expect(t.ctl.state.get().mode).toBe('standard');
+    t.calls[0]!.done(true);
+    await until(() => t.info(t.id).status === 'connected');
+    expect(t.rdpCtl.connected).toBe(true);
+    expect(t.rdpConnects()).toBeGreaterThan(t.before);
+    await flush(5_000);
+    expect(t.spy.connects).toHaveLength(0);
+    expect(t.ctl.state.get().mode).toBe('standard');
+    // 「交接中」没有留下来：之后断网照常自动重连
+    t.rdpHandlers.at(-1)!.onExit({ kind: 'network', message: '连接已被重置' });
+    expect(t.info(t.id).rdp!.reconnect).not.toBeNull();
+    await until(() => t.info(t.id).status === 'connected');
+    // 再切过去是新的一次
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 2);
+    t.calls[1]!.done(true);
+    await until(() => t.ctl.state.get().phase === 'live');
+  });
+
+  it('交接中断开、关标签：中止交接，不再连高性能，远程桌面也断开', async () => {
+    const t = await tab();
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    t.manager.disconnect(t.id);
+    expect(t.calls[0]!.signal.aborted).toBe(true);
+    expect(t.rdpCtl.connected).toBe(false);
+    t.calls[0]!.done(true);
+    await flush(5_000);
+    expect(t.ctl.state.get().phase).toBe('ended');
+    expect(t.info(t.id).status).toBe('closed');
+    expect(t.spy.connects).toHaveLength(0);
+    // 重新连接：远程桌面已经没有连着，直接连
+    t.manager.reconnect(t.id);
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.calls).toHaveLength(1);
+
+    const c = await tab();
+    void c.ctl.switchTo('performance');
+    await until(() => c.calls.length === 1);
+    c.manager.closeTab(c.id);
+    expect(c.calls[0]!.signal.aborted).toBe(true);
+    expect(c.rdpCtl.connected).toBe(false);
+    c.calls[0]!.done(true);
+    await flush(5_000);
+    expect(c.spy.connects).toHaveLength(0);
+    expect(c.rdpConnects()).toBe(c.before);
+  });
+
+  it('交接中改画质、再单击一次「高性能」：不打断、不重来，改的设置连上时生效', async () => {
+    const t = await tab();
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    t.ctl.setBitrate('custom', 12);
+    t.ctl.retry();
+    expect(t.ctl.enter()).toBe(true);
+    await flush(1_000);
+    expect(t.calls).toHaveLength(1);
+    expect(t.calls[0]!.signal.aborted).toBe(false);
+    expect(t.spy.connects).toHaveLength(0);
+    t.calls[0]!.done(true);
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.spy.connects).toHaveLength(1);
+    expect(t.spy.connects[0]!.bitrateKbps).toBe(12_000);
+  });
+
+  it('连上高性能以后断线自动重连、手动重新连接：不再交接', async () => {
+    const t = await tab({ host: 'hp-relink.lan' });
+    void t.ctl.switchTo('performance');
+    await until(() => t.calls.length === 1);
+    t.calls[0]!.done(true);
+    await until(() => t.ctl.state.get().phase === 'recovering', 8000);
+    await until(() => t.ctl.state.get().phase === 'live', 8000);
+    t.manager.disconnect(t.id);
+    t.manager.reconnect(t.id);
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it('平台不会交接、远程桌面没连着、默认启用直接进入：不尝试', async () => {
+    const { handOver: _none, ...without } = createMockStream({ stepMs: 0, connectMs: 0 });
+    const s = setup({ stream: without as StreamPlatform });
+    const srv = rdpServer('srv_a', 'hp-ready.lan');
+    hostsStore.set({ version: 1, folders: [], servers: [srv] });
+    s.enrolled(srv.id);
+    const id = s.open(srv);
+    s.manager.rdp(id)!.start({ width: 1280, height: 720 });
+    await until(() => s.info(id).status === 'connected');
+    void s.manager.stream(id)!.switchTo('performance');
+    await until(() => s.manager.stream(id)!.state.get().phase === 'live');
+    expect(s.manager.rdp(id)!.standingBy).toBe(true);
+
+    // 远程桌面断开着
+    const t = await tab();
+    t.manager.disconnect(t.id);
+    void t.ctl.switchTo('performance');
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.calls).toHaveLength(0);
+
+    // 默认启用
+    const calls: string[] = [];
+    const a = setup({ stream: { ...createMockStream({ stepMs: 0, connectMs: 0 }), handOver: async (host) => (calls.push(host), true) } });
+    const auto = rdpServer('srv_b', 'hp-ready.lan', { auto: true });
+    hostsStore.set({ version: 1, folders: [], servers: [auto] });
+    a.enrolled(auto.id);
+    const autoId = a.open(auto);
+    await until(() => a.manager.stream(autoId)!.state.get().phase === 'live');
+    expect(calls).toEqual([]);
+  });
+});
+
 describe('使用中', () => {
   async function live(host: string, o: { clipboard?: boolean } = {}) {
     const s = setup();
@@ -554,7 +826,175 @@ describe('使用中', () => {
     expect(t.spy.clips).toEqual(['本机新复制的']);
   });
 
-  it('关掉「与本机共享文字」时两个方向都不同步', async () => {
+  it('连接时本机剪贴板是空的：空也算基准，之后复制的第一段文字照常发', async () => {
+    const t = await live('hp-ready.lan');
+    expect(t.ctl.localClip(noneClip())).toBeNull();
+    expect(t.ctl.localClip(textClip('第一次复制的'))).toBeNull();
+    expect(t.spy.clips).toEqual(['第一次复制的']);
+    // 本机清空后又复制同样的文字：远程剪贴板里还是它，不用再发
+    t.ctl.localClip(noneClip());
+    t.ctl.localClip(textClip('第一次复制的'));
+    expect(t.spy.clips).toEqual(['第一次复制的']);
+  });
+
+  it('图片剪贴板：连接时的图片不发；本机新复制的发一次；远程来的不发回去；过大的提示一次', async () => {
+    const t = await live('hp-ready.lan');
+    const image = (token: number, o: { fromRemote?: boolean; status?: 'ready' | 'tooLarge' | 'unreadable' } = {}) =>
+      ({ kind: 'image', image: { token, width: 4, height: 3, fromRemote: o.fromRemote ?? false, status: o.status ?? 'ready' } }) as const;
+    expect(t.ctl.localClip(image(1))).toBeNull();
+    expect(t.spy.images).toEqual([]);
+    expect(t.ctl.localClip(image(2))).toBeNull();
+    expect(t.ctl.localClip(image(2))).toBeNull();
+    expect(t.spy.images).toEqual([2]);
+    expect(t.ctl.localClip(image(3, { fromRemote: true }))).toBeNull();
+    expect(t.spy.images).toEqual([2]);
+    expect(t.ctl.localClip(image(4, { status: 'tooLarge' }))).toBe('imageTooLarge');
+    expect(t.ctl.localClip(image(4, { status: 'tooLarge' }))).toBeNull();
+    expect(t.spy.images).toEqual([2]);
+    // 读不到时什么都不做
+    expect(t.ctl.localClip(null)).toBeNull();
+  });
+
+  it('图片和文字交替：换成图片后再复制原来的文字照推；远程的图片写进本机后，复制远程以前的文字也推', async () => {
+    const t = await live('hp-ready.lan');
+    const written: string[] = [];
+    t.ctl.setClipboardWriter(async (text) => void written.push(text));
+    t.ctl.localClip(textClip('基准'));
+    t.ctl.localClip(textClip('A'));
+    expect(t.spy.clips).toEqual(['A']);
+    t.ctl.localClip({ kind: 'image', image: { token: 9, width: 1, height: 1, fromRemote: false, status: 'ready' } });
+    expect(t.spy.images).toEqual([9]);
+    await Promise.resolve();
+    t.ctl.localClip(textClip('A'));
+    expect(t.spy.clips).toEqual(['A', 'A']);
+    // 远程复制了文字，接着又复制了图片（后端写进本机）
+    t.spy.handlers[0]!.onClipboard?.('远程的');
+    t.spy.handlers[0]!.onClipboardImage?.({ width: 640, height: 480 });
+    t.ctl.localClip({ kind: 'image', image: { token: 10, width: 640, height: 480, fromRemote: true, status: 'ready' } });
+    expect(t.spy.images).toEqual([9]);
+    t.ctl.localClip(textClip('远程的'));
+    expect(t.spy.clips).toEqual(['A', 'A', '远程的']);
+  });
+
+  it('文件剪贴板：在画面上操作时公告；换成文字、图片、清空时先撤销；之后的文字照推', async () => {
+    const t = await live('hp-ready.lan');
+    await until(() => t.ctl.acceptsFiles);
+    const files = (token: number) => ({ kind: 'files', files: { token, count: 1, fromRemote: false } }) as const;
+    t.ctl.localClip(textClip('A'), 'mount');
+    t.ctl.localClip(files(1), 'poll');
+    expect(t.spy.files).toEqual([]);
+    t.ctl.localClip(files(1), 'input');
+    t.ctl.localClip(files(1), 'input');
+    expect(t.spy.files).toEqual([1]);
+    await Promise.resolve();
+    // 远程剪贴板现在是文件：再复制和以前一样的文字也要推
+    t.ctl.localClip(textClip('A'), 'poll');
+    expect(t.spy.files).toEqual([1, 'clear']);
+    expect(t.spy.clips).toEqual(['A']);
+    t.ctl.localClip(files(2), 'window');
+    t.ctl.localClip({ kind: 'image', image: { token: 3, width: 1, height: 1, fromRemote: false, status: 'tooLarge' } }, 'poll');
+    t.ctl.localClip(files(4), 'focus');
+    t.ctl.localClip(noneClip(), 'poll');
+    expect(t.spy.files).toEqual([1, 'clear', 2, 'clear', 4, 'clear']);
+    expect(t.spy.images).toEqual([]);
+  });
+
+  it('旧版组件不能粘贴文件：不认文件，照旧同步文件名文字、图标图片；不公告也不撤销', async () => {
+    const t = await live('hp-ready-nofiles.lan');
+    await flush(100);
+    expect(t.ctl.acceptsFiles).toBe(false);
+    t.ctl.localClip(textClip('A'), 'mount');
+    t.ctl.localClip(textClip('报告.docx'), 'input');
+    t.ctl.localClip({ kind: 'image', image: { token: 3, width: 1, height: 1, fromRemote: false, status: 'ready' } }, 'input');
+    t.ctl.localClip(textClip('B'), 'input');
+    expect(t.spy.clips).toEqual(['报告.docx', 'B']);
+    expect(t.spy.images).toEqual([3]);
+    // 读到一半能力没了的结果不算数
+    expect(t.ctl.localClip(filesClip(9), 'input')).toBeNull();
+    expect(t.spy.files).toEqual([]);
+  });
+
+  it('晚一点才知道能粘贴文件：之前复制的重新按文件公告，连接时就有的不公告；重新连接后要重新确认', async () => {
+    const t = await live('hp-relink.lan');
+    const h = t.spy.handlers[0]!;
+    h.onClipboardFiles?.(false);
+    expect(t.ctl.acceptsFiles).toBe(false);
+    // 连接时就有的文件（1）、连上以后复制的文件（2）都读成了文件名文字
+    t.ctl.localClip(textClip('旧.txt', 1), 'mount');
+    t.ctl.localClip(textClip('新.txt', 2), 'input');
+    expect(t.spy.clips).toEqual(['新.txt']);
+    h.onClipboardFiles?.(true);
+    expect(t.ctl.acceptsFiles).toBe(true);
+    t.ctl.localClip(filesClip(1), 'input');
+    expect(t.spy.files).toEqual([]);
+    t.ctl.localClip(filesClip(2), 'input');
+    expect(t.spy.files).toEqual([2]);
+
+    // 断线：马上不认；重新连上、还没确认时也不认，同一份文件读成的文字不会发过去盖掉远程的剪贴板
+    await until(() => t.ctl.state.get().phase === 'recovering');
+    expect(t.ctl.acceptsFiles).toBe(false);
+    await until(() => t.spy.connects.length === 2 && t.ctl.state.get().phase === 'live');
+    const again = t.spy.handlers[1]!;
+    again.onClipboardFiles?.(false);
+    t.ctl.localClip(textClip('新.txt', 2), 'input');
+    expect(t.spy.clips).toEqual(['新.txt']);
+    // 上一次连接晚到的消息不算
+    h.onClipboardFiles?.(true);
+    expect(t.ctl.acceptsFiles).toBe(false);
+    again.onClipboardFiles?.(true);
+    expect(t.ctl.acceptsFiles).toBe(true);
+    // 同一批不重新公告，再复制的公告
+    t.ctl.localClip(filesClip(2), 'input');
+    t.ctl.localClip(filesClip(3), 'input');
+    expect(t.spy.files).toEqual([2, 3]);
+  });
+
+  it('文件传不了时经视图提示一次；视图没挂着、关掉共享时不提示', async () => {
+    const t = await live('hp-ready.lan');
+    await until(() => t.ctl.acceptsFiles);
+    const tips: string[] = [];
+    t.ctl.setTip((text) => tips.push(text));
+    t.ctl.localClip(noneClip(), 'mount');
+    t.ctl.localClip({ kind: 'files', files: { token: 1, count: 3, fromRemote: false } }, 'input');
+    // 假后端：远程按 Ctrl+Shift+V 假装粘贴失败
+    const key = (code: string, down: boolean) => ({ t: 'key' as const, code, down });
+    t.ctl.input([key('ControlLeft', true), key('ShiftLeft', true), key('KeyV', true), key('KeyV', false), key('KeyV', true)]);
+    expect(tips).toEqual(['「会议纪要.docx」复制到远程计算机失败：文件在复制后已修改，请重新复制']);
+    t.ctl.localClip({ kind: 'files', files: { token: 2, count: 3, fromRemote: false } }, 'input');
+    t.ctl.setTip(null);
+    t.ctl.input([key('KeyV', true)]);
+    expect(tips).toHaveLength(1);
+
+    const off = await live('hp-ready.lan', { clipboard: false });
+    off.ctl.localClip(noneClip(), 'mount');
+    expect(off.ctl.localClip({ kind: 'files', files: { token: 1, count: 1, fromRemote: false } }, 'input')).toBeNull();
+    expect(off.spy.files).toEqual([]);
+  });
+
+  it('假后端：远程按 Ctrl+Shift+C 报图片已写进本机，Ctrl+C 仍是文字', async () => {
+    const t = await live('hp-ready.lan');
+    // 视图挂着（标签显示着）才收图片
+    t.ctl.setClipboardWriter(async () => {});
+    const h = t.spy.handlers[0]!;
+    const images: { width: number; height: number }[] = [];
+    const texts: string[] = [];
+    const onImage = h.onClipboardImage!.bind(h);
+    const onText = h.onClipboard!.bind(h);
+    h.onClipboardImage = (size) => {
+      images.push(size);
+      onImage(size);
+    };
+    h.onClipboard = (text) => {
+      texts.push(text);
+      onText(text);
+    };
+    const key = (code: string, down: boolean) => ({ t: 'key' as const, code, down });
+    t.ctl.input([key('ControlLeft', true), key('ShiftLeft', true), key('KeyC', true), key('KeyC', false), key('ShiftLeft', false), key('KeyC', true)]);
+    expect(images).toEqual([{ width: 640, height: 480 }]);
+    expect(texts).toEqual(['远程复制的文字 1']);
+  });
+
+  it('关掉「与本机共享剪贴板」时两个方向都不同步', async () => {
     const t = await live('hp-ready.lan', { clipboard: false });
     const written: string[] = [];
     t.ctl.setClipboardWriter(async (text) => void written.push(text));
@@ -564,6 +1004,108 @@ describe('使用中', () => {
     t.spy.handlers[0]!.onClipboard?.('远程');
     expect(t.spy.clips).toEqual([]);
     expect(written).toEqual([]);
+    // 图片也不发，也不提示过大
+    expect(t.ctl.localClip({ kind: 'image', image: { token: 1, width: 1, height: 1, fromRemote: false, status: 'ready' } })).toBeNull();
+    expect(t.ctl.localClip({ kind: 'image', image: { token: 2, width: 1, height: 1, fromRemote: false, status: 'tooLarge' } })).toBeNull();
+    expect(t.spy.images).toEqual([]);
+  });
+
+  /** 在连接设置里改 */
+  const save = (patch: Partial<NonNullable<ServerRecord['rdp']>>) =>
+    hostsStore.set((d) => ({ ...d, servers: d.servers.map((s) => ({ ...s, rdp: { ...s.rdp!, ...patch } })) }));
+  const command = { code: 'MetaLeft', type: 'keydown', repeat: false, key: 'Meta', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false } as const;
+
+  it('重新连接、自动重连都按现在保存的设置：剪贴板、声音、⌘ 当作 Ctrl', async () => {
+    const t = await live('hp-relink.lan');
+    expect(t.spy.connects[0]).toMatchObject({ clipboard: true, audio: true });
+    save({ clipboard: false, audio: 'off', cmdAsCtrl: false });
+    // 断线后自动重连
+    await until(() => t.ctl.state.get().phase === 'recovering');
+    await until(() => t.ctl.state.get().phase === 'live', 8000);
+    expect(t.spy.connects[1]).toMatchObject({ clipboard: false, audio: false });
+    t.ctl.key(command);
+    expect(t.spy.inputs.at(-1)).toEqual([{ t: 'key', code: 'MetaLeft', down: true }]);
+
+    save({ clipboard: true, audio: 'local', cmdAsCtrl: true });
+    t.manager.reconnect(t.id);
+    await until(() => t.spy.connects.length === 3 && t.ctl.state.get().phase === 'live');
+    expect(t.spy.connects[2]).toMatchObject({ clipboard: true, audio: true });
+    expect(t.ctl.clipboardShared).toBe(true);
+    t.ctl.key(command);
+    expect(t.spy.inputs.at(-1)).toEqual([{ t: 'key', code: 'ControlLeft', down: true }]);
+  });
+
+  it('连着时关掉共享马上生效：两个方向都停，后端撤销公告；再打开等下一次连接，关着时复制的不发', async () => {
+    const t = await live('hp-ready.lan');
+    await until(() => t.ctl.acceptsFiles);
+    const written: string[] = [];
+    const tips: string[] = [];
+    t.ctl.setClipboardWriter(async (text) => void written.push(text));
+    t.ctl.setTip((text) => tips.push(text));
+    t.ctl.localClip(noneClip(), 'mount');
+    t.ctl.localClip(filesClip(1), 'input');
+    expect(t.spy.files).toEqual([1]);
+    // 改别的设置不影响
+    save({ audio: 'off' });
+    expect(t.ctl.state.get().clipboardShared).toBe(true);
+
+    save({ clipboard: false });
+    expect(t.ctl.state.get().clipboardShared).toBe(false);
+    expect(t.spy.receiving).toEqual([false, true, 'stop']);
+    const silent = () => {
+      t.ctl.localClip(textClip('密码'), 'input');
+      t.ctl.localClip(filesClip(2), 'input');
+      t.ctl.localClip({ kind: 'image', image: { token: 3, width: 1, height: 1, fromRemote: false, status: 'ready' } }, 'input');
+      t.ctl.localClipboard('密码');
+      t.spy.handlers[0]!.onClipboard?.('远程');
+      t.spy.handlers[0]!.onClipboardFileError?.({ name: 'a', reason: 'expired' });
+      expect([t.spy.clips, t.spy.images, t.spy.files, written, tips]).toEqual([[], [], [1], [], []]);
+    };
+    silent();
+    // 再打开：这一次连接仍然不共享
+    save({ clipboard: true });
+    expect(t.ctl.clipboardShared).toBe(false);
+    silent();
+
+    t.manager.reconnect(t.id);
+    await until(() => t.spy.connects.length === 2 && t.ctl.state.get().phase === 'live');
+    expect(t.ctl.clipboardShared).toBe(true);
+    // 关着的时候复制的是基准，不发；之后复制的照常
+    t.ctl.localClip(textClip('密码'), 'mount');
+    expect(t.spy.clips).toEqual([]);
+    t.ctl.localClip(textClip('新的'), 'input');
+    expect(t.spy.clips).toEqual(['新的']);
+  });
+
+  it('连接途中关掉共享：连上就停', async () => {
+    const t = await live('hp-ready.lan');
+    const backend = (t.manager as unknown as { backend: { stream: StreamPlatform } }).backend.stream;
+    const connect = backend.connect.bind(backend);
+    backend.connect = async (o, h) => {
+      const s = await connect(o, h);
+      // 后端连好了、界面还没拿到会话时关掉
+      save({ clipboard: false });
+      expect(t.ctl.state.get().phase).toBe('connecting');
+      return s;
+    };
+    t.manager.reconnect(t.id);
+    await until(() => t.spy.connects.length === 2);
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.spy.connects[1]).toMatchObject({ clipboard: true });
+    expect(t.spy.receiving.at(-1)).toBe('stop');
+    expect(t.ctl.clipboardShared).toBe(false);
+  });
+
+  it('远程复制的图片：视图挂着才收，切走不收，重新连接后重新说', async () => {
+    const t = await live('hp-ready.lan');
+    expect(t.spy.receiving).toEqual([false]);
+    t.ctl.setClipboardWriter(async () => {});
+    t.ctl.setClipboardWriter(null);
+    expect(t.spy.receiving).toEqual([false, true, false]);
+    t.ctl.setClipboardWriter(async () => {});
+    t.ctl.retry();
+    await until(() => t.ctl.state.get().phase === 'live');
+    expect(t.spy.receiving).toEqual([false, true, false, true, true]);
   });
 
   it('关标签：断开会话', async () => {

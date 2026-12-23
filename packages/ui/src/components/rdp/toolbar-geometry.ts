@@ -59,6 +59,16 @@ export class ToolbarReveal {
     if (this.shownNow) this.timer = setTimeout(() => this.set(false), HIDE_DELAY_MS);
   }
 
+  /**
+   * 指针确实在工具栏和横条之外（组件在整个页面上盯着指针的位置，见 RdpToolbar）：已经滑出、又没在等着收回时，
+   * 开始 1 秒的收回计时。补「离开」事件没来的情况：在工具栏里展开系统的下拉列表、打开菜单再关掉之后，
+   * 指针已经在别处，页面却收不到离开，工具栏就一直留着（2026-12-20 所有者报）。指针在外面每动一下都会调，
+   * 所以已经在计时的不重新计
+   */
+  away(): void {
+    if (this.shownNow && this.timer === null) this.timer = setTimeout(() => this.set(false), HIDE_DELAY_MS);
+  }
+
   /** 单击横条 */
   showNow(): void {
     this.clear();
