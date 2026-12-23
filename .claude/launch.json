@@ -18,6 +18,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["--prefix", "services/sync", "run", "dev"],
       "port": 8790
+    },
+    {
+      "name": "sync-worker",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "services/sync", "run", "dev:worker"],
+      "port": 8791
     }
   ]
 }

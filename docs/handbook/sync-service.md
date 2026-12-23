@@ -171,7 +171,9 @@ docker run -d --name evershell-sync -p 127.0.0.1:8790:8790 -v evershell-sync:/da
 
 Cloudflare 免费版（2026-10-28 的数字，部署前去 [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)、[D1 价格](https://developers.cloudflare.com/d1/platform/pricing/)、[D1 限制](https://developers.cloudflare.com/d1/platform/limits/) 再查一遍）：Workers 每天大约 10 万次请求（UTC 0 点，即北京时间 8 点清零）、每个请求 10 ms CPU；D1 单个数据库最大 500 MB、整个账号合计 5 GB（2026-11-23 核对），每天读 500 万行、写 10 万行；每个请求最多 50 次查询，单次查询结果最多 50 MB，单条 SQL 最长 100 KB（网页备份每行一条 `INSERT`，单行最多 64 KB 数据，不会超）。
 
-EverShell 的用量：每台设备每 30 秒拉一次，一天约 2880 次请求；本机有改动时多推几次。拉取走索引，没变化时读 0 行；写入只有改动和每 5 分钟一次的“最后在线”。所有者自己三五台设备，一天一万多次请求，离额度很远。
+EverShell 的用量：每台设备每 30 秒拉一次，一天约 2880 次请求；本机有改动时多推几次。没变化时一轮读 6 行左右（认令牌 2 行、拉取 3 行、取序号 1 行），一台设备一天不到 2 万行；从头拉全部记录，每条约读 5 行（462 条读 2311 行）。这几个数是 2026-12-23 在线上库量的。写入只有改动和每 5 分钟一次的“最后在线”。所有者自己三五台设备，一天一万多次请求，离额度很远。
+
+**量一条查询实际读了多少行**：`npx wrangler d1 execute evershell-sync --remote --json --command "…"`，结果里的 `meta.rows_read` 就是；它跑在线上的库上，只用来跑只读的查询。哪条查询读得最多：`npx wrangler d1 insights evershell-sync --timePeriod 1d --sort-type sum --sort-by reads`，这个统计有延迟（2026-12-23 时十分钟前跑的查询还没记入），次数只能当参考。读取量突然变大先查这两处，例子见 [pitfalls.md](pitfalls.md#d1-的读取额度按扫过的行算连接顺序选反一条查询就用掉大半2026-12-23)。
 
 超额时当天剩下的请求都报错，客户端显示「离线」，本机数据不受影响，北京时间 8 点后自动恢复。开放给别人用以后再算账，那时考虑换成 Durable Objects 的 WebSocket 通知（[data.md](data.md#同步多久一次)），或者用付费版。
 

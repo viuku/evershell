@@ -126,13 +126,17 @@ const HISTORY_OLD = `FROM records WHERE account_id = ?1 AND collection = 'histor
 
 // 先按条数取一页，再按累计大小截断；只对 (seq, size) 开窗口，不把整页的数据都缓存一遍。
 // 前两行总是带上：第一行保证一条很大的记录也能取到，第二行用来判断后面还有没有。
-const PULL = `WITH page AS (
+// 必须写 CROSS JOIN：SQLite 用它固定连接顺序（先 cut 后 records）。写成普通 JOIN 时 SQLite 选的顺序
+// 是反过来的，先按序号遍历账号的全部记录、每条再把 cut 对一遍，读的行数是「记录数 × 这一页的条数」，
+// 没有新内容时也要读「记录数 × 3」行，一台设备每 30 秒拉一次就能用掉 D1 免费版每天读取额度的大半
+// （2026-12-23 线上实测，测试里核对查询计划）。代价是结果要另排一次序，排的是截断以后的这一页，在数据库里做。
+export const PULL = `WITH page AS (
     SELECT seq, size FROM records WHERE account_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3),
   cut AS (
     SELECT seq, size, SUM(size) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS total,
       ROW_NUMBER() OVER (ORDER BY seq) AS rn FROM page)
   SELECT r.collection, r.id, r.hlc, r.deleted, r.data, r.seq, cut.total
-  FROM cut JOIN records AS r ON r.account_id = ?1 AND r.seq = cut.seq
+  FROM cut CROSS JOIN records AS r ON r.account_id = ?1 AND r.seq = cut.seq
   WHERE cut.rn <= 2 OR cut.total - cut.size < ?4
   ORDER BY r.seq`;
 
