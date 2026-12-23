@@ -43,6 +43,7 @@ EverShell 以 GPL-3.0-or-later 发布（[LICENSE](../../LICENSE)，2026-10-17 �
 | 来源 | 协议 | 版权人 | 用在哪 | 日期 |
 |---|---|---|---|---|
 | IronRDP（`ironrdp-viewer/src/keymap.rs`、网页端 `scancodes.ts` 的按键对应关系；对应发布版 ironrdp-input 0.9.0 的提交 `0bd400f9`） | MIT（MIT OR Apache-2.0 任选） | Devolutions Inc. | `crates/rdp-core/src/keymap.rs` | 2026-12-10 |
+| airhand（`client/src-tauri/src/winsvc/clip.rs`，提交 `204c9062`，v0.5.1；改写的差异见 [vendor/README.md](../../vendor/README.md#借来改写的文件)） | MIT | sqlpxc | `apps/host/src/clippipe/`（Windows 被控端：剪贴板里的文件经图标程序读写） | 2026-12-20 |
 
 **meatshell**（[参考项目](process.md#参考项目)）：`Cargo.toml` 和说明里写的是 MIT OR Apache-2.0，版权人写的是「meatshell contributors」，仓库里没有单独的协议文件（2026-11-30 查）。每次借之前再看一眼协议改了没有。
 

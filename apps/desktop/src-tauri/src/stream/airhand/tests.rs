@@ -53,6 +53,10 @@ struct FakeLink {
     log: Mutex<Vec<String>>,
     inputs: Mutex<Vec<Input>>,
     clipboard: Mutex<Vec<String>>,
+    images: Mutex<Vec<Bytes>>,
+    files: Mutex<Vec<Vec<PathBuf>>>,
+    /// 公告文件时一直不兑现（很慢的磁盘）
+    slow_files: AtomicBool,
     settings: Mutex<Vec<Options>>,
 }
 
@@ -78,6 +82,30 @@ impl Link for FakeLink {
     fn clipboard(&self, text: String) {
         lock(&self.clipboard).push(text);
     }
+    fn clipboard_image(&self, png: Bytes) -> bool {
+        if png.is_empty() {
+            return false;
+        }
+        lock(&self.images).push(png);
+        true
+    }
+    fn clipboard_files(&self, paths: Vec<PathBuf>) -> BoxFut<'static, usize> {
+        if self.slow_files.load(Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        let n = paths.len();
+        lock(&self.files).push(paths);
+        Box::pin(std::future::ready(n))
+    }
+    fn clear_clipboard_files(&self) {
+        lock(&self.log).push("clear files".into());
+    }
+    fn clipboard_images(&self, on: bool) {
+        lock(&self.log).push(format!("images {on}"));
+    }
+    fn stop_clipboard(&self) {
+        lock(&self.log).push("stop clipboard".into());
+    }
     fn settings(&self, options: &Options) {
         lock(&self.settings).push(options.clone());
     }
@@ -86,9 +114,25 @@ impl Link for FakeLink {
     }
 }
 
+/// 假的「写进本机剪贴板」：记下写了什么，按 `fail` 报成功或失败，马上调 done
+#[derive(Default)]
+struct FakeImages {
+    written: Mutex<Vec<(u32, u32, usize)>>,
+    fail: AtomicBool,
+}
+
+impl ImageSink for FakeImages {
+    fn write(&self, image: RemoteImage, done: Box<dyn FnOnce(bool) + Send>) {
+        lock(&self.written).push((image.width, image.height, image.png().len()));
+        drop(image);
+        done(!self.fail.load(Ordering::SeqCst));
+    }
+}
+
 struct Rig {
     screen: Arc<FakeScreen>,
     link: Arc<FakeLink>,
+    images: Arc<FakeImages>,
     core: Arc<Core>,
     shared: Arc<Shared>,
     events: Arc<Mutex<Vec<Event>>>,
@@ -102,8 +146,9 @@ fn rig() -> Rig {
     let sink = events.clone();
     let core = Core::new(screen.clone(), Box::new(move |e| lock(&sink).push(e)));
     let shared = Arc::new(Shared::default());
-    let pump = Pump::new(core.clone(), link.clone(), shared.clone(), 60);
-    Rig { screen, link, core, shared, events, pump }
+    let images = Arc::new(FakeImages::default());
+    let pump = Pump::new(core.clone(), link.clone(), shared.clone(), images.clone(), 60);
+    Rig { screen, link, images, core, shared, events, pump }
 }
 
 impl Rig {
@@ -182,6 +227,9 @@ fn quality_settings_map_to_airhand() {
     assert_eq!((o.fps, o.bitrate_kbps, o.max_short, kbps), (60, DEFAULT_BITRATE_KBPS, 0, DEFAULT_BITRATE_KBPS));
     assert!(o.adaptive && !o.draw_cursor && o.audio);
     assert_eq!(o.codec, CodecPreference::H264);
+    // 剪贴板同步跟「与本机共享剪贴板」走
+    assert!(!o.clipboard);
+    assert!(options(&conn_opts(json!({"clipboard": true}))).0.clipboard);
     // 帧率超过 120 按 120；码率照给的值，限在 0.1～100 Mbps
     let (o, kbps) = options(&conn_opts(json!({"fps": 240, "bitrateKbps": 150_000, "audio": false})));
     assert_eq!((o.fps, o.bitrate_kbps, kbps, o.audio), (120, 100_000, 100_000, false));
@@ -418,6 +466,85 @@ fn clipboard_only_when_shared() {
     assert_eq!(r.events(), vec![Event::Clipboard("二".into())]);
 }
 
+/// 远程来的图片：没开共享时丢掉；开了交给写剪贴板的，写成了才告诉界面
+#[test]
+fn remote_image_written_only_when_shared() {
+    let mut r = rig();
+    let img = || RemoteImage::detached(3, 2, Bytes::from_static(b"png"));
+    r.pump.handle(AirEvent::ClipboardImage(img()));
+    assert!(lock(&r.images.written).is_empty());
+    r.shared.clipboard.store(true, Ordering::SeqCst);
+    r.pump.handle(AirEvent::ClipboardImage(img()));
+    assert_eq!(*lock(&r.images.written), vec![(3, 2, 3)]);
+    assert_eq!(r.events(), vec![Event::ClipboardImage { width: 3, height: 2 }]);
+    // 写失败：不告诉界面
+    r.images.fail.store(true, Ordering::SeqCst);
+    r.pump.handle(AirEvent::ClipboardImage(img()));
+    assert_eq!(lock(&r.images.written).len(), 2);
+    assert_eq!(r.events().len(), 1);
+}
+
+/// 文件：没开共享时不公告；一项都没有时报错；磁盘很慢时不一直挡着后面的按键；断开以后什么都不做
+#[tokio::test(start_paused = true)]
+async fn files_are_offered_only_when_shared() {
+    let r = rig();
+    let (s, _done) = session(&r, false);
+    let paths = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
+    assert!(s.set_clipboard_files(paths.clone()).await.is_err());
+    assert!(lock(&r.link.files).is_empty());
+    r.shared.clipboard.store(true, Ordering::SeqCst);
+    s.set_clipboard_files(paths.clone()).await.unwrap();
+    assert_eq!(*lock(&r.link.files), vec![paths.clone()]);
+    assert!(s.set_clipboard_files(Vec::new()).await.is_err());
+    s.clear_clipboard_files();
+    assert_eq!(r.link.log(), vec!["clear files"]);
+    r.link.slow_files.store(true, Ordering::SeqCst);
+    let begin = tokio::time::Instant::now();
+    s.set_clipboard_files(paths.clone()).await.unwrap();
+    assert_eq!(begin.elapsed(), FILES_OFFER_WAIT);
+    r.link.slow_files.store(false, Ordering::SeqCst);
+    s.abandon(false);
+    lock(&r.link.files).clear();
+    s.set_clipboard_files(paths).await.unwrap();
+    s.clear_clipboard_files();
+    assert!(lock(&r.link.files).is_empty());
+    assert_eq!(r.link.log(), vec!["clear files", "disconnect"]);
+}
+
+/// 关掉「与本机共享剪贴板」：连接那一头停掉一次；之后本机的不发、远程的不收，文件出错也不提示
+#[tokio::test]
+async fn stopping_the_clipboard_takes_effect_at_once() {
+    let mut r = rig();
+    r.shared.clipboard.store(true, Ordering::SeqCst);
+    let (s, _done) = session(&r, false);
+    s.receive_clipboard_images(true);
+    s.receive_clipboard_images(false);
+    s.stop_clipboard();
+    s.stop_clipboard();
+    assert_eq!(r.link.log(), vec!["images true", "images false", "stop clipboard"]);
+    assert!(s.set_clipboard("a".into()).is_err());
+    assert!(s.set_clipboard_image(Bytes::from_static(b"png"), 1, 1).is_err());
+    assert!(s.set_clipboard_files(vec![PathBuf::from("/tmp/a")]).await.is_err());
+    assert!(lock(&r.link.clipboard).is_empty() && lock(&r.link.images).is_empty() && lock(&r.link.files).is_empty());
+    r.pump.handle(AirEvent::Clipboard("一".into()));
+    r.pump.handle(AirEvent::ClipboardImage(RemoteImage::detached(3, 2, Bytes::from_static(b"png"))));
+    r.pump.handle(AirEvent::ClipboardFileError { name: "a.txt".into(), reason: FileFailure::Expired });
+    assert!(lock(&r.images.written).is_empty());
+    assert!(r.events().is_empty());
+}
+
+/// 文件传不了：交给界面提示，只在开了共享时
+#[test]
+fn file_errors_reach_the_ui() {
+    let mut r = rig();
+    let failed = || AirEvent::ClipboardFileError { name: "a.txt".into(), reason: FileFailure::Denied };
+    r.pump.handle(failed());
+    assert!(r.events().is_empty());
+    r.shared.clipboard.store(true, Ordering::SeqCst);
+    r.pump.handle(failed());
+    assert_eq!(r.events(), vec![Event::ClipboardFileError { name: "a.txt".into(), reason: FileErrorReason::Denied }]);
+}
+
 #[tokio::test]
 async fn closing_before_first_frame_fails_the_connect() {
     let mut r = rig();
@@ -472,10 +599,15 @@ async fn session_sends_input_text_and_clipboard() {
     s.type_text("ok").unwrap();
     assert_eq!(r.link.inputs().last(), Some(&Input::Text { text: "ok".into() }));
     // 没开共享文字时不发
+    assert!(s.set_clipboard_image(Bytes::from_static(b"png"), 1, 1).is_err());
     assert!(s.set_clipboard("a".into()).is_err());
     r.shared.clipboard.store(true, Ordering::SeqCst);
     s.set_clipboard("a\nb".into()).unwrap();
     assert_eq!(*lock(&r.link.clipboard), vec!["a\r\nb".to_string()]);
+    // 图片：交给连接；连接不收（超限）时报错
+    s.set_clipboard_image(Bytes::from_static(b"png"), 1, 1).unwrap();
+    assert_eq!(*lock(&r.link.images), vec![Bytes::from_static(b"png")]);
+    assert!(s.set_clipboard_image(Bytes::new(), 1, 1).is_err());
     // 统计：收到的字节、上屏帧数
     let st = s.stats();
     assert_eq!((st.frames, st.latency_ms), (1, None));
@@ -503,7 +635,7 @@ async fn session_sends_input_text_and_clipboard() {
 async fn close_locks_then_disconnects_once() {
     let r = rig();
     let (s, done) = session(&r, true);
-    let closing = s.close();
+    let closing = s.close(false);
     // 收事件的任务在断开后结束
     let _ = done.send(true);
     closing.await;
@@ -511,12 +643,32 @@ async fn close_locks_then_disconnects_once() {
     assert_eq!(r.link.log(), vec!["disconnect"]);
     assert!(r.screen.stopped.load(Ordering::SeqCst) >= 1);
     // 再关一次、关了以后的输入：都不做
-    s.close().await;
-    s.abandon();
+    s.close(false).await;
+    s.abandon(false);
     s.input(vec![json!({"t":"releaseAll"})]);
     assert_eq!(r.link.log(), vec!["disconnect"]);
     assert_eq!(r.link.inputs().len(), lock_keys().len());
     assert!(s.type_text("x").is_err());
+}
+
+/// 被控端已经答应自己锁屏：断开、应用退出都不再发 Win+L；设的是不锁时，不管被控端接没接手都不发
+#[tokio::test]
+async fn no_lock_keys_when_the_host_takes_over() {
+    for (lock, host_locked, keys) in [(true, true, false), (true, false, true), (false, false, false), (false, true, false)] {
+        for quit in [false, true] {
+            let r = rig();
+            let (s, done) = session(&r, lock);
+            let _ = done.send(true);
+            if quit {
+                s.abandon(host_locked);
+            } else {
+                s.close(host_locked).await;
+            }
+            let sent = r.link.inputs();
+            assert_eq!(sent, if keys { lock_keys() } else { Vec::new() }, "设置 {lock}，被控端接手 {host_locked}，退出应用 {quit}");
+            assert_eq!(r.link.log(), vec!["disconnect"]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -525,7 +677,7 @@ async fn local_close_reports_closed() {
     r.pump.handle(video(1, true, 0, 0, 800, 600));
     r.core.wait_first_frame(Duration::from_millis(10), StreamError::other("x")).await.unwrap();
     let (s, _done) = session(&r, false);
-    s.abandon();
+    s.abandon(false);
     r.pump.handle(AirEvent::Closed { reason: Problem::SessionEnded, retry: false });
     assert!(r.events().contains(&Event::Exit(Exit { kind: ExitKind::Closed, message: None, retry: false })));
 }
@@ -535,7 +687,7 @@ async fn local_close_reports_closed() {
 #[tokio::test]
 async fn settings_change_without_reconnecting() {
     let r = rig();
-    let (o, _) = options(&conn_opts(json!({})));
+    let (o, _) = options(&conn_opts(json!({"clipboard": true})));
     *lock(&r.shared.options) = Some(o);
     let (s, _done) = session(&r, false);
     // 固定 1080：高度当短边上限；帧率超过 120 按 120；声音沿用连接时的
@@ -544,13 +696,15 @@ async fn settings_change_without_reconnecting() {
     let sent = lock(&r.link.settings).clone();
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].fps, sent[0].bitrate_kbps, sent[0].max_short, sent[0].audio, sent[0].draw_cursor), (120, 15_000, 1080, true, false));
+    // 剪贴板开关也沿用连接时的
+    assert!(lock(&r.shared.options).as_ref().unwrap().clipboard);
     // 与远程显示器相同、默认码率
     assert_eq!(s.apply_settings(json!({"width":null,"height":null,"fps":60,"bitrateKbps":null})).unwrap(), DEFAULT_BITRATE_KBPS);
     assert_eq!(lock(&r.link.settings)[1].max_short, 0);
     // 写错的、断开以后的不发
     assert!(s.apply_settings(json!({"fps":"x"})).is_err());
     assert!(s.apply_settings(json!({"fps":0,"bitrateKbps":null})).is_err());
-    s.abandon();
+    s.abandon(false);
     assert!(s.apply_settings(json!({"fps":60,"bitrateKbps":null})).is_err());
     assert_eq!(lock(&r.link.settings).len(), 2);
 }

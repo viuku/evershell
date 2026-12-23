@@ -489,7 +489,7 @@ class MockRdpSession implements RdpSession {
     this.timers.add(timer);
   }
 
-  private end(exit: RdpExit): void {
+  end(exit: RdpExit): void {
     this.ended = true;
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
@@ -505,7 +505,8 @@ class MockRdpSession implements RdpSession {
   }
 }
 
-export function createMockRdp(): RdpPlatform {
+/** 假远程桌面；takenOver：那台电脑把这条会话接到了自己的屏幕上（高性能模式的交接，mock-stream.ts），连接随之断开 */
+export function createMockRdp(): RdpPlatform & { takenOver(ref: string): void } {
   const sessions = new Map<string, MockRdpSession>();
   return {
     async connect(opts: RdpConnectOptions, handlers: RdpHandlers): Promise<RdpSession> {
@@ -523,6 +524,9 @@ export function createMockRdp(): RdpPlatform {
       const session = sessions.get(ref);
       if (!session) throw new Error('会话不在移动中');
       return session.reattach(handlers);
+    },
+    takenOver(ref: string): void {
+      sessions.get(ref)?.end({ kind: 'server', message: '该会话已在其他连接中登录' });
     },
   };
 }

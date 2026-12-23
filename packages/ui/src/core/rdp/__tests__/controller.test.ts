@@ -1408,6 +1408,33 @@ describe('剪贴板', () => {
     return { t, id, ctl, v, rec: t.calls[0]! };
   }
 
+  it('连接时本机剪贴板里没有文字：也算基准，之后复制的第一段文字照常推；读取失败不算基准', async () => {
+    const t = setup(scripted(() => 'ok'));
+    const id = t.open({});
+    const ctl = t.manager.rdp(id)!;
+    ctl.setView(recordingView().view);
+    // 读取失败（视图传 null）：不算读到过
+    ctl.localClipboard(null);
+    t.start(id);
+    await flush(10);
+    const rec = t.calls[0]!;
+    // 还没有基准：第一次读到的文字当作连接时的内容，不推
+    ctl.localClipboard('可能是连接前复制的');
+    expect(rec.clipboard).toEqual([]);
+
+    const t2 = setup(scripted(() => 'ok'));
+    const id2 = t2.open({});
+    const ctl2 = t2.manager.rdp(id2)!;
+    ctl2.setView(recordingView().view);
+    // 确实读到了、没有文字
+    ctl2.localNotText();
+    t2.start(id2);
+    await flush(10);
+    const rec2 = t2.calls[0]!;
+    ctl2.localClipboard('连上之后第一次复制的');
+    expect(rec2.clipboard).toEqual(['连上之后第一次复制的']);
+  });
+
   it('连接前就有的内容不推；之后本机复制的推过去', async () => {
     const { ctl, rec } = await connected();
     ctl.localClipboard('连接前复制的');
@@ -1431,7 +1458,7 @@ describe('剪贴板', () => {
     expect(rec.clipboard).toEqual([]);
   });
 
-  it('关掉「与本机共享文字」时两个方向都不传', async () => {
+  it('关掉「与本机共享剪贴板」时两个方向都不传', async () => {
     const { ctl, v, rec } = await connected(false);
     expect(rec.opts.clipboard).toBe(false);
     rec.handlers.onClipboard('来自 Windows');

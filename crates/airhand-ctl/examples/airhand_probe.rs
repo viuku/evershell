@@ -611,7 +611,11 @@ async fn run(session: &mut Session, length: Duration, wiggle: bool) -> Report {
                     Event::Notice(n) => r.notices.push(n),
                     Event::Closed { reason, retry } => { r.closed = Some(format!("{reason}（可重连 {retry}）")); }
                     Event::Clipboard(_) => *r.other.entry("clipboard").or_default() += 1,
+                    Event::ClipboardImage(_) => *r.other.entry("clipboardImage").or_default() += 1,
                     Event::Other(name) => *r.other.entry(name).or_default() += 1,
+                    Event::ClipboardFileError { .. } => {
+                        *r.other.entry("clipboardFileError").or_default() += 1
+                    }
                 }
             }
         }

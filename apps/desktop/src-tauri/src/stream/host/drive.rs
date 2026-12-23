@@ -1,5 +1,5 @@
 //! 经已连着的远程桌面在那台电脑上做事要用的两样东西：内存虚拟盘（`\\tsclient\EverShell`）和「运行」窗口。
-//! 安装、更新、卸载高性能组件（`installer.rs`）经 [`DriveHost`] 用它们（真实现是 [`RdpDrive`]，测试里换成假的），
+//! 安装、更新、卸载高性能组件（`installer.rs`）、把远程桌面会话交回屏幕（`handover.rs`，只用虚拟盘）经 [`DriveHost`] 用它们（真实现是 [`RdpDrive`]，测试里换成假的），
 //! 所以取消、超时、会话断开这些情形能在 installer/tests.rs 里测。
 //!
 //! - 公布过的盘一直留着（撤掉再公布 Windows 会卡住，docs/handbook/pitfalls.md）：每次先清空上一次的（含进度），再就地放这次的。

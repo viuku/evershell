@@ -4,6 +4,10 @@
 //!   `setRemoteDisplay`）：每条连上的会话一个。被控端只在「这台设备的会话正在进行」时接受改动，会话刚建立、
 //!   还没确认握手那一刻发的改动会被回 `no-session`：界面在连接兑现（已经收到第一帧）以后才调，这里遇到 `no-session`
 //!   再隔 0.5 秒重试两次。断开后由被控端自己还原，这里不管。
+//! - **断开时锁定计算机**（[`RemoteControl::set_lock_on_disconnect`]、[`RemoteControl::leave`]）：由被控端执行，
+//!   网络断开、合盖时也有效。旧版被控端不会，调用方退回发 Win+L。
+//! - **从标准模式切过来时不用再输密码**（[`RemoteControl::hand_over`]）：请被控端把本机正连着的远程桌面会话接到那台电脑的
+//!   屏幕上。这时高性能会话还没有连，用一个临时的 [`RemoteControl`]。
 //! - **撤销本机的授权**（[`revoke_self`]，界面的 `StreamPlatform.revokeSelf`）。
 //!
 //! 鉴权用凭据里的本机身份私钥、被控端公钥，TLS 钉住凭据里的中继证书指纹（都在 `ControlClient::connect` 里）。
@@ -11,10 +15,11 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use airhand_ctl::control::{Display, Mode, Request, Response, codes};
+use airhand_ctl::control::{Display, HANDOVER_CALL_WAIT, HandoverToken, Mode, Request, Response, codes};
 use airhand_ctl::{ControlClient, ControlFailure, Identity};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +27,8 @@ use super::{Credential, lock};
 
 /// 一条请求最多等多久
 const CALL_WAIT: Duration = Duration::from_secs(8);
+/// 断开前那句「要走了」最多等多久：等不到就发 Win+L，断开不能被它拖住
+const LEAVE_WAIT: Duration = Duration::from_millis(500);
 /// 遇到 `no-session` 时隔多久重试、最多重试几次
 const NO_SESSION_RETRY: Duration = Duration::from_millis(500);
 const NO_SESSION_TRIES: u32 = 3;
@@ -173,6 +180,51 @@ pub fn to_remote(d: &Display, natives: &Natives, key: &str) -> RemoteDisplay {
     RemoteDisplay { scale, scales, width: d.current.width, height: d.current.height, native: Size { width: native.width, height: native.height } }
 }
 
+/// [`RemoteControl::hand_over`] 的结果。除了 [`HandOver::Done`]，都退回「断开远程桌面、连高性能、输密码」的流程，不当作错误
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandOver {
+    /// 会话已经在那台电脑的屏幕上，会话进程也在那里起好了：可以连高性能了
+    Done,
+    /// 旧版组件不会，没有发请求
+    Unsupported,
+    Refused(Refused),
+    /// 控制通道不通、没有等到回答。请求发出去以后才断的话，会话**可能已经接过去了**
+    Unreachable,
+}
+
+/// 被控端为什么不接
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// 没有符合条件的远程桌面会话（或者该账户已经登录在屏幕上）
+    NotFound,
+    /// 会话锁着
+    Locked,
+    /// 屏幕上登录着别的用户，或者符合条件的会话不止一个
+    Busy,
+    /// 口令核对不过，或者本机登记时没有记下账户标识
+    Denied,
+    /// 读不到虚拟盘、超时、系统接口失败。接管之后才失败的也是它：会话可能已经接过去了
+    Unavailable,
+    /// 太频繁，或者正在处理另一个
+    RateLimited,
+    /// 不认识的原因（对方版本更新）
+    Other,
+}
+
+impl Refused {
+    fn from_code(code: &str) -> Self {
+        match code {
+            codes::NOT_FOUND => Self::NotFound,
+            codes::LOCKED => Self::Locked,
+            codes::BUSY => Self::Busy,
+            codes::DENIED => Self::Denied,
+            codes::UNAVAILABLE => Self::Unavailable,
+            codes::RATE_LIMITED => Self::RateLimited,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// 一条连上的会话的控制通道。第一次用时才连，断了重连一次
 pub struct RemoteControl {
     host: String,
@@ -181,17 +233,35 @@ pub struct RemoteControl {
     key: String,
     natives: Natives,
     client: tokio::sync::Mutex<Option<ControlClient>>,
+    /// 被控端答应了在这一路断开时锁屏
+    host_locks: AtomicBool,
+    /// 被控端会哪些后来加的事（[`Response::Status`] 的 `features`）。问到过就记着：每次连接都新建一个本结构，重连后会重新问
+    features: Mutex<Option<Vec<String>>>,
+    /// 会话已结束：不再连控制通道（连上以后在后台做的事可能还没做完）
+    closed: AtomicBool,
 }
 
 impl RemoteControl {
     pub fn new(host: &str, cred: &Credential, key: String, natives: Natives) -> Self {
-        Self { host: host.to_string(), cred: Box::new(cred.clone()), key, natives, client: tokio::sync::Mutex::new(None) }
+        Self {
+            host: host.to_string(),
+            cred: Box::new(cred.clone()),
+            key,
+            natives,
+            client: tokio::sync::Mutex::new(None),
+            host_locks: AtomicBool::new(false),
+            features: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        }
     }
 
     /// 发一条请求。通道断了（空闲太久、对方重启）重连再发一次
     async fn call(&self, req: &Request) -> Result<Response, String> {
         let mut slot = self.client.lock().await;
         for attempt in 0..2 {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err("会话已结束".into());
+            }
             if slot.is_none() {
                 match connect(&self.host, &self.cred).await {
                     Ok(c) => *slot = Some(c),
@@ -226,7 +296,7 @@ impl RemoteControl {
                     tokio::time::sleep(NO_SESSION_RETRY).await;
                 }
                 Response::Error { code, .. } => {
-                    log::info!("高性能模式：改显示设置被回绝（{code}）");
+                    log::info!("高性能模式：改设置被回绝（{code}）");
                     return Err(code_text(&code).into());
                 }
                 _ => return Err(failure_text(&ControlFailure::Protocol).into()),
@@ -285,8 +355,124 @@ impl RemoteControl {
         self.remote_display().await
     }
 
+    /// 被控端会哪些后来加的事。旧版被控端是空的；控制通道连不上时报错（下次再问）
+    async fn features(&self) -> Result<Vec<String>, String> {
+        if let Some(known) = lock(&self.features).clone() {
+            return Ok(known);
+        }
+        match self.call(&Request::Status).await? {
+            Response::Status { features, .. } => {
+                *lock(&self.features) = Some(features.clone());
+                Ok(features)
+            }
+            _ => Err(failure_text(&ControlFailure::Protocol).into()),
+        }
+    }
+
+    /// 被控端能不能粘贴本机公告的文件。问不到时为 None，调用方当作不能
+    pub async fn clipboard_files(&self) -> Option<bool> {
+        match self.features().await {
+            Ok(f) => Some(f.iter().any(|f| f == Response::CLIPBOARD_FILES)),
+            Err(e) => {
+                log::info!("高性能模式：无法确认远程计算机能否粘贴本机复制的文件，按不支持处理：{e}");
+                None
+            }
+        }
+    }
+
+    /// 连上以后调（每次连上都调，设的是不锁也调：重连时被控端会沿用断线前的设置）：告诉被控端这一路断开时要不要锁屏。
+    /// 返回被控端是不是接手了。没接手（旧版组件、控制通道连不上、那台电脑不允许）不算错误，只记日志，
+    /// 断开时照旧发 Win+L
+    pub async fn set_lock_on_disconnect(&self, lock: bool) -> bool {
+        // 旧版组件收到不认识的请求会断开控制通道，先问它会不会
+        let result = match self.features().await {
+            Ok(f) if f.iter().any(|f| f == Response::LOCK_ON_DISCONNECT) => self.change(&Request::LockOnDisconnect { lock }).await,
+            Ok(_) => {
+                if lock {
+                    log::info!("高性能模式：远程计算机的组件不支持断开时自行锁屏，断开时改为发送锁屏键");
+                }
+                return false;
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => {
+                self.host_locks.store(lock, Ordering::SeqCst);
+                log::info!("高性能模式：远程计算机已记下断开时{}", if lock { "锁屏" } else { "不锁屏" });
+                true
+            }
+            Err(e) => {
+                log::info!("高性能模式：无法把断开时是否锁屏告诉远程计算机：{e}");
+                false
+            }
+        }
+    }
+
+    /// 本机主动断开之前调（在会话断开、[`RemoteControl::close`] 之前）：请被控端现在就锁屏。
+    /// 返回 `true`（被控端明确说锁上了）时不用再发 Win+L；`false`（被控端没接手、说没锁、最多等 0.5 秒没有回音）时照旧发。
+    /// 说没锁的情况有：锁屏没成功、还有别的主控端连着。
+    /// 被控端接手了、只是这一句没送到的，它也会在 30 秒后自己锁
+    pub async fn leave(&self) -> bool {
+        if !self.host_locks.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        let ask = async {
+            let mut slot = self.client.lock().await;
+            // 通道已经断了的不重连：来不及。拿出来用：中途超时的话回答可能只读了一半，这条通道不能再用
+            let mut client = slot.take()?;
+            let r = client.call(&Request::Leaving, LEAVE_WAIT).await.ok()?;
+            *slot = Some(client);
+            Some(r)
+        };
+        let reply = tokio::time::timeout(LEAVE_WAIT, ask).await.ok().flatten();
+        let locked = matches!(reply, Some(Response::Left { locked: true }));
+        let outcome = match reply {
+            _ if locked => "已锁定",
+            Some(_) => "对方未锁定，改为发送锁屏键",
+            None => "没有回音，改为发送锁屏键",
+        };
+        log::info!("高性能模式：断开前请远程计算机锁屏：{outcome}");
+        locked
+    }
+
+    /// 请被控端把本机正连着的远程桌面会话接到那台电脑的屏幕上。最多等 [`HANDOVER_CALL_WAIT`]。
+    ///
+    /// 调用之前：远程桌面还连着、没有锁定，虚拟盘已经公布并且 Windows 接受了，盘上的 `HANDOVER_FILE` 内容正好是
+    /// `token.text()`。口令每次用 `HandoverToken::generate()` 新取，不管成不成，回来以后就从盘上拿掉。
+    /// 要取消就丢掉这个 future：控制通道随之断开，被控端还没接管的就不接了。
+    ///
+    /// 只发一次，不像别的请求那样断线重发：重发会占限速的次数，第一次也可能已经做成了。
+    /// 整个流程和结果的运行记录在 `handover.rs`
+    pub async fn hand_over(&self, token: &HandoverToken) -> HandOver {
+        // 每次都现问，不用记着的：顺便确认通道是通的，组件也可能刚更新过
+        match self.call(&Request::Status).await {
+            Ok(Response::Status { features, .. }) if features.iter().any(|f| f == Response::RDP_HANDOVER) => {}
+            Ok(Response::Status { .. }) => return HandOver::Unsupported,
+            _ => return HandOver::Unreachable,
+        }
+        let mut slot = self.client.lock().await;
+        // 拿出来用：中途被丢掉、超时的话，这条通道跟着关掉
+        let Some(mut client) = slot.take() else { return HandOver::Unreachable };
+        match client.call(&Request::HandOver { token: token.clone() }, HANDOVER_CALL_WAIT).await {
+            Ok(r) => {
+                *slot = Some(client);
+                match r {
+                    Response::Done => HandOver::Done,
+                    Response::Error { code, .. } => HandOver::Refused(Refused::from_code(&code)),
+                    _ => HandOver::Unreachable,
+                }
+            }
+            Err(e) => {
+                log::info!("高性能模式：接管远程桌面会话的请求没有回音（{}）", failure_kind(&e));
+                client.close().await;
+                HandOver::Unreachable
+            }
+        }
+    }
+
     /// 会话结束：关掉控制通道（被控端自己在断开后还原显示设置）
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         if let Some(c) = self.client.lock().await.take() {
             c.close().await;
         }

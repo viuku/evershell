@@ -86,8 +86,8 @@ for scope in "$@"; do
     core)
       real_server
       step "守则检查" scripts/check-guards.sh
-      step "内核测试" cargo test -p ssh-core -p vault -p rdp-core -p airhand-ctl -p hp-enroll -p hp-relay -p hp-host -p hp-control -p evershell-host -p evershell-host-setup -p airhand-dock
-      step "内核 clippy" clippy -p ssh-core -p vault -p rdp-core -p airhand-ctl -p hp-enroll -p hp-relay -p hp-host -p hp-control -p evershell-host -p evershell-host-setup -p airhand-dock
+      step "内核测试" cargo test -p ssh-core -p vault -p rdp-core -p airhand-ctl -p hp-enroll -p hp-relay -p hp-host -p hp-control -p evershell-host -p evershell-host-setup -p evershell-host-arboard -p airhand-dock
+      step "内核 clippy" clippy -p ssh-core -p vault -p rdp-core -p airhand-ctl -p hp-enroll -p hp-relay -p hp-host -p hp-control -p evershell-host -p evershell-host-setup -p evershell-host-arboard -p airhand-dock
       step "WASM 编译检查 ssh-wasm" cargo check -p ssh-wasm --target wasm32-unknown-unknown
       step "WASM 编译检查 vault" cargo check -p vault --target wasm32-unknown-unknown
       step "WASM 编译检查 rdp-core" cargo check -p rdp-core --target wasm32-unknown-unknown

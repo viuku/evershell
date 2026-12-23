@@ -56,6 +56,7 @@ getrandom = "0.3"
 
 # 选私钥文件时自己弹系统的选文件框（src/local_file.rs）。Tauri 本来就带着这几个包，版本跟着它走。
 # NSPasteboard：远程桌面直接读写系统剪贴板（src/clipboard.rs），只是多开已有包里的一部分，不是新依赖
+# NSBitmapImageRep、NSImageRep、NSData：高性能模式的剪贴板图片，把本机剪贴板里的 TIFF 转成 PNG（src/clipboard.rs）
 # NSEvent：拖动标签时从线程里读指针位置和鼠标键（docs/specs/tab-windows.md）；objc2-core-foundation：NSWindow 的透明度。
 # 这两项 tao、wry 本来就开着，这里写明是因为自己的代码用到了
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -68,8 +69,8 @@ objc2-core-media = { version = "0.3", default-features = false, features = ["std
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVReturn", "objc2", "objc2-metal"] }
 objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTBase", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "objc2-core-media", "objc2-core-video"] }
 # NSFont、NSFontManager、objc2-core-foundation：终端字体选择列本机等宽字体（src/fonts.rs）
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSFont", "NSFontManager", "NSGraphics", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSEnumerator", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSFont", "NSFontManager", "NSGraphics", "NSImageRep", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSSavePanel", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSEnumerator", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL", "block2"] }
 # 高性能模式（src/stream/）：NSView、NSScreen 是插原生视图、读本机屏幕用的（上面 app-kit、foundation 多开的几项）。
 # 下面是高性能模式新加的系统框架绑定（所有者 2026-12-18 批准），和上面同一家，都是 Zlib OR Apache-2.0 OR MIT：
 # Metal（把解出的画面画到原生图层上）、Core Animation 的 CAMetalLayer、AudioToolbox（系统自带的 Opus 解码和声音输出）。
@@ -106,3 +107,5 @@ hp-enroll = { path = "../../../crates/hp-enroll", features = ["test-util"] }
 airhand-link = { path = "../../../vendor/airhand/airhand-link", features = ["client"] }
 airhand-proto = { path = "../../../vendor/airhand/airhand-proto" }
 anyhow = "1"
+# 剪贴板图片的测试（src/clipboard.rs）造各种颜色类型的 PNG。和 airhand-ctl 用的同一版，本来就在依赖树里
+png = "0.18"

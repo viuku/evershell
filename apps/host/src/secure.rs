@@ -1,9 +1,10 @@
 //! Windows 上的目录、权限、DPAPI。
 //!
 //! - 路径用系统接口取（`SHGetKnownFolderPath`），不信环境变量（`%ProgramData%` 这类可以被改）。
-//! - 受保护目录：建的时候就带上 ACL（创建和 ACL 之间没有空档）；已经存在时核对：是目录、不是重解析点
+//! - 程序目录（[`ensure_dir`]）：建的时候就带上 ACL（创建和 ACL 之间没有空档）；已经存在时核对：是目录、不是重解析点
 //!   （联接、符号链接，防止被指到别处）、所有者是 SYSTEM 或管理员组，然后把 ACL 重设成我们要的（继承关掉）。
-//!   所有者不对、是重解析点就拒绝，不去「修」它：那说明有人动过。
+//!   所有者不对、是重解析点就拒绝，不去「修」它：那说明有人动过。**只能用在上一级普通用户写不了的地方**
+//!   （`%ProgramFiles%`）；状态目录在 `%ProgramData%` 下，普通用户能抢先占住，另有一套（statedir.rs）。
 //! - DPAPI（本机范围）：`CryptProtectData(CRYPTPROTECT_LOCAL_MACHINE)`。本机任何进程都能解开，保护的是
 //!   「文件被拷到别的电脑上」；本机上的保护靠目录 ACL（只许系统和管理员读）。
 
@@ -119,14 +120,8 @@ fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// 建（或核对）一个受保护目录，连同还不存在的上级目录，都用 `sddl`。见模块说明
+/// 建（或核对）一个受保护目录。上一级要已经在、而且普通用户写不了，见模块说明
 pub fn ensure_dir(path: &Path, sddl: &str) -> Result<()> {
-    // 先保证上级目录在（上级目录用同一个 ACL：`ProgramData\EverShell` 也只许系统和管理员）
-    if let Some(parent) = path.parent()
-        && attributes(parent).is_none()
-    {
-        ensure_dir(parent, sddl)?;
-    }
     match attributes(path) {
         None => {
             let sd = sd_from(sddl)?;
@@ -272,6 +267,33 @@ pub fn unprotect(data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         }
         let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
         Ok(v)
+    }
+}
+
+/// 打开「备份」「还原」两项特权（管理员的令牌里有，默认没启用）：之后按备份方式打开文件不受 ACL 限制。
+/// 尽力而为：没启用成的话，后面那一步自己会报没有权限
+pub fn enable_backup_privileges() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
+        SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).is_err() {
+            return;
+        }
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            let mut p = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES { Attributes: SE_PRIVILEGE_ENABLED, ..Default::default() }],
+            };
+            if LookupPrivilegeValueW(None, name, &mut p.Privileges[0].Luid).is_ok() {
+                let _ = AdjustTokenPrivileges(token, false, Some(&p), 0, None, None);
+            }
+        }
+        let _ = CloseHandle(token);
     }
 }
 

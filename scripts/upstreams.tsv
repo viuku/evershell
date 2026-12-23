@@ -4,15 +4,15 @@
 # 关系：依赖＝编进程序的库；自带＝源码放在 vendor/ 里；远程安装＝装到使用者的远程电脑上；基础＝打算以它为基础改；参考＝只看做法，不带代码。
 # 现在用的版本：lock:包名 表示以 Cargo.lock 为准；npm:包名 表示以 packages/ui/package.json 为准；其余是写死的版本或提交号，升级时改这里。
 # 核对到：看过它在这一天之前的全部更新。看完新的就把日期改成当天。
-russh	Eugeny/russh	自带	lock:russh	2026-12-09	SSH 协议，在 vendor/ 里打了补丁；恶意服务器能打客户端的公告要马上跟
-IronRDP	Devolutions/IronRDP	依赖	lock:ironrdp-session	2026-12-10	远程桌面协议解析；看安全公告，以及图形、UDP 传输方面的新功能
-sspi-rs	Devolutions/sspi-rs	依赖	lock:sspi	2026-12-10	远程桌面的登录验证（NLA），随 IronRDP 进来
-Tauri	tauri-apps/tauri	依赖	lock:tauri	2026-12-09	桌面端外壳；看安全版本
-xterm.js	xtermjs/xterm.js	依赖	npm:@xterm/xterm	2026-12-09	终端显示
-Virtual-Display-Driver	VirtualDrivers/Virtual-Display-Driver	参考	-	2026-12-18	虚拟显示器驱动（MIT）；现在没有代码在用，以后做虚拟显示器（没有显示器的电脑、用虚拟显示器改缩放）时再看
-airhand	sqlpxc/airhand	自带	v0.5.1（提交 204c906，标签对象 331311d）	2026-12-18	主控端的两个库 airhand-proto、airhand-link 原样放在 vendor/airhand，钉在这一版；中转服务器 server/ 放在 vendor/airhand/airhand-server、打了补丁（vendor/airhand-server-embed.patch），当被控端的内嵌中继（crates/hp-relay）；被控端的采集、编码、注入、声音、剪贴板、会话（client/src-tauri/src 下 38 个文件）放在 vendor/airhand/airhand-host，由 apps/host 引用，capture/dxgi.rs 打了一个补丁（vendor/airhand-host.patch，2026-12-19）；看更新时特别留意 host/ 下的编码器（encoder/mf.rs）和会话（host/session.rs）；高性能模式的基础（所有者 2026-12-18 定）。更新很勤、协议各版本不兼容（主控端、被控端、中转要同一版），看有用的改进和安全修复，升不升由我们定，升级步骤见 vendor/README.md
-airhand-dock	sqlpxc/airhand-dock	参考	v0.5.0	2026-12-18	airhand 桌面端的外部依赖（本机的 USB/IP 服务：虚拟 USB 键鼠、手柄、麦克风、摄像头），还没审过；我们的被控端不带它，用同名空库 apps/host/airhand-dock-stub 顶替（2026-12-19），以后要做虚拟 USB 设备再看
-meatshell	yituorou/meatshell	参考	9d2d564	2026-11-30	同类客户端，做新功能前先看它；见 docs/research/2026-11-meatshell.md
-Vibepollo	Nonary/Vibepollo	参考	-	2026-12-18	游戏串流服务端（GPL-3.0），带虚拟显示器；以后做虚拟显示器、改 Windows 缩放时可借它的做法
-TailRemote	LewisOrton/tailremote	参考	v2.2.0	2026-12-18	Tailscale 上的远程桌面，AGPL，只学做法：唤醒屏幕、保证第一帧、临时改分辨率、安装器细节；见 docs/research/2026-12-tailremote.md
-remote-desktop-benchmark	LewisOrton/remote-desktop-benchmark	参考	-	2026-12-18	TailRemote 作者的基准测试工具（MIT），可以拿来量帧率、卡顿、画质恢复
+russh	Eugeny/russh	自带	lock:russh	2026-12-23	SSH 协议，在 vendor/ 里打了补丁；恶意服务器能打客户端的公告要马上跟
+IronRDP	Devolutions/IronRDP	依赖	lock:ironrdp-session	2026-12-23	远程桌面协议解析；看安全公告，以及图形、UDP 传输方面的新功能
+sspi-rs	Devolutions/sspi-rs	依赖	lock:sspi	2026-12-23	远程桌面的登录验证（NLA），随 IronRDP 进来
+Tauri	tauri-apps/tauri	依赖	lock:tauri	2026-12-23	桌面端外壳；看安全版本
+xterm.js	xtermjs/xterm.js	依赖	npm:@xterm/xterm	2026-12-23	终端显示
+Virtual-Display-Driver	VirtualDrivers/Virtual-Display-Driver	参考	-	2026-12-23	虚拟显示器驱动（MIT）；现在没有代码在用，以后做虚拟显示器（没有显示器的电脑、用虚拟显示器改缩放）时再看
+airhand	sqlpxc/airhand	自带	v0.5.1（提交 204c906，标签对象 331311d）	2026-12-23	主控端的两个库 airhand-proto、airhand-link 原样放在 vendor/airhand，钉在这一版；中转服务器 server/ 放在 vendor/airhand/airhand-server、打了补丁（vendor/airhand-server-embed.patch），当被控端的内嵌中继（crates/hp-relay）；被控端的采集、编码、注入、声音、剪贴板、会话（client/src-tauri/src 下 38 个文件）放在 vendor/airhand/airhand-host，由 apps/host 引用，capture/dxgi.rs 打了一个补丁（vendor/airhand-host.patch，2026-12-19）；看更新时特别留意 host/ 下的编码器（encoder/mf.rs）和会话（host/session.rs）；高性能模式的基础（所有者 2026-12-18 定）。更新很勤、协议各版本不兼容（主控端、被控端、中转要同一版），看有用的改进和安全修复，升不升由我们定，升级步骤见 vendor/README.md
+airhand-dock	sqlpxc/airhand-dock	参考	v0.5.0	2026-12-23	airhand 桌面端的外部依赖（本机的 USB/IP 服务：虚拟 USB 键鼠、手柄、麦克风、摄像头），还没审过；我们的被控端不带它，用同名空库 apps/host/airhand-dock-stub 顶替（2026-12-19），以后要做虚拟 USB 设备再看
+meatshell	yituorou/meatshell	参考	9d2d564	2026-12-23	同类客户端，做新功能前先看它；见 docs/research/2026-11-meatshell.md
+Vibepollo	Nonary/Vibepollo	参考	-	2026-12-23	游戏串流服务端（GPL-3.0），带虚拟显示器；以后做虚拟显示器、改 Windows 缩放时可借它的做法
+TailRemote	LewisOrton/tailremote	参考	v2.2.0	2026-12-23	Tailscale 上的远程桌面，AGPL，只学做法：唤醒屏幕、保证第一帧、临时改分辨率、安装器细节；见 docs/research/2026-12-tailremote.md
+remote-desktop-benchmark	LewisOrton/remote-desktop-benchmark	参考	-	2026-12-23	TailRemote 作者的基准测试工具（MIT），可以拿来量帧率、卡顿、画质恢复

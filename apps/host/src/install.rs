@@ -14,10 +14,7 @@
 //!   2026-12-19 实测只开这一个端口时，Tailscale 上照样建起了直连。这样对外开的口子最小。
 
 use std::fs;
-
-
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -34,8 +31,10 @@ use windows::Win32::System::Services::{
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use crate::ipc::{self, Request, Response};
+use crate::ps::{delete_after_exit, powershell, ps_quote};
 use crate::secure;
 use crate::service::SERVICE_NAME;
+use crate::statedir::Place;
 use crate::vault::Vault;
 
 const DISPLAY_NAME: &str = "EverShell 被控端";
@@ -111,7 +110,8 @@ fn stop_service(s: &Scm) {
     unsafe {
         let _ = ControlService(s.0, SERVICE_CONTROL_STOP, &mut st);
     }
-    wait_state(s, SERVICE_STOPPED.0, Duration::from_secs(20));
+    // 正在接管远程桌面会话的话，服务要等它返回才停（见 hp-host 的 `STOP_LIMIT`），平时几秒就停了
+    wait_state(s, SERVICE_STOPPED.0, Duration::from_secs(90));
 }
 
 fn require_admin() -> Result<()> {
@@ -193,7 +193,8 @@ const SETUP_EXE: &str = "EverShellHostSetup.exe";
 /// 安装前的样子：失败时照它回滚
 struct Before {
     program_existed: bool,
-    state_existed: bool,
+    /// 原来的状态目录可信（不存在也算）
+    state_trusted: bool,
     service_existed: bool,
     service_was_running: bool,
     config: Option<Vec<u8>>,
@@ -206,6 +207,8 @@ struct Before {
 struct Done {
     /// (目标, 旧文件的备份；None：原来没有)
     files: Vec<(PathBuf, Option<PathBuf>)>,
+    /// 状态目录准备好了：用的是原来的（true）还是新建的（false）
+    state_kept: Option<bool>,
     service_created: bool,
     firewall: bool,
     run: bool,
@@ -235,17 +238,20 @@ pub fn install(args: &[String]) -> Result<(), Failed> {
     require_admin().kind(Kind::NotAdmin)?;
     let program = secure::program_dir().kind(Kind::Dirs)?;
     let state = secure::state_dir().kind(Kind::Dirs)?;
+    let place = Place::system().kind(Kind::Dirs)?;
     let m = scm().kind(Kind::Service)?;
     let existing = open_service(&m);
+    // 旧设置只在目录可信时才读：来历不明的那份是普通用户写得出来的
+    let trusted = place.trusted(existing.is_some());
     let before = Before {
         program_existed: program.exists(),
-        state_existed: state.exists(),
+        state_trusted: trusted || !place.exists(),
         service_existed: existing.is_some(),
         service_was_running: existing
             .as_ref()
             .and_then(query)
             .is_some_and(|st| st.dwCurrentState == SERVICE_RUNNING),
-        config: fs::read(state.join("config.json")).ok(),
+        config: if trusted { fs::read(state.join("config.json")).ok() } else { None },
         run_value: winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
             .open_subkey(RUN_KEY)
             .and_then(|k| k.get_value::<String, _>(RUN_VALUE))
@@ -258,7 +264,7 @@ pub fn install(args: &[String]) -> Result<(), Failed> {
         .and_then(|b| crate::vault::Config::parse(b).ok())
         .map(|c| c.port);
     let mut done = Done::default();
-    let r = install_steps(&m, existing, &program, &state, port, setup.as_deref(), &mut done);
+    let r = install_steps(&m, existing, &program, &place, &state, port, setup.as_deref(), &mut done);
     match r {
         Ok(port) => {
             // 成功：删掉旧文件的备份
@@ -276,7 +282,7 @@ pub fn install(args: &[String]) -> Result<(), Failed> {
         Err(f) => {
             println!("安装失败：{f}");
             println!("正在恢复到安装之前的状态…");
-            rollback(&m, &before, done, &program, &state, old_port);
+            rollback(&m, &before, done, &program, &place, &state, old_port);
             Err(f)
         }
     }
@@ -287,13 +293,25 @@ fn install_steps(
     m: &Scm,
     existing: Option<Scm>,
     program: &Path,
+    place: &Place,
     state: &Path,
     port: Option<u16>,
     setup: Option<&Path>,
     done: &mut Done,
 ) -> Result<u16, Failed> {
+    // 先停服务：它运行时占着状态目录
+    if let Some(s) = &existing {
+        println!("已安装，正在升级：停止服务…");
+        stop_service(s);
+    }
     secure::ensure_dir(program, secure::PROGRAM_SDDL).kind(Kind::Dirs)?;
-    secure::ensure_dir(state, secure::STATE_SDDL).kind(Kind::Dirs)?;
+    // `prepared` 占着两级目录，直到这个函数返回
+    let prepared = place.prepare(existing.is_some()).kind(Kind::Dirs)?;
+    done.state_kept = Some(prepared.kept);
+    if let Some((to, why)) = &prepared.replaced {
+        println!("原有的状态目录来历不明，未使用其中的内容：{why}");
+        println!("  已移至 {}；已配对的设备需要重新登记", to.display());
+    }
     let vault = Vault { dir: state.to_path_buf() };
     let mut config = vault.config().kind(Kind::Dirs)?;
     if let Some(p) = port {
@@ -302,15 +320,9 @@ fn install_steps(
     vault.save_config(&config).kind(Kind::Dirs)?;
     fail_at("dirs").kind(Kind::Dirs)?;
 
-    if let Some(s) = &existing {
-        println!("已安装，正在升级：停止服务…");
-        stop_service(s);
-    }
-    // 旧的图标程序可能正在运行（占着文件）：先结束它们，装好后由 Run 项在下次登录时启动
-    let _ = powershell(&format!(
-        "Get-Process -Name evershell-host-tray -ErrorAction SilentlyContinue | ? {{ $_.Path -like '{}*' }} | Stop-Process -Force",
-        program.display()
-    ));
+    // 旧的图标程序可能正在运行（占着文件）：先结束它们。装好后服务一启动就在已登录的会话里以该用户的身份
+    // 拉起新的（见 tray_launch.rs），之后登录时由 Run 项启动
+    kill_trays(program);
     let me = std::env::current_exe().kind(Kind::Files)?;
     let target = program.join(EXE_NAME);
     let tray_target = program.join(TRAY_EXE);
@@ -457,7 +469,15 @@ fn write_arp(program: &Path) -> Result<()> {
 }
 
 /// 安装中途失败：照 `before` 恢复。尽力而为，每一步失败只打印，不中断别的步骤
-fn rollback(m: &Scm, before: &Before, done: Done, program: &Path, state: &Path, old_port: Option<u16>) {
+fn rollback(
+    m: &Scm,
+    before: &Before,
+    done: Done,
+    program: &Path,
+    place: &Place,
+    state: &Path,
+    old_port: Option<u16>,
+) {
     let say = |what: &str, r: Result<()>| match r {
         Ok(()) => println!("  已恢复：{what}"),
         Err(e) => println!("  恢复失败：{what}（{e:#}）"),
@@ -465,6 +485,8 @@ fn rollback(m: &Scm, before: &Before, done: Done, program: &Path, state: &Path, 
     if let Some(s) = open_service(m) {
         stop_service(&s);
     }
+    // 新服务启动时可能已经拉起了新的图标程序（占着要换回去的文件）：结束掉。原来的服务重新启动后会拉起原来的
+    kill_trays(program);
     if done.arp && !before.arp_existed {
         let _ = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).delete_subkey_all(ARP_KEY);
         println!("  已恢复：「应用」列表里的条目");
@@ -501,21 +523,27 @@ fn rollback(m: &Scm, before: &Before, done: Done, program: &Path, state: &Path, 
         };
         say(&format!("文件 {}", dst.display()), r);
     }
-    let cfg = state.join("config.json");
-    let _ = match &before.config {
-        Some(b) => crate::vault::write_atomic(&cfg, b),
-        None => fs::remove_file(&cfg),
-    };
-    if !before.state_existed {
-        let _ = fs::remove_dir_all(state);
-        if let Some(p) = state.parent() {
-            let _ = fs::remove_dir(p);
+    match done.state_kept {
+        // 当时没读旧设置（看着不可信）的话就不动它
+        Some(true) if before.state_trusted => {
+            let cfg = state.join("config.json");
+            let _ = match &before.config {
+                Some(b) => crate::vault::write_atomic(&cfg, b),
+                None => fs::remove_file(&cfg),
+            };
         }
+        // 新建的：原来没装过就删掉；装过的留着这个空目录给原来的服务用，来历不明的那个不放回去
+        Some(false) if !before.service_existed => say("状态目录", place.remove()),
+        // 还没动到它
+        _ => {}
     }
     if !before.program_existed {
         let _ = fs::remove_dir_all(program);
     }
-    if before.service_was_running
+    if before.service_was_running && done.state_kept.is_none() && !before.state_trusted {
+        // 旧版本的服务会照用来历不明的已配对列表：不替它启动
+        println!("  未重新启动原来的服务：状态目录来历不明");
+    } else if before.service_was_running
         && let Some(s) = open_service(m)
     {
         say("原来的服务重新启动", unsafe { StartServiceW(s.0, None) }.context("StartService"));
@@ -580,7 +608,7 @@ pub fn uninstall(args: &[String]) -> Result<(), Failed> {
     };
     require_admin().kind(Kind::NotAdmin)?;
     let program = secure::program_dir().kind(Kind::Dirs)?;
-    let state = secure::state_dir().kind(Kind::Dirs)?;
+    let place = Place::system().kind(Kind::Dirs)?;
     let m = scm().kind(Kind::Service)?;
     if let Some(s) = open_service(&m) {
         println!("停止服务…");
@@ -603,13 +631,8 @@ pub fn uninstall(args: &[String]) -> Result<(), Failed> {
         delete_after_exit(&program);
         deferred = true;
     }
-    if !keep_state && state.exists() {
-        fs::remove_dir_all(&state)
-            .with_context(|| format!("无法删除 {}", state.display()))
-            .kind(Kind::Uninstall)?;
-        if let Some(parent) = state.parent() {
-            let _ = fs::remove_dir(parent); // 空了才删得掉
-        }
+    if !keep_state {
+        place.remove().kind(Kind::Uninstall)?;
     }
     // 核对
     let m = scm().kind(Kind::Service)?;
@@ -646,7 +669,7 @@ pub fn uninstall(args: &[String]) -> Result<(), Failed> {
     println!("  「应用」列表里的条目：{}", if arp_left { "仍存在" } else { "已删除" });
     println!(
         "  状态目录：{}",
-        if keep_state { "按要求保留" } else if state.exists() { "仍存在" } else { "已删除" }
+        if keep_state { "按要求保留" } else if place.exists() { "仍存在" } else { "已删除" }
     );
     if service_left || run_left || arp_left || rules.trim() != "0" {
         return Err(anyhow::anyhow!("有残留，见上面的核对结果")).kind(Kind::Uninstall);
@@ -654,91 +677,19 @@ pub fn uninstall(args: &[String]) -> Result<(), Failed> {
     Ok(())
 }
 
+/// 结束程序目录里的图标程序（所有会话里的）
+fn kill_trays(program: &Path) {
+    let _ = powershell(&format!(
+        "Get-Process -Name evershell-host-tray -ErrorAction SilentlyContinue | ? {{ $_.Path -like '{}*' }} | Stop-Process -Force",
+        program.display()
+    ));
+}
+
 fn kill_strays(program: &Path) {
     let _ = powershell(&format!(
         "Get-Process -Name evershell-host,evershell-host-tray -ErrorAction SilentlyContinue | ? {{ $_.Path -like '{}*' }} | Stop-Process -Force",
         program.display()
     ));
-}
-
-/// 目录里有正在运行的程序：另起一个命令行，每秒试一次删目录，最多 30 秒
-fn delete_after_exit(dir: &Path) {
-    use std::os::windows::process::CommandExt;
-    let cmd = system_dir().join("cmd.exe");
-    // 不能让它继承本进程的标准输入输出：安装包在等被控端的输出读完，命令行拿着那条管道的话，要等它结束安装包才退出，
-    // 安装包自己一直占着文件，目录就永远删不掉（2026-12-19 实测踩到）。Rust 起子进程总是「继承可继承的句柄」，
-    // 只把子进程的标准输入输出设成空的不够，要先把本进程这三个句柄改成不可继承
-    unsafe {
-        use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
-        use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            if let Ok(h) = GetStdHandle(h)
-                && !h.is_invalid()
-                && !h.0.is_null()
-            {
-                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
-            }
-        }
-    }
-    let _ = Command::new(cmd)
-        .raw_arg(format!(
-            "/q /c for /l %i in (1,1,30) do (if exist \"{0}\" (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{0}\" 2>nul))",
-            dir.display()
-        ))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000 | 0x0000_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS
-        .spawn();
-}
-
-fn system_dir() -> PathBuf {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut dir = [0u16; 260];
-    let n = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
-    PathBuf::from(OsString::from_wide(&dir[..n.min(dir.len())]))
-}
-
-/// 跑一段 PowerShell，返回标准输出（UTF-8）
-pub fn powershell(script: &str) -> Result<String> {
-    use std::os::windows::process::CommandExt;
-    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8\n$ProgressPreference='SilentlyContinue'\n{script}");
-    let utf16: Vec<u8> = full.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let enc = base64(&utf16);
-    let out = Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &enc])
-        .creation_flags(0x0800_0000)
-        .output()
-        .context("无法运行 PowerShell")?;
-    if !out.status.success() {
-        bail!(
-            "PowerShell 出错：{}",
-            String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
-    for c in b.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= c.len() {
-                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                s.push('=');
-            }
-        }
-    }
-    s
-}
-
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
 }
 
 fn firewall_add(port: u16, exe: &Path) -> Result<()> {
@@ -803,7 +754,11 @@ pub fn sas_status() -> String {
     }
 }
 
-/// 经命名管道问服务。连上后核对对面的进程就是服务（别的程序抢先占了管道名字时不和它说话）
+/// 经命名管道问服务。连上后核对对面的进程就是服务（别的程序抢先占了管道名字时不和它说话）。
+///
+/// 打开管道用 `pipesec::open`：只要读和写数据的权限、只许对方识别本进程（命令行以管理员身份运行，不让占名字的程序
+/// 以管理员的身份行事）、管道的所有者要是系统或管理员组。再核对进程号：所有者核对挡住普通用户，进程号核对连别的
+/// 管理员程序占名字也挡住
 fn ask(req: &Request) -> Result<Response> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
@@ -813,11 +768,7 @@ fn ask(req: &Request) -> Result<Response> {
     if st.dwCurrentState != SERVICE_RUNNING {
         bail!("服务没有在运行");
     }
-    let mut pipe = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(ipc::CONTROL_PIPE)
-        .context("无法连接服务的控制管道")?;
+    let mut pipe = fs::File::from(crate::pipesec::open(ipc::CONTROL_PIPE, false).context("无法连接服务的控制管道")?);
     let mut pid = 0u32;
     unsafe {
         GetNamedPipeServerProcessId(

@@ -6,6 +6,7 @@
 //
 // 做法：记两样东西，本机剪贴板现在是什么（local）、Windows 剪贴板现在的文字是什么（remote），
 // 读到本机剪贴板时和 local 比，变了才算新复制的；新复制的和 remote 一样也不用推。
+// 高性能模式还同步图片：剪贴板换成图片时把对应的一边记成「不是文字」（localOther、remoteOther）。
 
 export class ClipboardSync {
   /** 本机剪贴板现在的内容：上次读到的，或刚从 Windows 写进去的。undefined 表示还不知道（没给基准） */
@@ -39,6 +40,19 @@ export class ClipboardSync {
   /** fromRemote 之后写进本机剪贴板失败：本机剪贴板还是原来的 */
   remoteWriteFailed(text: string): void {
     if (this.local === text) this.local = this.beforeRemote;
+  }
+
+  /**
+   * 本机剪贴板现在不是文字了（复制了图片，或远程的图片写进了本机；高性能模式，core/stream/clipboard-image.ts）。
+   * 还没有基准时它就是基准。之后再复制和以前一样的文字也算新复制的
+   */
+  localOther(): void {
+    this.local = null;
+  }
+
+  /** Windows 剪贴板现在不是文字了（发过去了图片，或它复制了图片）：之后本机的文字和它以前的一样也要推 */
+  remoteOther(): void {
+    this.remote = null;
   }
 
   /** 读到本机剪贴板是 text：要推给 Windows 就返回 text，否则返回 null */

@@ -231,6 +231,43 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **处理**：远程桌面的剪贴板走 `SshBackend.clipboard`，桌面端由 `apps/desktop/src-tauri/src/clipboard.rs` 在主线程上直接读写 NSPasteboard；前端在 `packages/ui/src/components/rdp/local-clipboard.ts`，没有这项的平台（网页端）才用浏览器接口。终端的复制粘贴还走网页接口。
 - **还要留意**：新版 macOS 的剪贴板隐私，应用不经用户操作读通用剪贴板时，系统可能弹窗询问（苹果文档：「询问」状态下每次读都问，用户可以在系统设置中改成始终允许；见 `NSPasteboard.accessBehavior`）。`clipboard.rs` 按剪贴板的变更计数（changeCount）只在内容变了时才真的去读，自己写进去的文字也记下，读回来不再问。截至 2026-12-09 还没在所有者的 Mac 上实际看过会不会弹、弹几次。
 
+### 本机复制的文字没有同步到远程：只在「画面得到焦点」时读剪贴板不可靠（2026-12-20）
+
+- **症状**：远程桌面里 Windows 复制的能在 Mac 上粘贴，Mac 上复制的在 Windows 里粘贴不出来。所有者在高性能模式下实测：在 Mac 上复制、单击远程画面、在 Windows 里粘贴，运行记录里那段时间一次读本机剪贴板的都没有。
+- **查到哪一步**：界面当时只在画面元素得到焦点时读本机剪贴板。画面本来就有焦点时，再单击它不会再来一次焦点事件；窗口从后台回到前台时 WebKit 会给有焦点的元素补发焦点事件（查过 WebKit 源码 `FocusController.cpp` 的 `dispatchEventsOnWindowAndFocusedElement`），所以照理应当读得到。实际为什么没来，没能查实（原生窗口没法自己操作复现）。
+- **处理**：不再只靠这一个时机。`packages/ui/src/core/rdp/clipboard-watch.ts`：挂上、得到焦点、窗口回到前台、在画面上按下鼠标或按键时都去看，窗口在前台期间每秒再看一次。桌面端「看」很便宜，Rust 比对变更计数，没变不读内容。
+- **排查办法**：桌面端的运行记录（`~/Library/Logs/EverShell.log`，用 `scripts/mac-reopen.sh` 打开的才有）里每一环都有一条不含内容的记录：「本机剪贴板变了（某时机发现）」「本机复制的文字已交给……发往远程」「收到远程复制的文字，交给界面」「远程复制的文字已写进本机剪贴板」。读到了却没有「发往远程」，是界面判定不用送（和远程刚传来的一样，或是连接时的基准，见 `clipboard-sync.ts`）。Windows 组件写进剪贴板失败只记在 debug 级别，正式安装的服务看不到。
+- **教训**：只在模拟界面里验证过的输入、焦点类逻辑，在真窗口里可能根本没触发；这类功能交付前请所有者实际试一次，并且先留好能看出「触发了没有」的记录。
+
+### 高性能模式公告了剪贴板图片后，键鼠最多被扣住 1 秒（2026-12-20）
+
+- **现象（推断，未实测）**：在 Mac 上复制图片后回到远程画面，最初不到 1 秒的键盘鼠标可能稍晚生效。
+- **原因**：airhand-link 的主控端在本机公告了剪贴板文件或图片、被控端还没回「放好了」时，把之后的**所有**输入最多扣住 1 秒（`vendor/airhand/airhand-link/src/controller/mod.rs` 的 `HOLD_INPUT`、`input`），免得粘贴键赶在公告前面。主控端用 `Frontend::Browser` 时从不公告，2026-12-20 改成 `Frontend::Desktop` 同步图片以后才有。另外库每 300 毫秒才取一次要公告的图片（`CLIPBOARD_POLL`），按键那一刻才发现剪贴板变了的话，这次按键会先于公告发出。
+- **处理**：没改 vendor，接受这个行为；记在 [stream-clipboard.md](../specs/stream-clipboard.md#第-1-步施工结果2026-12-20)。真机上明显影响操作时，再考虑只在画面得到焦点、窗口回到前台时交图片。
+
+### airhand 的剪贴板文件公告撤不掉，要自己包一层（2026-12-23）
+
+- **现象（读代码得出，撤销后的行为有测试）**：airhand-link 的 `Files::withdraw`（发文字、`Command::ClipboardCleared` 时调）听起来是撤回公告，其实只是不再等对方放好。最近两个公告（`KEEP_OFFERS`，图片也算）在整个连接期间都能来取。
+- **处理**：`ClipboardSync::poll` 返回 `Clip::Files` 的那条路由库自己建 `LocalFs`，插不进手；改用 `ControllerService::offer_files` 交一个能撤销的 `Provider`（`crates/airhand-ctl/src/clip_files.rs`）。这条路不查库的同步开关，要自己查。
+- **还要留意**：剪贴板里的 `public.file-url` 可能是引用形式（`file:///.file/id=…`，据了解访达给的就是这种，没在真的剪贴板上核对过），直接当路径用时文件名会变成 `id=…`，要先用 `NSURL.filePathURL` 换。库报的 `SessionEvent::FileError` 里的文件名可能是对方请求里写的，按不可信文字处理。
+
+### 剪贴板的缓存只按变更计数认，换一种读法时会拿到旧结论（2026-12-23）
+
+- **现象（写测试时查到）**：`clipboard_read` 认不认文件要看对方能不能，同一次复制会先后按两种读法读，变更计数不变。原来认成文件时顺手把这个计数记成「没有图片」，之后不认文件、或者文件都用不了时，图片就读不出来。
+- **处理**：一种读法只写自己的缓存；认成文件时只清掉更早的图片（`forget_older_image`）。以后给读取加条件时，先看它会不会让同一个计数有两种结果。
+- **测试剪贴板不用碰通用剪贴板**：`NSPasteboard::pasteboardWithUniqueName()` 新建一个只有自己知道名字的，读写都和真的一样，用完 `releaseGlobally`（objc2 的绑定里没有，用 `msg_send!`）。
+
+### 关掉主窗口就退出时，窗口销毁那里开始的收尾可能来不及做完（2026-12-23）
+
+- **原因（读代码得出）**：窗口销毁的处理另起任务断开高性能会话，会话先从表里拿掉；`RunEvent::Exit` 紧接着来，表里已经没有它，进程直接退出，锁屏的话还没说出去。
+- **处理**：`StreamManager::shutdown` 最后等一下 `stopping` 锁，最多 1 秒。另外，`RunEvent::Exit` 里要等异步的结果时另起线程 `block_on`（`block_aside`）：在 tokio 的线程里直接 `block_on` 会崩溃。
+
+### 远程桌面工具栏滑出后不收回：指针离开的事件没来（2026-12-20）
+
+- **症状**：工具栏有时一直留在画面上方不收回（所有者报，「有概率」）。
+- **原因**：收回靠工具栏的 `pointerleave` 计时。在工具栏里展开系统的下拉列表（「画面」菜单里的分辨率）、或者工具栏在指针底下发生变化之后，指针已经在别处，页面却收不到离开事件，计时一直不开始。在模拟界面里人为只发进入、不发离开，能稳定复现。
+- **处理**：滑出期间在整个页面上盯着指针，只要它在工具栏和横条之外动了或按下了，就开始收回的计时（`ToolbarReveal.away`，`RdpToolbar.tsx`）。以后做「悬停显示、离开收回」的东西，不要只靠离开事件。
+
 ### 同步的 Tauri 命令没有 tokio 运行时，一 spawn 就整个应用闪退（2026-10-18）
 
 - **症状**：连上服务器后应用直接消失。日志：`there is no reactor running, must be called from the context of a Tokio 1.x runtime`，接着 `fatal runtime error: failed to initiate panic`。
@@ -366,7 +403,7 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **`.cargo/config.toml` 只认工作目录往上的那份**：airhand 把 crt-static 和 CMake 工具链写在 `client/src-tauri/.cargo/config.toml`，包自己目录下的这份在工作区里不生效。我们写在仓库根目录的 `.cargo/config.toml`，只对 Windows 目标生效。
 - **从 SSH 起的程序在会话 0，采集不到桌面**：要在登录用户的桌面上运行，用一次性计划任务（`schtasks /create … /it`，再 `/run`）。`/st 00:00` 会提示「开始时间早于现在，可能不会运行」，不用管，`/run` 照样立即运行。
 - **计划任务在桌面上启动控制台程序会弹黑窗口**：`evershell-host` 用 `windows_subsystem = "windows"` 不开控制台，再 `AttachConsole(ATTACH_PARENT_PROCESS)`，从命令行运行时输出照样能看到。
-- **只给一个用户用的互斥体要用 `Local\`**：普通用户默认没有在 `Global\` 下建对象的权限（airhand 的服务是系统身份，用 `Global\Airhand.Host`）。`--run` 用 `Local\EverShell.Host.Run`；第 ④ 块的服务再定。
+- **系统身份的程序不要拿命名的互斥体、事件当启动条件**（2026-12-23 改正，原来这条写反了）：普通用户**能**在 `Global\` 下建互斥体和事件，要特权的只有文件映射和符号链接（微软文档「Kernel object namespaces」）。会话进程原来用 `Global\EverShellHost.Agent` 保证只有一个，任何用户占住这个名字它就起不来。现在靠服务只起一个、管道是继承来的。只给一个用户用的仍用 `Local\`（`--run` 用 `Local\EverShell.Host.Run`），同一个会话里的程序照样能占住它。管理员程序之间要保证只有一个，用**私有命名空间**（`CreatePrivateNamespace`，边界写管理员组，`apps/host-setup/src/single.rs`）：令牌里没有启用管理员组的进程建不了也打不开，2026-12-23 用受限令牌对照过，同一个身份在 `Global\` 下建得成。
 - **日志是 UTF-8，Windows PowerShell 5 的 `Get-Content` 默认按本机代码页读**，中文全是乱码：加 `-Encoding UTF8`，或者拷回 Mac 看。
 - **`cargo build` 时传 `RUSTFLAGS` 会顶掉 `.cargo/config.toml` 里的 crt-static**，构建脚本也会被加上同样的链接参数（例如 `/MAP` 会让构建脚本链接失败）。要给被控端加链接参数时一起写上 `-C target-feature=+crt-static`，并加 `--target x86_64-pc-windows-msvc`（这样 `RUSTFLAGS` 不作用于构建脚本），产物在 `target/x86_64-pc-windows-msvc/` 下。
 - **体积**：`host-release` 7.2 MB，其中 Rust 标准库、传输加密、libopus 占了一大半；`tracing-subscriber` 的 `env-filter` 带进来约 0.2 MB 正则。要再小可以换掉 `env-filter`、去掉 OpenH264（软件编码的退路）。
@@ -398,6 +435,56 @@ russh 要求字节流能跨线程（`Send`），浏览器的 WebSocket 不行。
 - **PowerShell 等不等窗口程序**：`Start-Process … -Wait -PassThru` 会等、能拿到退出码；直接在 PowerShell 里敲窗口程序的路径不等。`cmd` 里要 `start "" /wait`。
 - **版本资源要 `rc.exe`**：Windows SDK 的，不在默认 PATH 上，vcvars64 之后才有。build.rs 找不到时只给警告。
 - **`-Filter "*.exe.*"` 会连 `*.exe` 一起匹配上**（PowerShell 的文件系统筛选按旧的 8.3 规则）：查 `.bak`、`.new` 残留要用 `Where-Object` 比全名。
+
+### 目录能不能被普通用户换掉的几件事（2026-12-23）
+
+都在 Windows 11 上实测过，做法见 [security.md](security.md#状态目录和安装包的临时文件2026-12-23)。
+
+- **「所有者是管理员组」不能说明目录是我们建的**：提升后的程序在用户的 `%TEMP%` 里建的目录，所有者就是管理员组，用户经继承有完全控制；系统服务在用户配置文件夹里建的，所有者是系统。用户能把它们挪到别处，还能改 ACL。要认来历，得在只有管理员能写的地方另存一份凭据。
+- **`%ProgramData%` 下任何用户都能建子目录**，建的人是所有者。要用就两级都自己建、自己核对。
+- **目录自己的 ACL 再严也挡不住上一级的主人**：对上一级有「删除子项」权限就能把它改名挪走。**拿 `rename` 试会误以为挪不走**：普通的改名还要 `SYNCHRONIZE` 权限，会报「拒绝访问」；用 `NtOpenFile` 只要 `DELETE` 就成了（`apps/host/src/testuser.rs` 的 `rename_like_an_attacker`，测这类问题用它）。
+- **想靠开着句柄拦住改名，要带上读内容的权限**：只要 `READ_CONTROL`、`FILE_READ_ATTRIBUTES` 的打开方式不参与共享检查，不写 `FILE_SHARE_DELETE` 也拦不住；加上 `FILE_LIST_DIRECTORY` 才行，这时各级上级也挪不走。
+- **DPAPI 的本机范围不能证明来历**：任何用户都能加密出服务解得开的内容。
+- **提升后的程序带着没提升的用户的环境**：PowerShell 自动加载模块先找用户的「文档」文件夹，连 `Test-Path` 这样的命令都能被换掉；环境变量、当前目录、程序所在文件夹里的动态库同理。以管理员身份起命令一律走 `apps/host/src/ps.rs`。
+- **进程的 `current_exe` 是启动时的路径，不跟着改名走**：文件改名以后那个路径上可能是别的文件。`GetMappedFileNameW` 给的是映像文件现在的名字。
+
+### 剪贴板文件经图标程序的几件事（2026-12-20）
+
+- **给管道的 ACL 写 `GW` 等于允许对方再建实例**（2026-12-20 查实）：对管道来说 `FILE_APPEND_DATA`（0x4）就是 `FILE_CREATE_PIPE_INSTANCE`，`GW` 在建管道时按文件的规则展开成 `FILE_GENERIC_WRITE`，里面就有这一位。图标程序的通道原来给交互式用户写的是 `GRGW`，装好的服务上读回来是 `0x12019f`（含 0x4），本机普通用户的程序因此能在服务的管道名下再开一个实例冒充服务。只想让对方读写数据时写具体的数 `0x12019b`（`pipesec::USER_PIPE_SDDL`）。测试 `pipesec::tests::restricted_token_cannot_create_a_second_instance` 用去掉管理员组和本用户的受限令牌在真管道上对照过：写 `GRGW` 能再建实例，写 `0x12019b` 被拒绝访问。
+- **打开管道时多要的权限不会被拒，建实例的权限只在建实例时检查**（2026-12-20 实测，同一个测试里试过，测完删了这两项断言）：上面那个受限令牌只有 `0x12019b`，打开管道时要 `GENERIC_WRITE`、甚至直接要 `FILE_APPEND_DATA` 都能打开。所以挡住冒充靠的是建管道一方的 ACL，打开的一方只要用得到的 `FILE_GENERIC_READ | FILE_WRITE_DATA`（`pipesec::open`）是为了少要权限，不是非这样不可。这里以前写的是「要 `GENERIC_WRITE` 会被拒绝访问」，与实测不符，已改正；用真正的交互式登录令牌没有单独测过。
+- **tokio 的命名管道 `disconnect()` 以后不要接着等下一个客户端**（2026-12-23 测试发现）：客户端一连上，tokio（mio）就替服务端读了一块放在自己手里，断开时不清掉，下一个客户端的第一次读会读到上一个人发的内容；按「谁连的」核对过身份的话就张冠李戴了。要断开一个客户端、又不想空出名字时，旧实例只留着占名字，等新实例建好再换（`pipesec::accept`）。
+- **服务端没读请求就写回答、关掉管道，客户端先写后读仍读得到那句回答**（2026-12-23 实测）：这时客户端的写会失败，别急着返回，接着读（`trayipc::ask`）。用 `DisconnectNamedPipe` 断开则读不到。
+- **占住管道名字的是服务端的句柄，客户端句柄占不住**（2026-12-23 实测，Windows 11）：服务端的句柄全部关掉（包括进程被结束）以后，哪怕还有客户端句柄没关，带 `FILE_FLAG_FIRST_PIPE_INSTANCE` 也建得成，所有者、访问控制、实例上限都是新的，不沿用旧管道的（`pipesec::tests::a_client_handle_cannot_hold_the_name`）。这时用客户端的方式去打开，得到的是 231（管道正忙），看起来像名字还占着，别据此下结论。同一个进程里刚丢掉一个连上过客户端的 tokio 服务端，十几毫秒内再建可能是「拒绝访问」（5），应当是 tokio 还没收完尾；测试里要重试，不能断言一次就成。
+- **vendor 的 `clipboard`、`clipfiles` 编进图标程序时，crate 根上要有 `winsvc`**：它们按 `crate::winsvc::is_agent()`、`crate::winsvc::clip::…` 找。图标程序的 `tray_main.rs` 用 `#[path = "shim/winsvc.rs"]` 引同一份替身，`is_agent()` 在那里永远是 false。
+- **同一个文件编进两个程序，clippy 按程序分别报「没用到」**：`clippipe` 两边都编，各自只用一半，所以在 `main.rs`、`tray_main.rs` 引它的地方加了 `#[allow(dead_code)]`；`shim/winsvc.rs` 里转出去的 `provider` 只有被控端程序用，图标程序里报「未使用的导入」，单独允许。
+- **想在 Windows 上跑 `apps/host` 的测试，放进图标程序也编的模块里**：被控端程序整包 `cargo test` 编不过（quality.md F 节），图标程序可以：`cargo test -p evershell-host --bin evershell-host-tray`。窗口程序的 `windows_subsystem = "windows"` 在测试时关掉（`cfg_attr(all(windows, not(test)), …)`），免得测试输出看不到。
+- **`scripts/win-build.sh host-package` 会覆盖 `apps/desktop/src-tauri/resources/host/`**：只想量安装包大小、不想换掉桌面端要用的那份时，照脚本里的命令手动跑「编 host-release → `evershell-host pack` → 带 `EVERSHELL_SETUP_PAYLOAD` 编 `evershell-host-setup`」三步，在 Windows 上看大小，不取回。和别人同时用那台 Windows 时，换一个 `EVERSHELL_WIN_DIR`（里面放一份改了目录的 `cargo.cmd`），免得 `sync` 删掉别人的源码、两边抢同一个编译目录。
+
+### 断开时锁屏的几件事（2026-12-23，`crates/hp-host/src/ending.rs`、`apps/host/src/lockscreen.rs`）
+
+- **`LockWorkStation` 锁的是调用进程所在的会话，在服务里调没有用**：微软文档写明只有交互桌面上的进程能调、要有人登录、还没锁着；它是异步的，返回成功只说明发起了。会话 0 的服务不在交互桌面上，所以由会话进程调（系统身份、控制台会话、`winsta0\default`，上游 airhand 的服务版也是在这样的进程里调）。没有查到微软关于系统身份的专门说明，真机上还没试过。
+- **airhand 的会话返回 `Ok` 不等于主控端主动断开**：quinn 的 `SendStream` 被丢掉时自动 `finish`，中继照样转过去，主控端出错、放弃会话时被控端也读到正常结束。要知道是不是主动断开，得让主控端另外说一声。
+- **旧版被控端收到不认识的控制请求会断开控制通道**（读帧出错就退出循环），主控端看到的是「中断」，和断网分不开。加新请求要先看 `Status` 的 `features`。
+- **会话的任务可能被整个中止**（会话进程和内嵌中继的连接断了，airhand-link 丢掉所有会话任务），`session_loop` 里 `select!` 后面的代码不会执行；会话结束要做的事放进 `Drop`。
+- **远程桌面接走控制台的会话以后别再锁它**：同一个用户用远程桌面连进来，原来的会话从屏幕上移到远程桌面里，旧的会话进程还会在里面活零点几秒，这时锁屏锁的是正在用远程桌面的人。锁之前核对本会话还是不是控制台会话。
+
+### 把远程桌面会话接到屏幕上的几件事（2026-12-23）
+
+代码在 `apps/host/src/handover.rs`。
+
+- **`\\tsclient\…` 不保证来自远程桌面连接**：普通的 UNC 路径由系统（MUP）挨个问各个网络组件，顺序是远程桌面、文件共享、WebDAV，谁先认就归谁（微软文档「Support for UNC Naming and MUP」）。远程桌面那一个不认时，按文档的顺序会轮到文件共享去网络上找叫 `tsclient` 的电脑（这一步是按文档推断的，没有实测）。拿它当「来自这条连接」的证明时，要直接写重定向器的设备名 `\\?\GLOBALROOT\Device\RdpDr\tsclient\…`：发给重定向器设备名的打开请求直接交给它，不经过挨个问的那一步（微软文档「[MUP Changes in Microsoft Windows Vista](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/mup-changes-in-microsoft-windows-vista)」，举的例子是 `\Device\LanmanRedirector\server\share`；2026-12-23 核对过，不在前面那一篇里）。对 `RdpDr` 也成立是推断：前提是它按 Vista 以后的方式登记，没有实测。`GLOBALROOT` 本身是一个 DOS 设备名，同一个用户的程序能在自己的登录会话里定义同名的遮住它，但能这么做的人本来就控制着那个桌面。
+- **这种写法在真机上试到哪一步**：同样的写法换成文件共享的重定向器（`LanmanRedirector`）能读到本机文件；`RdpDr` 在会话 0、没有远程桌面连接时回「拒绝访问」（错误码 5）。**有远程桌面连接时读不读得到虚拟盘，还没有试过。**
+- **会话的锁定标志在 Windows 7、Server 2008 R2 上是反的**（微软文档 `WTSINFOEX_LEVEL1_W`）；之后的系统 0 是锁定、1 是未锁定、0xFFFFFFFF 是不知道。
+- **停在登录界面的控制台会话**：状态是「已连接」（1）不是「活动」，用户名是空的（2026-12-23 实测）。用户名和令牌不是同时出现的，两样都没有才当作没有人登录。
+- **会话号和账户都没变，不等于还是同一条远程桌面连接**：别的电脑用同一个账户连上来会接走原来的会话。要认是不是同一条，看 `WTSINFOEX` 的 `ConnectTime`（文档写的是最近一次有客户端连上的时刻；活动的远程桌面会话上有没有值还没实测，是 0 就拒绝）。
+- **`WTSConnectSessionW` 等它做完才返回，可能要几十秒**（有人反映约 30 秒，没有实测），中间没有办法取消。凡是「多久没看到结果就当没接成」的判断，都从它返回以后算起；服务停止也要等它。
+- **锁屏只有会话里的进程能做，服务做不了**：`LockWorkStation` 锁的是调用者所在的会话。服务自己能做的是 `WTSDisconnectSession`：屏幕回到登录界面，会话和程序都保留（微软文档写明不关闭会话）。只能断屏幕上的那个，不在屏幕上的可能正被人用远程桌面连着。
+- **等用户身份的子进程时别读到管道结束为止**：同一个用户的程序能把写端复制走，读的一方会一直等。先等进程退出，再用 `PeekNamedPipe` 取现成的。
+
+### 交接期间「正在连接」的标签后面还连着远程桌面（2026-12-23）
+
+- **现象（写代码时查到）**：连接阶段在「画面」菜单里改画质，控制器会放弃这次连接、马上重连（`StreamController.restartIfLive` → `retry`）。交接期间标签也处在「正在连接」，照搬就会打断交接，白占一次被控端的限速次数。
+- **处理**：`retry()` 在交接中什么都不做，改的设置等交接完真正连接时现取。以后给「正在连接」加动作时，先想到这一段里高性能还没开始连、远程桌面还没断。
 
 ### 调试版和正式版共用所有者的真实数据
 

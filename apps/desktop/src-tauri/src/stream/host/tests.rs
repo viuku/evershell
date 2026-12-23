@@ -564,10 +564,17 @@ fn names_match_the_ui_contract() {
 mod control {
     use std::sync::{Mutex, OnceLock};
 
-    use airhand_ctl::control::{Display, Mode, Request, Response, Scale, codes};
+    use airhand_ctl::control::{Display, HANDOVER_DRIVE, HANDOVER_FILE, HANDOVER_TEXT_LEN, HandoverToken, Mode, Request, Response, Scale, codes};
     use hp_host::ControlHandler;
 
-    use super::super::remote::{self, RemoteDisplayChange, Size};
+    use super::super::drive::{DriveHost, DriveSink};
+    use super::super::handover;
+    use super::super::remote::{self, HandOver, Refused, RemoteDisplayChange, Size};
+    use crate::rdp::DriveUpdate;
+    use crate::stream::manager::{StreamManager, introduce};
+    use crate::stream::session::{Active, BoxFut, Core, Event, Screen as Screen_, StatsReply, ViewRect};
+    use crate::stream::video::{EncodedFrame, Submit, VideoEvent};
+    use crate::stream::view::Rect;
     use super::*;
 
     /// 假被控端那台显示器
@@ -577,6 +584,19 @@ mod control {
         changed: bool,
         /// 头几次改动回 no-session（会话刚建立）
         no_session: u32,
+        /// 会哪些后来加的事（旧版组件是空的）
+        features: Vec<String>,
+        /// 收到的「断开时锁屏」请求
+        lock_requests: Vec<Request>,
+        /// 收到「要走了」时怎么回答
+        leaving_reply: Response,
+        /// 收到「要走了」、交接时不回答
+        mute: bool,
+        /// 收到的交接口令，和给它的回答
+        handovers: Vec<HandoverToken>,
+        handover_reply: Response,
+        /// 有值时照真的被控端做第二道核对：从远程桌面的虚拟盘读口令文件，和请求里的一样才按 `handover_reply` 回答
+        handover_drive: Option<FakeDrive>,
     }
 
     fn display(s: &Screen) -> Display {
@@ -598,12 +618,15 @@ mod control {
         let authenticator: AuthenticatorFactory = Arc::new(move || Box::new(NtlmTestAuthenticator::new(accounts.clone(), counter.clone())));
         let mut cfg = HostConfig::new(CertStore::Memory, authenticator, Arc::new(MemoryPairedStore::default()), Arc::new(MemoryHostKeyStore::default()));
         cfg.listen = (Ipv4Addr::LOCALHOST, 0).into();
-        let screen = Arc::new(Mutex::new(Screen { mode: Mode { width: 2560, height: 1440, hz: 60 }, scale: 100, changed: false, no_session }));
+        let screen = Arc::new(Mutex::new(Screen { mode: Mode { width: 2560, height: 1440, hz: 60 }, scale: 100, changed: false, no_session, features: Response::all_features(), lock_requests: Vec::new(), leaving_reply: Response::Left { locked: true }, mute: false, handovers: Vec::new(), handover_reply: Response::Done, handover_drive: None }));
         let cell: Arc<OnceLock<Arc<HostCore>>> = Arc::default();
         let (sc, cc) = (screen.clone(), cell.clone());
-        let handler: ControlHandler = Arc::new(move |key, req| {
+        let handler: ControlHandler = Arc::new(move |hp_host::Caller { key, .. }, req| {
             let (sc, cc) = (sc.clone(), cc.clone());
             Box::pin(async move {
+                if matches!(req, Request::Leaving | Request::HandOver { .. }) && sc.lock().unwrap().mute {
+                    std::future::pending::<()>().await;
+                }
                 let mut s = sc.lock().unwrap();
                 let busy = |s: &mut Screen| {
                     if s.no_session > 0 {
@@ -618,9 +641,10 @@ mod control {
                         program_version: hp_host::PROGRAM_VERSION.into(),
                         airhand_version: hp_enroll::AIRHAND_VERSION.into(),
                         session_active: true,
+                        features: s.features.clone(),
                     },
                     Request::Displays => Response::Displays(vec![display(&s)]),
-                    Request::SetScale { .. } | Request::SetMode { .. } if busy(&mut s) => Response::error(codes::NO_SESSION, "还没有会话"),
+                    Request::SetScale { .. } | Request::SetMode { .. } | Request::LockOnDisconnect { .. } if busy(&mut s) => Response::error(codes::NO_SESSION, "还没有会话"),
                     Request::SetScale { display, percent } => {
                         if display != "gpu0-src0" {
                             Response::error(codes::NO_DISPLAY, "x")
@@ -646,6 +670,19 @@ mod control {
                         s.scale = 100;
                         s.changed = false;
                         Response::Done
+                    }
+                    Request::LockOnDisconnect { .. } => {
+                        s.lock_requests.push(req);
+                        Response::Done
+                    }
+                    Request::Leaving => {
+                        s.lock_requests.push(req);
+                        s.leaving_reply.clone()
+                    }
+                    Request::HandOver { token } => {
+                        let matches = s.handover_drive.as_ref().is_none_or(|d| d.file(HANDOVER_FILE).as_deref().and_then(HandoverToken::parse).as_ref() == Some(&token));
+                        s.handovers.push(token);
+                        if matches { s.handover_reply.clone() } else { Response::error(codes::DENIED, "x") }
                     }
                     Request::RevokeSelf => {
                         let _ = cc.get().unwrap().revoke(&key);
@@ -707,6 +744,577 @@ mod control {
         let r = hub.attach_remote("h1", "127.0.0.1", &c).unwrap();
         let e = r.set_remote_display(&RemoteDisplayChange { scale: Some(125), resolution: None }).await.unwrap_err();
         assert_eq!(e, remote::code_text(codes::NO_SESSION));
+    }
+
+    /// 断开时锁屏：设置遇到 no-session 会重试；断开前说一声，被控端接受了就不用发 Win+L
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_host_takes_over_locking() {
+        let (core, screen) = start_with_control(2);
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let hub = HostHub::default();
+        let r = hub.attach_remote("h1", "127.0.0.1", &c).unwrap();
+        assert!(!r.leave().await, "还没设过：照旧发 Win+L");
+        assert!(r.set_lock_on_disconnect(true).await);
+        assert!(r.leave().await);
+        assert_eq!(screen.lock().unwrap().lock_requests, [Request::LockOnDisconnect { lock: true }, Request::Leaving]);
+        assert!(!r.leave().await, "只说一次");
+        r.close().await;
+
+        // 设的是不锁：也告诉被控端（重连时它会沿用原来的），断开前不用说
+        let r = hub.attach_remote("h2", "127.0.0.1", &c).unwrap();
+        assert!(r.set_lock_on_disconnect(false).await);
+        assert!(!r.leave().await);
+        assert_eq!(screen.lock().unwrap().lock_requests.last(), Some(&Request::LockOnDisconnect { lock: false }));
+    }
+
+    /// 只有对方明确说锁上了才不发 Win+L：说没锁、没有会话、含糊的「完成」都照旧发
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_an_explicit_locked_answer_replaces_the_lock_keys() {
+        let (core, screen) = start_with_control(0);
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let hub = HostHub::default();
+        let cases = [
+            (Response::Left { locked: true }, true),
+            (Response::Left { locked: false }, false),
+            (Response::Done, false),
+            (Response::error(codes::NO_SESSION, "x"), false),
+        ];
+        for (reply, want) in cases {
+            screen.lock().unwrap().leaving_reply = reply.clone();
+            let r = hub.attach_remote("h1", "127.0.0.1", &c).unwrap();
+            assert!(r.set_lock_on_disconnect(true).await);
+            assert_eq!(r.leave().await, want, "{reply:?}");
+            r.close().await;
+        }
+    }
+
+    /// 旧版组件不会：不发它不认识的请求，控制通道照常能用，调用方退回发 Win+L
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_old_host_falls_back_to_lock_keys() {
+        let (core, screen) = start_with_control(0);
+        screen.lock().unwrap().features.clear();
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let hub = HostHub::default();
+        let r = hub.attach_remote("h1", "127.0.0.1", &c).unwrap();
+        assert!(!r.set_lock_on_disconnect(true).await);
+        assert!(!r.leave().await);
+        assert!(screen.lock().unwrap().lock_requests.is_empty());
+        assert!(r.remote_display().await.is_ok());
+    }
+
+    /// 能不能粘贴本机公告的文件按 `features` 说的；同一次连接只问一次，重新连接以后重新问；控制通道连不上时不知道
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clipboard_files_follow_the_host_features() {
+        let (core, screen) = start_with_control(0);
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let hub = HostHub::default();
+        let r = hub.attach_remote("h1", "127.0.0.1", &c).unwrap();
+        assert_eq!(r.clipboard_files().await, Some(true));
+        // 只会锁屏的那一版
+        screen.lock().unwrap().features = vec![Response::LOCK_ON_DISCONNECT.into()];
+        assert_eq!(r.clipboard_files().await, Some(true), "这次连接问过了");
+        let r = hub.attach_remote("h2", "127.0.0.1", &c).unwrap();
+        assert_eq!(r.clipboard_files().await, Some(false));
+        assert!(r.set_lock_on_disconnect(true).await);
+        // 会话结束以后，后台没做完的不再把控制通道连回来
+        r.close().await;
+        assert!(r.remote_display().await.is_err());
+        let r = hub.attach_remote("h3", "127.0.0.1", &c).unwrap();
+        r.close().await;
+        assert_eq!(r.clipboard_files().await, None);
+    }
+
+    /// 只记下断开时被控端接没接手的假会话
+    struct FakeSession {
+        id: String,
+        /// close、abandon 各收到的 `host_locked`
+        ended: Arc<Mutex<Vec<(&'static str, bool)>>>,
+    }
+
+    impl Active for FakeSession {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn owner(&self) -> &str {
+            "main"
+        }
+        fn input(&self, _: Vec<serde_json::Value>) {}
+        fn type_text(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_clipboard(&self, _: String) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_clipboard_image(&self, _: airhand_ctl::Bytes, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_clipboard_files(&self, _: Vec<std::path::PathBuf>) -> BoxFut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_clipboard_files(&self) {}
+        fn receive_clipboard_images(&self, _: bool) {}
+        fn stop_clipboard(&self) {}
+        fn set_view(&self, _: ViewRect) {}
+        fn apply_settings(&self, _: serde_json::Value) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn stats(&self) -> StatsReply {
+            StatsReply { bytes: 0, frames: 0, latency_ms: None }
+        }
+        fn close(&self, host_locked: bool) -> BoxFut<'_, ()> {
+            self.ended.lock().unwrap().push(("close", host_locked));
+            Box::pin(async {})
+        }
+        fn abandon(&self, host_locked: bool) {
+            self.ended.lock().unwrap().push(("abandon", host_locked));
+        }
+        fn is_done(&self) -> bool {
+            false
+        }
+    }
+
+    struct NoScreen;
+
+    impl Screen_ for NoScreen {
+        fn start_video(&self, _: Box<dyn Fn(VideoEvent) + Send + Sync>) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&self, _: EncodedFrame) -> Submit {
+            Submit::NeedKeyframe
+        }
+        fn start_audio(&self, _: u32) {}
+        fn audio(&self, _: Option<&[u8]>) {}
+        fn presented(&self) -> u64 {
+            0
+        }
+        fn place(&self, _: Rect, _: bool) {}
+        fn stop(&self) {}
+    }
+
+    /// 连上以后该说的说了、该问的问了；断开和退出应用之前都先请被控端锁屏，它接手了会话就不再发 Win+L。
+    /// 旧版组件、设的是不锁时，会话那边照自己的设置办
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_manager_asks_the_host_before_disconnecting() {
+        // (组件会的, 设置, 被控端接手, 界面收到的「能粘贴文件」, 被控端收到的请求)
+        let lock = |lock| Request::LockOnDisconnect { lock };
+        let cases = [
+            (Response::all_features(), true, true, true, vec![lock(true), Request::Leaving]),
+            (Response::all_features(), false, false, true, vec![lock(false)]),
+            (Vec::new(), true, false, false, vec![]),
+            (Vec::new(), false, false, false, vec![]),
+        ];
+        for (features, want_lock, host_locked, files, requests) in cases {
+            for quit in [false, true] {
+                let (core, screen) = start_with_control(0);
+                screen.lock().unwrap().features = features.clone();
+                let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+                let manager = StreamManager::default();
+                let ended = Arc::new(Mutex::new(Vec::new()));
+                manager.insert(Arc::new(FakeSession { id: "h1".into(), ended: ended.clone() }));
+                let remote = manager.host().attach_remote("h1", "127.0.0.1", &c).unwrap();
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let sink = events.clone();
+                let ui = Core::new(Arc::new(NoScreen), Box::new(move |e| sink.lock().unwrap().push(e)));
+                introduce(remote, ui, want_lock).await;
+                assert_eq!(*events.lock().unwrap(), [Event::ClipboardFiles(files)]);
+                if quit {
+                    // 在 tokio 的线程上调也不崩溃
+                    manager.shutdown();
+                } else {
+                    manager.close("h1", "main").await.unwrap();
+                }
+                assert_eq!(*ended.lock().unwrap(), [(if quit { "abandon" } else { "close" }, host_locked)]);
+                assert_eq!(screen.lock().unwrap().lock_requests, requests);
+            }
+        }
+    }
+
+    /// 控制通道不通：照旧由会话发 Win+L，界面收不到「能粘贴文件」
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unreachable_control_channel_changes_nothing() {
+        let (core, _screen) = start_with_control(0);
+        let mut c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        c.relay_fingerprint = "00".repeat(32);
+        let manager = StreamManager::default();
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        manager.insert(Arc::new(FakeSession { id: "h1".into(), ended: ended.clone() }));
+        let remote = manager.host().attach_remote("h1", "127.0.0.1", &c).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let ui = Core::new(Arc::new(NoScreen), Box::new(move |e| sink.lock().unwrap().push(e)));
+        introduce(remote, ui, true).await;
+        assert!(events.lock().unwrap().is_empty());
+        manager.close("h1", "main").await.unwrap();
+        assert_eq!(*ended.lock().unwrap(), [("close", false)]);
+    }
+
+    /// 被控端没有回音：断开不被拖住
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn leaving_does_not_hold_up_the_disconnect() {
+        let (core, screen) = start_with_control(0);
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let hub = HostHub::default();
+        let r = hub.attach_remote("h1", "127.0.0.1", &c).unwrap();
+        assert!(r.set_lock_on_disconnect(true).await);
+        screen.lock().unwrap().mute = true;
+        let began = std::time::Instant::now();
+        assert!(!r.leave().await);
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    /// 交接：口令原样送到，各种原因分得开，同一条通道之后照常能用
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hand_over_reports_what_the_host_said() {
+        let (core, screen) = start_with_control(0);
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        // 高性能会话还没有连：临时的一个
+        let r = remote::RemoteControl::new("127.0.0.1", &c, String::new(), remote::Natives::default());
+        let token = HandoverToken::generate();
+        assert_eq!(r.hand_over(&token).await, HandOver::Done);
+        assert_eq!(screen.lock().unwrap().handovers, std::slice::from_ref(&token));
+        let cases = [
+            (codes::NOT_FOUND, Refused::NotFound),
+            (codes::LOCKED, Refused::Locked),
+            (codes::BUSY, Refused::Busy),
+            (codes::DENIED, Refused::Denied),
+            (codes::UNAVAILABLE, Refused::Unavailable),
+            (codes::RATE_LIMITED, Refused::RateLimited),
+            ("something-new", Refused::Other),
+        ];
+        for (code, want) in cases {
+            screen.lock().unwrap().handover_reply = Response::error(code, "x");
+            assert_eq!(r.hand_over(&token).await, HandOver::Refused(want));
+        }
+        assert!(r.remote_display().await.is_ok());
+        // 已经结束的不再连
+        r.close().await;
+        let before = screen.lock().unwrap().handovers.len();
+        assert_eq!(r.hand_over(&token).await, HandOver::Unreachable);
+        assert_eq!(screen.lock().unwrap().handovers.len(), before);
+    }
+
+    /// 旧版组件不会：不发请求。控制通道连不上：说连不上
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hand_over_is_not_sent_to_an_old_host() {
+        let (core, screen) = start_with_control(0);
+        screen.lock().unwrap().features = vec![Response::LOCK_ON_DISCONNECT.into(), Response::CLIPBOARD_FILES.into()];
+        let mut c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let r = remote::RemoteControl::new("127.0.0.1", &c, String::new(), remote::Natives::default());
+        let token = HandoverToken::generate();
+        assert_eq!(r.hand_over(&token).await, HandOver::Unsupported);
+        assert!(screen.lock().unwrap().handovers.is_empty());
+        // 组件更新以后同一个对象也认得出来
+        screen.lock().unwrap().features = Response::all_features();
+        assert_eq!(r.hand_over(&token).await, HandOver::Done);
+
+        c.relay_fingerprint = "00".repeat(32);
+        let r = remote::RemoteControl::new("127.0.0.1", &c, String::new(), remote::Natives::default());
+        assert_eq!(r.hand_over(&token).await, HandOver::Unreachable);
+    }
+
+    /// 等的时候取消：通道不再留着，之后重新连
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hand_over_can_be_cancelled() {
+        let (core, screen) = start_with_control(0);
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let r = remote::RemoteControl::new("127.0.0.1", &c, String::new(), remote::Natives::default());
+        screen.lock().unwrap().mute = true;
+        let token = HandoverToken::generate();
+        assert!(tokio::time::timeout(Duration::from_secs(1), r.hand_over(&token)).await.is_err());
+        screen.lock().unwrap().mute = false;
+        assert_eq!(r.hand_over(&token).await, HandOver::Done);
+        assert_eq!(screen.lock().unwrap().handovers.len(), 1);
+    }
+
+    // ---------- 交接的整个流程（handover.rs） ----------
+
+    /// 公布虚拟盘以后 Windows 怎么回
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer {
+        Accept,
+        Reject,
+        /// 没有任何回音（禁用了驱动器重定向时可能这样）
+        Silent,
+        /// 远程桌面随即断开：回调被丢掉
+        Disconnect,
+        /// 远程桌面已经不在了：放不上去
+        Gone,
+    }
+
+    #[derive(Default)]
+    struct DriveState {
+        files: Vec<(String, Vec<u8>)>,
+        sink: Option<Arc<DriveSink>>,
+        begun: usize,
+        parked: usize,
+    }
+
+    #[derive(Clone)]
+    struct FakeDrive {
+        answer: Answer,
+        st: Arc<Mutex<DriveState>>,
+    }
+
+    impl FakeDrive {
+        fn new(answer: Answer) -> Self {
+            Self { answer, st: Arc::default() }
+        }
+
+        fn file(&self, name: &str) -> Option<Vec<u8>> {
+            self.st.lock().unwrap().files.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())
+        }
+
+        /// 放过一次口令，并且已经拿掉了
+        fn withdrawn(&self) -> bool {
+            let st = self.st.lock().unwrap();
+            st.begun == 1 && st.parked == 1 && st.files.is_empty() && st.sink.is_none()
+        }
+    }
+
+    impl DriveHost for FakeDrive {
+        fn begin(&self, files: Vec<(String, Vec<u8>)>, sink: DriveSink) -> Result<(), String> {
+            let sink = Arc::new(sink);
+            {
+                let mut st = self.st.lock().unwrap();
+                st.begun += 1;
+                if self.answer == Answer::Gone {
+                    return Err("会话不存在或已关闭".into());
+                }
+                st.files = files;
+                st.sink = (self.answer != Answer::Disconnect).then(|| sink.clone());
+            }
+            match self.answer {
+                // 先来一条无关的进度：不能当成已接受
+                Answer::Accept => {
+                    sink(DriveUpdate::Progress { lines: Vec::new() });
+                    sink(DriveUpdate::Accepted);
+                }
+                Answer::Reject => sink(DriveUpdate::Rejected),
+                Answer::Silent | Answer::Disconnect | Answer::Gone => {}
+            }
+            Ok(())
+        }
+
+        fn replace(&self, _: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+            unreachable!("交接不换文件")
+        }
+
+        fn release(&self) {
+            unreachable!("交接不留文件")
+        }
+
+        fn park(&self) {
+            let mut st = self.st.lock().unwrap();
+            st.files.clear();
+            st.sink = None;
+            st.parked += 1;
+        }
+
+        fn type_run_command(&self, _: &'static str) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            unreachable!("交接不输入命令")
+        }
+    }
+
+    /// 把运行记录收下来，核对口令没有写进去。整个测试进程只能装一个，别的测试的记录也会进来
+    struct LogTrap(Mutex<Vec<String>>);
+
+    impl log::Log for LogTrap {
+        fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+            m.target().starts_with("evershell")
+        }
+        fn log(&self, r: &log::Record<'_>) {
+            if self.enabled(r.metadata()) {
+                self.0.lock().unwrap().push(r.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static LOGS: LogTrap = LogTrap(Mutex::new(Vec::new()));
+
+    /// 会话号是 `tag` 的那几行
+    fn logs_of(tag: &str) -> Vec<String> {
+        LOGS.0.lock().unwrap().iter().filter(|l| l.starts_with(&format!("[{tag}]"))).cloned().collect()
+    }
+
+    fn trap_logs() {
+        if log::set_logger(&LOGS).is_ok() {
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+    }
+
+    const DRIVE_WAIT: Duration = Duration::from_millis(300);
+
+    /// 起假被控端、登记好，备好临时的控制通道；被控端照着 `drive` 核对口令
+    async fn ready_to_hand_over(drive: &FakeDrive) -> (Arc<HostCore>, Arc<Mutex<Screen>>, remote::RemoteControl) {
+        trap_logs();
+        let (core, screen) = start_with_control(0);
+        screen.lock().unwrap().handover_drive = Some(drive.clone());
+        let c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        let r = remote::RemoteControl::new("127.0.0.1", &c, String::new(), remote::Natives::default());
+        (core, screen, r)
+    }
+
+    /// 接成了：被控端从虚拟盘读到的和请求里的一样；之后口令从盘上拿掉，临时通道关掉；口令不在运行记录里
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn handing_over_puts_the_token_on_the_drive_and_takes_it_away() {
+        let drive = FakeDrive::new(Answer::Accept);
+        let (_core, screen, r) = ready_to_hand_over(&drive).await;
+        let hub = HostHub::default();
+        assert!(handover::hand_over_exclusive(&hub, &drive, &r, "ho-ok", &JobCancel::new(), DRIVE_WAIT).await);
+        assert!(drive.withdrawn());
+        let token = screen.lock().unwrap().handovers[0].text();
+        assert!(r.remote_display().await.is_err(), "临时通道已经关掉，不再连");
+        let logs = logs_of("ho-ok");
+        for step in ["开始交接", "口令已放到虚拟盘", "对方已接受虚拟盘", "被控端：已接管"] {
+            assert!(logs.iter().any(|l| l.contains(step)), "运行记录里没有「{step}」：{logs:?}");
+        }
+        assert!(!LOGS.0.lock().unwrap().iter().any(|l| l.contains(&token)), "口令进了运行记录");
+        // 虚拟盘放开了，之后能安装组件
+        assert!(hub.claim_host_job("ho-ok").is_some());
+    }
+
+    /// 每次的口令都是新的
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_hand_over_uses_a_new_token() {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let drive = FakeDrive::new(Answer::Accept);
+            let (_core, screen, r) = ready_to_hand_over(&drive).await;
+            assert!(handover::hand_over(&drive, &r, "ho-new", &JobCancel::new(), DRIVE_WAIT).await);
+            seen.push(screen.lock().unwrap().handovers[0].clone());
+        }
+        assert!(seen[0] != seen[1]);
+    }
+
+    /// 虚拟盘被拒、没有回音、远程桌面断了、放不上去：退回，不发请求，口令不留在盘上
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_request_is_sent_unless_windows_accepts_the_drive() {
+        let cases = [
+            (Answer::Reject, "ho-reject", "对方未接受虚拟盘（被拒绝），退回"),
+            (Answer::Silent, "ho-silent", "对方未接受虚拟盘（没有回音），退回"),
+            (Answer::Disconnect, "ho-cut", "对方未接受虚拟盘（远程桌面已断开），退回"),
+            (Answer::Gone, "ho-gone", "口令无法放到虚拟盘，退回"),
+        ];
+        for (answer, tag, line) in cases {
+            let drive = FakeDrive::new(answer);
+            let (_core, screen, r) = ready_to_hand_over(&drive).await;
+            let began = std::time::Instant::now();
+            assert!(!handover::hand_over(&drive, &r, tag, &JobCancel::new(), DRIVE_WAIT).await);
+            assert!(began.elapsed() < Duration::from_secs(3), "{tag} 等得太久");
+            assert!(screen.lock().unwrap().handovers.is_empty(), "{tag} 发了请求");
+            assert!(drive.withdrawn(), "{tag} 口令还在盘上");
+            assert!(logs_of(tag).iter().any(|l| l.contains(line)), "{:?}", logs_of(tag));
+        }
+    }
+
+    /// 被控端拒绝、不会、连不上：退回，只问一次，口令照样拿掉
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refusals_fall_back_and_still_take_the_token_away() {
+        let drive = FakeDrive::new(Answer::Accept);
+        let (_core, screen, r) = ready_to_hand_over(&drive).await;
+        screen.lock().unwrap().handover_reply = Response::error(codes::LOCKED, "x");
+        assert!(!handover::hand_over(&drive, &r, "ho-locked", &JobCancel::new(), DRIVE_WAIT).await);
+        assert_eq!(screen.lock().unwrap().handovers.len(), 1, "不重发");
+        assert!(drive.withdrawn());
+        assert!(logs_of("ho-locked").iter().any(|l| l.contains("拒绝（locked）")));
+
+        let drive = FakeDrive::new(Answer::Accept);
+        let (_core, screen, r) = ready_to_hand_over(&drive).await;
+        screen.lock().unwrap().features = vec![Response::LOCK_ON_DISCONNECT.into()];
+        assert!(!handover::hand_over(&drive, &r, "ho-old", &JobCancel::new(), DRIVE_WAIT).await);
+        assert!(screen.lock().unwrap().handovers.is_empty());
+        assert!(drive.withdrawn());
+        assert!(logs_of("ho-old").iter().any(|l| l.contains("不支持")));
+
+        let drive = FakeDrive::new(Answer::Accept);
+        let (core, _screen, _) = ready_to_hand_over(&drive).await;
+        let mut c = enroll_as(core.local_addr().port(), USER, GOOD_PW, None).await.unwrap();
+        c.relay_fingerprint = "00".repeat(32);
+        let r = remote::RemoteControl::new("127.0.0.1", &c, String::new(), remote::Natives::default());
+        assert!(!handover::hand_over(&drive, &r, "ho-down", &JobCancel::new(), DRIVE_WAIT).await);
+        assert!(drive.withdrawn());
+        assert!(logs_of("ho-down").iter().any(|l| l.contains("不通")));
+    }
+
+    /// 虚拟盘正给安装组件用着：直接退回，盘上的东西一点不动
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_drive_is_left_alone() {
+        let drive = FakeDrive::new(Answer::Accept);
+        let (_core, screen, r) = ready_to_hand_over(&drive).await;
+        let hub = HostHub::default();
+        let installing = hub.claim_host_job("ho-busy").unwrap();
+        assert!(!handover::hand_over_exclusive(&hub, &drive, &r, "ho-busy", &JobCancel::new(), DRIVE_WAIT).await);
+        assert!(screen.lock().unwrap().handovers.is_empty());
+        {
+            let st = drive.st.lock().unwrap();
+            assert_eq!((st.begun, st.parked), (0, 0));
+        }
+        drop(installing);
+        assert!(handover::hand_over_exclusive(&hub, &drive, &r, "ho-busy", &JobCancel::new(), DRIVE_WAIT).await);
+    }
+
+    /// 取消：等被控端回答时、等虚拟盘时、一开始就取消的，都马上返回；口令不留在盘上
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_takes_the_token_away_at_once() {
+        // 等被控端回答时
+        let drive = FakeDrive::new(Answer::Accept);
+        let (_core, screen, r) = ready_to_hand_over(&drive).await;
+        screen.lock().unwrap().mute = true;
+        let cancel = JobCancel::new();
+        let (d2, c2) = (drive.clone(), cancel.clone());
+        let task = tokio::spawn(async move { handover::hand_over(&d2, &r, "ho-cancel", &c2, DRIVE_WAIT).await });
+        let waiting = async {
+            while !logs_of("ho-cancel").iter().any(|l| l.contains("正在请求被控端")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap();
+        assert!(drive.file(HANDOVER_FILE).is_some(), "等回答期间口令要留在盘上");
+        cancel.cancel();
+        assert!(!tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap());
+        assert!(drive.withdrawn());
+
+        // 等虚拟盘时
+        let drive = FakeDrive::new(Answer::Silent);
+        let (_core, _screen, r) = ready_to_hand_over(&drive).await;
+        let cancel = JobCancel::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c2.cancel();
+        });
+        let run = handover::hand_over(&drive, &r, "ho-cancel2", &cancel, Duration::from_secs(60));
+        assert!(!tokio::time::timeout(Duration::from_secs(2), run).await.unwrap());
+        assert!(drive.withdrawn());
+
+        // 一开始就取消：口令根本没放上去
+        let drive = FakeDrive::new(Answer::Accept);
+        let (_core, screen, r) = ready_to_hand_over(&drive).await;
+        assert!(!handover::hand_over(&drive, &r, "ho-cancel3", &cancel, DRIVE_WAIT).await);
+        assert_eq!(drive.st.lock().unwrap().begun, 0);
+        assert!(screen.lock().unwrap().handovers.is_empty());
+    }
+
+    /// 命令的名字、参数两边一致
+    #[test]
+    fn hand_over_names_match_the_ui_contract() {
+        let types = include_str!("../../../../../../packages/ui/src/types.ts");
+        assert!(types.contains("handOver?(host: string, via: StreamVia, credential: string, signal?: AbortSignal): Promise<boolean>;"));
+        let backend = include_str!("../../../../src/tauri-backend.ts");
+        for text in ["'stream_hand_over'", "'stream_hand_over_cancel'", "handOverId"] {
+            assert!(backend.contains(text), "tauri-backend.ts 里没有 {text}");
+        }
+    }
+
+    /// 口令文件放得进虚拟盘，盘名两边一致
+    #[test]
+    fn the_handover_file_fits_the_virtual_drive() {
+        use rdp_core::drive::{DRIVE_NAME, DriveFiles};
+        assert_eq!(HANDOVER_DRIVE, DRIVE_NAME);
+        let text = HandoverToken::generate().text().into_bytes();
+        assert_eq!(text.len(), HANDOVER_TEXT_LEN);
+        assert!(DriveFiles::new(vec![(HANDOVER_FILE.into(), text)]).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

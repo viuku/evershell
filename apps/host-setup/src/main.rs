@@ -7,12 +7,16 @@
 //! 不带参数：安装（已装就升级，状态保留），结束时弹一个系统的提示框说明结果；`/quiet` 不弹任何窗口，只靠退出码；
 //! `/uninstall` 卸载（连状态一起删）。退出码见 [`explain`]（和被控端 `install` / `uninstall` 的一致）。
 //!
-//! 做法：自己带「要管理员」的清单。先占一个全局互斥体（同时启动的第二个直接退出，退出码 4）；把嵌着的两个程序解压到
-//! 一个只许系统和管理员访问的临时目录，按 SHA-256 核对，连同自己的一份拷贝；然后运行解出来的
+//! 做法：自己带「要管理员」的清单。同时只运行一个（见 single.rs，第二个直接退出，退出码 4）；把嵌着的两个程序解压到
+//! 一个普通用户写不了、也换不掉的临时目录（见 workdir.rs），按 SHA-256 核对，连同自己的一份拷贝；然后运行解出来的
 //! `evershell-host.exe install --setup <自己的拷贝>`（或 `uninstall`），回滚、核对都在那里做；最后删掉临时目录。
 //! **从网络位置启动**（远程桌面的 `\\tsclient\…`）：链接时带了 `/SWAPRUN:NET`，Windows 启动时就把整个程序读进本机；
 //! 一开始就把自己拷进本机的临时目录，之后不再碰原来的位置，共享断了也不影响安装。
-//! 过程记在 `%TEMP%\EverShellHostSetup.log`（不含机密）。
+//! 过程记在 `%SystemRoot%\Temp\EverShellHostSetup.log`（不含机密）。
+//!
+//! **运行它的那个用户的东西都不可信**：安装包是提升后的管理员身份，而 `%TEMP%`、下载文件夹、当前目录、环境变量归没提升的
+//! 那个用户，他的普通程序都能改。所以不往 `%TEMP%` 写，动态库只从系统目录加载（build.rs 的 `/DEPENDENTLOADFLAG` 管
+//! 启动时加载的，[`imp::run`] 开头那一句管之后的），拷贝自己时按正在运行的映像找文件（见 workdir.rs）。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -27,32 +31,43 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod single;
+#[cfg(windows)]
+mod workdir;
+
+/// 只许系统和管理员动的目录：和被控端程序共用一份代码
+#[cfg(windows)]
+#[path = "../../host/src/dirs.rs"]
+#[allow(dead_code)]
+mod dirs;
+#[cfg(windows)]
+#[path = "../../host/src/sddl.rs"]
+mod sddl;
+#[cfg(all(windows, test))]
+#[path = "../../host/src/testuser.rs"]
+mod testuser;
+
+#[cfg(windows)]
 mod imp {
     use std::io::Write;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
 
     use sha2::{Digest, Sha256};
-    use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HLOCAL, HWND, LPARAM, LocalFree, WPARAM,
-    };
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::Storage::Compression::{
         COMPRESS_ALGORITHM_LZMS, CloseDecompressor, CreateDecompressor, DECOMPRESSOR_HANDLE,
         Decompress,
     };
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-    use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId, MB_ICONERROR, MB_ICONINFORMATION,
         MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW, WM_CLOSE,
     };
-    use windows::core::{BOOL, HSTRING, PCWSTR};
+    use windows::core::{BOOL, HSTRING};
+
+    use crate::workdir;
 
     const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/evershell-host.exe.lzms"));
     const TRAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/evershell-host-tray.exe.lzms"));
@@ -183,19 +198,12 @@ mod imp {
         }
     }
 
-    /// 日志：%TEMP%\EverShellHostSetup.log
+    /// 日志：%SystemRoot%\Temp\EverShellHostSetup.log
     struct Log(Option<std::fs::File>);
 
     impl Log {
         fn open() -> Self {
-            let p = std::env::temp_dir().join("EverShellHostSetup.log");
-            Self(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
-                    .ok(),
-            )
+            Self(workdir::open_log().ok())
         }
         fn line(&mut self, s: &str) {
             if let Some(f) = &mut self.0 {
@@ -208,6 +216,7 @@ mod imp {
     }
 
     pub fn run() -> i32 {
+        workdir::only_system_libraries();
         let mut log = Log::open();
         let a = args();
         log.line(&format!(
@@ -228,66 +237,40 @@ mod imp {
             return finish(&mut log, 2, "");
         };
         // 同时只运行一个安装包
-        let _single =
-            match unsafe { CreateMutexW(None, true, &HSTRING::from("Global\\EverShellHostSetup")) }
-            {
-                Ok(h) if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS => Some(h),
-                Ok(h) => {
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                    log.line("已经有一个安装程序在运行，退出");
-                    return ALREADY_RUNNING;
-                }
-                Err(_) => None,
-            };
+        let _single = match crate::single::acquire() {
+            Ok(Some(s)) => Some(s),
+            Ok(None) => {
+                log.line("已经有一个安装程序在运行，退出");
+                return ALREADY_RUNNING;
+            }
+            // 系统接口出错：照常继续，不因为它装不了
+            Err(e) => {
+                log.line(&format!("无法确认是否已有安装程序在运行：{e}"));
+                None
+            }
+        };
         if MANIFEST.is_empty() || HOST.is_empty() {
             return finish(&mut log, BROKEN, "");
         }
-        let dir = match work_dir() {
+        let work = match workdir::WorkDir::create() {
             Ok(d) => d,
-            Err(e) => return finish(&mut log, EXTRACT, &e),
+            Err(e) => {
+                log.line(&format!("无法建立临时目录：{e}"));
+                return finish(&mut log, EXTRACT, &e);
+            }
         };
-        let code = match extract(&dir, &mut log) {
-            Ok(()) => run_child(&dir, &a, &mut log),
+        let code = match extract(work.path(), &mut log) {
+            Ok(()) => run_child(work.path(), &a, &mut log),
             Err((code, e)) => {
                 log.line(&format!("解压失败：{e}"));
                 Err((code, e))
             }
         };
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(work); // 连同里面的东西一起删掉
         match code {
             Ok(()) => finish(&mut log, 0, ""),
             Err((c, detail)) => finish(&mut log, c, &detail),
         }
-    }
-
-    /// 只许系统和管理员访问的临时目录
-    fn work_dir() -> Result<PathBuf, String> {
-        let dir = std::env::temp_dir().join(format!("EverShellHostSetup-{}", unsafe {
-            GetCurrentProcessId()
-        }));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: false.into(),
-            };
-            let w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-            let r = CreateDirectoryW(PCWSTR(w.as_ptr()), Some(&sa));
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
-            r.map_err(|e| format!("{}：{e}", dir.display()))?;
-        }
-        Ok(dir)
     }
 
     fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -324,9 +307,7 @@ mod imp {
     fn extract(dir: &Path, log: &mut Log) -> Result<(), (i32, String)> {
         // 第一件事：拷一份自己（装进程序目录，「应用」里的卸载命令用它）。从网络位置启动时这是唯一一次读原来的位置，
         // 越早越好；之后解压用的是已经在内存里的数据（/SWAPRUN:NET 让 Windows 启动时就把整个程序读进本机）
-        let me = std::env::current_exe().map_err(|e| (EXTRACT, e.to_string()))?;
-        std::fs::copy(&me, dir.join("EverShellHostSetup.exe"))
-            .map_err(|e| (EXTRACT, e.to_string()))?;
+        workdir::copy_self(&dir.join("EverShellHostSetup.exe")).map_err(|e| (EXTRACT, e))?;
         log.line("已把安装包拷进本机的临时目录");
         for (name, packed) in [
             ("evershell-host.exe", HOST),
@@ -363,6 +344,7 @@ mod imp {
             }
         }
         let out = cmd
+            .current_dir(dir)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()
             .map_err(|e| (EXTRACT, e.to_string()))?;

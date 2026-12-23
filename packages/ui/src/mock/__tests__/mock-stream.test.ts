@@ -106,4 +106,28 @@ describe('假的高性能模式', () => {
     expect([same.width, same.height]).toEqual([MOCK_STREAM_WIDTH, MOCK_STREAM_HEIGHT]);
     same.close();
   });
+
+  it('交接会话：成功时断开那条远程桌面；refuse、没装组件的不成，也不断开；取消时兑现 false', async () => {
+    const taken: string[] = [];
+    const p = createMockStream({ stepMs: 0, connectMs: 0, takenOver: (ref) => void taken.push(ref) });
+    const go = (host: string, signal?: AbortSignal) => p.handOver!(host, { kind: 'rdp', ref: host }, mockEnrolledCredential('u'), signal);
+    expect(await go('hp-enrolled.lan')).toBe(true);
+    expect(await go('hp-refuse.lan')).toBe(false);
+    expect(await go('win-new.lan')).toBe(false);
+    expect(await go('hp-enrolled.lan', AbortSignal.abort())).toBe(false);
+    expect(taken).toEqual(['hp-enrolled.lan']);
+  });
+
+  it('连上以后稍晚才报能不能粘贴本机复制的文件；nofiles 是旧版组件', async () => {
+    const p = createMockStream({ stepMs: 0, connectMs: 0 });
+    const base = { credential: mockEnrolledCredential('u'), width: null, height: null, fps: 60, bitrateKbps: null, audio: true, lockOnDisconnect: false, clipboard: true };
+    for (const [host, supported] of [['hp-ready.lan', true], ['hp-ready-nofiles.lan', false]] as const) {
+      const reported: boolean[] = [];
+      const s = await p.connect({ ...base, host }, { ...noop, onClipboardFiles: (v) => void reported.push(v) });
+      expect(reported).toEqual([]);
+      await new Promise((r) => setTimeout(r, 5));
+      expect(reported).toEqual([supported]);
+      s.close();
+    }
+  });
 });

@@ -4,6 +4,7 @@ import type {
   AiWindowHost,
   ClipboardPlatform,
   ConnectOptions,
+  LocalClip,
   CopyItem,
   DownloadDirResult,
   EditorWindowHost,
@@ -43,6 +44,7 @@ import type {
   LocalDisplay,
   StreamConnectOptions,
   StreamErrorReason,
+  StreamFileErrorReason,
   StreamEnrollFailure,
   StreamEnrollRequest,
   StreamExit,
@@ -935,9 +937,14 @@ type StreamEvent =
   | { exit: { kind: StreamExit['kind']; message: string | null; retry: boolean } }
   | { pointer: StreamPointerJson }
   | { clipboard: string }
+  | { clipboardImage: { width: number; height: number } }
+  | { clipboardFileError: { name: string; reason: StreamFileErrorReason } }
+  | { clipboardFiles: boolean }
   | { waiting: StreamWaiting };
 
 const STREAM_REASONS: readonly StreamErrorReason[] = ['unreachable', 'busy', 'revoked', 'hostChanged', 'mismatch', 'other'];
+/** 剪贴板里的文件传不了的原因，见 stream/session.rs 的 FileErrorReason */
+const STREAM_FILE_ERRORS: readonly StreamFileErrorReason[] = ['notFound', 'denied', 'changed', 'io', 'tooLarge', 'expired', 'other'];
 const STREAM_WAITING: readonly StreamWaiting[] = ['firstFrame'];
 /** stream_probe 的回复，见 stream/host/mod.rs 的 ProbeState */
 const STREAM_PROBES: readonly StreamHostProbe[] = ['present', 'other', 'absent', 'unreachable'];
@@ -1040,8 +1047,16 @@ class StreamPipe {
       this.handlers.onPointer?.(pointer, scale);
     } else if ('clipboard' in msg) {
       if (typeof msg.clipboard === 'string') this.handlers.onClipboard?.(msg.clipboard);
-    }
-    else if ('exit' in msg) {
+    } else if ('clipboardImage' in msg) {
+      const size = msg.clipboardImage;
+      if (size && typeof size.width === 'number' && typeof size.height === 'number') this.handlers.onClipboardImage?.({ width: size.width, height: size.height });
+    } else if ('clipboardFileError' in msg) {
+      const e = msg.clipboardFileError;
+      if (e && typeof e.name === 'string')
+        this.handlers.onClipboardFileError?.({ name: e.name, reason: STREAM_FILE_ERRORS.includes(e.reason) ? e.reason : 'other' });
+    } else if ('clipboardFiles' in msg) {
+      this.handlers.onClipboardFiles?.(msg.clipboardFiles === true);
+    } else if ('exit' in msg) {
       this.session?.markEnded();
       const kind = STREAM_EXIT_KINDS.includes(msg.exit.kind) ? msg.exit.kind : 'network';
       // retry 缺了（不该发生）按「值得重连」算：和以前的行为一样
@@ -1056,6 +1071,13 @@ class TauriStreamSession implements StreamSession {
   readonly bitrateKbps: number;
   /** 只有能同步文字剪贴板的会话（连接时开了共享文字）才有 */
   readonly setClipboard?: (text: string) => void;
+  /** 同 setClipboard：只有连接时开了共享文字的会话才有。图片在 Rust 的缓存里，这里只传凭据 */
+  readonly sendClipboardImage?: (token: number) => Promise<void>;
+  /** 同上：文件的路径在 Rust 的缓存里 */
+  readonly sendClipboardFiles?: (token: number) => Promise<void>;
+  readonly clearClipboardFiles?: () => void;
+  readonly receiveClipboardImages?: (on: boolean) => void;
+  readonly stopClipboard?: () => void;
   /** 只有有控制通道的会话才有 */
   readonly remoteDisplay?: () => Promise<StreamRemoteDisplay>;
   readonly setRemoteDisplay?: (change: StreamRemoteDisplayChange) => Promise<StreamRemoteDisplay>;
@@ -1078,6 +1100,26 @@ class TauriStreamSession implements StreamSession {
     this.bitrateKbps = reply.bitrateKbps;
     // 本机复制的文字进输入链：和按键的先后不乱（同 TauriRdpSession.setClipboard），不打印内容
     if (reply.clipboard === true) this.setClipboard = (text) => this.enqueue(() => invoke('stream_set_clipboard', { id: this.id, text }));
+    // 本机复制的图片也进输入链：公告排在之后的粘贴键前面（src-tauri/src/stream/manager.rs 的 stream_set_clipboard_image）
+    // 文件同样：公告、撤销和按键的先后不乱（stream_set_clipboard_files 最多等 1 秒）
+    if (reply.clipboard === true) {
+      const sendCopied = (command: string) => (token: number) => {
+        if (this.ended) return Promise.reject(new Error('连接已断开'));
+        this.batch = null;
+        const request = this.chain.then(() => invoke<void>(command, { id: this.id, token }));
+        this.chain = request.catch(() => {});
+        return request;
+      };
+      this.sendClipboardImage = sendCopied('stream_set_clipboard_image');
+      this.sendClipboardFiles = sendCopied('stream_set_clipboard_files');
+      this.clearClipboardFiles = () => this.enqueue(() => invoke('stream_clear_clipboard_files', { id: this.id }));
+      this.receiveClipboardImages = (on) => this.enqueue(() => invoke('stream_receive_clipboard_images', { id: this.id, on }));
+      // 不进输入链：马上生效，链上排着的剪贴板命令到了 Rust 那边也不再放行
+      this.stopClipboard = () => {
+        if (this.ended) return;
+        invoke('stream_stop_clipboard', { id: this.id }).catch((err: unknown) => console.error(`[stream ${this.id}]`, err));
+      };
+    }
     // 经控制通道查、改那台显示器（src-tauri/src/stream/host/remote.rs）。不进输入链：要等对方回答，不挡按键
     if (reply.remoteDisplay === true) {
       this.remoteDisplay = () =>
@@ -1258,6 +1300,20 @@ const stream: StreamPlatform = {
   saveInstaller: () => call<string>('stream_save_installer'),
   // 经控制通道请那台电脑撤销本机的授权；凭据只在这份参数里，不打印
   revokeSelf: (host, credential) => call<void>('stream_revoke_self', { host, credential }),
+  // 把远程桌面的会话交回那台电脑的屏幕（src-tauri/src/stream/host/handover.rs）。取消可能比请求先到 Rust
+  async handOver(host: string, via: StreamVia, credential: string, signal?: AbortSignal): Promise<boolean> {
+    const handOverId = signal ? `${STREAM_PREFIX}handover-${++streamSeq}` : null;
+    const cancel = () => void invoke('stream_hand_over_cancel', { handOverId }).catch(() => {});
+    // 凭据只在这份参数里，不打印
+    const running = invoke<boolean>('stream_hand_over', { host, credential, via: { kind: 'rdp', ref: via.ref }, handOverId });
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return (await running.catch(rethrow)) === true;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  },
 };
 
 /** 本机附带的高性能组件版本：没有安装包资源时为 null */
@@ -1272,8 +1328,10 @@ if (isMac && IS_MAIN)
  * 会先弹「粘贴」按钮，不是用户操作引起的读取可能被拒绝，远程桌面每次回到画面都要读
  */
 const clipboard: ClipboardPlatform = {
-  readText: () => call<string | null>('clipboard_read_text'),
+  readText: (reason) => call<string | null>('clipboard_read_text', { reason: reason ?? null }),
   writeText: (text) => call('clipboard_write_text', { text }),
+  // 文字，或者图片、文件的描述（高性能模式用）；图片数据、文件路径留在 Rust 里，见 clipboard.rs 的 clipboard_read
+  read: (reason, files) => call<LocalClip>('clipboard_read', { reason: reason ?? null, files: files === true }),
 };
 
 // ---------- 窗口间消息（src-tauri/src/window_msg.rs） ----------

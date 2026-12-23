@@ -1,5 +1,5 @@
 // 1. 嵌进去的数据：环境变量 EVERSHELL_SETUP_PAYLOAD 指向 `evershell-host pack` 的输出目录时拷进 OUT_DIR，没有就写空文件。
-// 2. Windows 上：要管理员的清单、从网络位置启动时先整个读进本机（/SWAPRUN:NET、/SWAPRUN:CD）、版本资源和图标。
+// 2. Windows 上：要管理员的清单、动态库只从系统目录加载、从网络位置启动时先整个读进本机（/SWAPRUN:NET、/SWAPRUN:CD）、版本资源和图标。
 use std::path::{Path, PathBuf};
 
 const FILES: [&str; 3] = [
@@ -32,6 +32,9 @@ fn main() {
         "/MANIFESTUAC:level='requireAdministrator'",
         "/SWAPRUN:NET",
         "/SWAPRUN:CD",
+        // 启动时要的动态库（cabinet.dll 等）只从系统目录加载：默认先找程序所在的目录，那是使用者的下载文件夹、
+        // 临时目录，普通程序放一个同名的就能以管理员身份执行（0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32）
+        "/DEPENDENTLOADFLAG:0x800",
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
     }

@@ -629,9 +629,10 @@ export class SessionManager {
       secrets: this.backend.secrets,
       rdp: {
         ref: () => ctl.sessionRef,
+        beginHandOver: () => ctl.beginHandOver(),
         standby: () => ctl.standby(),
         resume: () => ctl.resume(),
-        settings: () => ctl.rdpSettings,
+        settings: () => ctl.savedSettings,
         pauseInput: (on) => ctl.pauseInput(on),
       },
       info: () => this.rdps.get(id)!.info,

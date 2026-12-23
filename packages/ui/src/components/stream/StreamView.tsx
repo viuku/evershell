@@ -10,6 +10,7 @@ import { useDialogs } from '../common/Dialogs';
 import { FocusState, lockSync, PointerButtons, WheelAccumulator } from '../rdp/input';
 import { toRemotePoint, type Size } from '../rdp/layout';
 import { readLocalClipboard, writeLocalClipboard } from '../rdp/local-clipboard';
+import { useClipboardWatch } from '../rdp/use-clipboard-watch';
 import { pointerCss } from '../rdp/pointer-css';
 import { RdpToolbar } from '../rdp/RdpToolbar';
 import { useDevicePixelRatio } from '../rdp/use-device-pixel-ratio';
@@ -25,6 +26,8 @@ import { pageRect, sameRect, seeThrough, streamCursorFactor, streamLayout } from
 /** 全屏时 macOS 的菜单栏会从顶上滑下来，工具栏在它下面滑出（同 RdpView） */
 const MAC_MENU_BAR = 24;
 const NOTICE_MS = 3000;
+/** 本机复制的图片超过上限，没有发给远程 */
+const IMAGE_TOO_LARGE = '图片过大，未同步到远程计算机';
 
 interface Props {
   manager: SessionManager;
@@ -113,13 +116,27 @@ export function StreamView({ manager, session, ctl, fullscreen, onToggleFullscre
     if (hole) hole.style.cursor = cursor ?? '';
   }, [cursor]);
 
-  // 文字剪贴板（「与本机共享文字」开着时）：远程复制的写进本机；挂上时读一次本机的当作基准
+  // 剪贴板（「与本机共享剪贴板」开着时）：远程复制的文字写进本机，远程的图片由后端直接写进本机；本机复制的由
+  // useClipboardWatch 盯着，读到的交给控制器（第一次读到的当作基准，之后变了才送给远程）。平台能分辨图片时
+  // 读整个剪贴板（文字、图片，对方能粘贴文件时还有文件），图片过大、文件传不了时提示一次
   const clipboard = manager.clipboard;
   useEffect(() => {
     ctl.setClipboardWriter((text) => writeLocalClipboard(text, clipboard));
-    if (ctl.clipboardShared) void readLocalClipboard(clipboard).then((t) => ctl.localClipboard(t));
     return () => ctl.setClipboardWriter(null);
   }, [ctl, clipboard]);
+  useEffect(() => {
+    ctl.setTip(showNotice);
+    return () => ctl.setTip(null);
+  }, [ctl, showNotice]);
+  const kickClipboard = useClipboardWatch(
+    ctl.clipboardShared,
+    clipboard,
+    (text) => ctl.localClipboard(text),
+    (clip, reason) => {
+      if (ctl.localClip(clip, reason) === 'imageTooLarge') showNotice(IMAGE_TOO_LARGE);
+    },
+    () => ctl.acceptsFiles,
+  );
 
   // 有画面时整串祖先透明，露出下面的原生图层
   useEffect(() => {
@@ -167,6 +184,7 @@ export function StreamView({ manager, session, ctl, fullscreen, onToggleFullscre
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const n = e.nativeEvent;
+    if (n.type === 'keydown' && !n.repeat) kickClipboard('input');
     syncLocks(n);
     const sent = ctl.key({
       code: n.code,
@@ -186,6 +204,7 @@ export function StreamView({ manager, session, ctl, fullscreen, onToggleFullscre
   const onMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.currentTarget.focus({ preventScroll: true });
+    kickClipboard('input');
     if (!ctl.connected) return;
     syncLocks(e.nativeEvent);
     const p = remotePoint(e);
@@ -279,8 +298,7 @@ export function StreamView({ manager, session, ctl, fullscreen, onToggleFullscre
           aria-label={`高性能模式 ${session.name}`}
           onFocus={() => {
             input.focus.gain();
-            // 本机复制的文字：回到画面时读一次，变了才推给远程（控制器判断）
-            if (ctl.clipboardShared) void readLocalClipboard(clipboard).then((t) => ctl.localClipboard(t));
+            kickClipboard('focus');
           }}
           onBlur={releaseAll}
           onKeyDown={onKey}

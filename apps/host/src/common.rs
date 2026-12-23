@@ -43,6 +43,8 @@ pub async fn session_loop(
                 // 叫醒显示器（见 wake.rs），不等它：会话同时开始
                 tokio::task::spawn_blocking(crate::wake::wake);
                 let revoked = sessions.begin(session_id);
+                // 会话的任务被中止（和内嵌中继的连接断了）时下面的代码跑不完：靠它收尾
+                let _ended = Ended { session_id, gate: gate.clone() };
                 let began = Instant::now();
                 tokio::select! {
                     result = crate::host::session::run(inc, gate) => {
@@ -55,12 +57,23 @@ pub async fn session_loop(
                         warn!(session_id, "主控端的配对已被撤销，结束会话");
                     }
                 }
-                sessions.end(session_id);
             }
         },
         cmds,
     )
     .await;
+}
+
+/// 丢掉时报告会话结束（见 [`DesktopGate::ended`]）
+struct Ended {
+    session_id: u64,
+    gate: Arc<DesktopGate>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.gate.ended(self.session_id);
+    }
 }
 
 /// 会话进程向中继登记的状态。不记控制码、密钥
@@ -146,7 +159,8 @@ pub fn prepare_capture() {
     crate::wake::start_monitor();
 }
 
-/// 命名的互斥体：同名的已经有了就返回 `None`。名字都和 airhand 的（`Global\Airhand.Host`）不同
+/// 命名的互斥体：同名的已经有了就返回 `None`。只给开发模式（`--run`）用：同一个会话里的程序都能先占住这个名字，
+/// 服务和会话进程不能靠它（见 agent.rs）
 pub fn single_instance(name: &str) -> Option<Instance> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;

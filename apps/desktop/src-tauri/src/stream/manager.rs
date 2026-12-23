@@ -9,7 +9,8 @@
 //!   第一次挂上时网页这一层的底色设成透明（Mac 上 wry 设过底色就关掉 WKWebView 自己的白底，没有公开接口改回去），
 //!   之后不还原：界面的 `.app` 自己铺满底色，平时看不出区别（docs/handbook/pitfalls.md）。
 //! - **收尾**：断开（`stream_close`）、标签关闭（界面调 close）、窗口销毁（[`on_window_destroyed`]）都走
-//!   [`Active::close`]；应用退出（[`StreamManager::shutdown`]）不等，只发断开。对方结束、网络断开由收事件的任务收尾
+//!   [`Active::close`]；应用退出（[`StreamManager::shutdown`]）不等收尾，只发断开。要锁屏的，断开之前先请被控端锁
+//!   （`RemoteControl::leave`，最多等 0.5 秒），它没接手才发 Win+L。对方结束、网络断开由收事件的任务收尾
 //!   （`session.rs` 的 `Core::on_closed`），再从表里拿掉。
 
 use std::collections::{HashMap, VecDeque};
@@ -30,8 +31,24 @@ use super::video::{EncodedFrame, Submit, VideoDecoder, VideoEvent};
 use super::view::{self, DisplayWatch, LocalDisplay, Rect, StreamView};
 use crate::windows::MAIN;
 
+/// 远程复制的图片写进本机剪贴板（`crate::clipboard`，主线程上）。写完才丢掉图片，那时 airhand-ctl 告诉对方放好了
+struct ClipboardImages(AppHandle);
+
+impl airhand::ImageSink for ClipboardImages {
+    fn write(&self, image: airhand_ctl::RemoteImage, done: Box<dyn FnOnce(bool) + Send>) {
+        let app = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            let ok = crate::clipboard::write_remote_image(&app, &image).await;
+            drop(image);
+            done(ok);
+        });
+    }
+}
+
 /// 新的连接等上一路收尾最多等多久
 const STOPPING_WAIT: Duration = Duration::from_secs(15);
+/// 应用退出时，正在收尾的那一路最多再等多久（关掉主窗口就退出应用时，窗口销毁那里刚开始收尾）
+const EXIT_WAIT: Duration = Duration::from_secs(1);
 /// 取消比连接先到时记下的编号，最多留几个
 const EARLY_CANCELS: usize = 64;
 
@@ -356,10 +373,16 @@ impl StreamManager {
         let core = Core::new(screen, Box::new(move |e| drop(events.send(e))));
         core.set_tag(id);
         let mut guard = ShutdownOnDrop(Some(core.clone()));
-        let (session, mut reply) = airhand::run(session, core.clone(), opts, options, bitrate_kbps, id, window.label()).await?;
+        let images = Arc::new(ClipboardImages(window.app_handle().clone()));
+        let (session, mut reply) = airhand::run(session, core.clone(), opts, options, bitrate_kbps, id, window.label(), images).await?;
         let session: Arc<dyn Active> = session;
         // 控制通道（查、改那台显示器的缩放和分辨率）：已经收到第一帧，被控端那边这台设备的会话已在进行
-        reply.remote_display = self.0.host.attach_remote(id, &opts.host, &cred).is_some();
+        let remote = self.0.host.attach_remote(id, &opts.host, &cred);
+        reply.remote_display = remote.is_some();
+        if let Some(remote) = remote {
+            // 后台做，不拖慢连接。自动重连也是界面重新调一次 stream_connect，同样走到这里
+            tauri::async_runtime::spawn(introduce(remote, core.clone(), opts.lock_on_disconnect));
+        }
         log::info!(
             "[{id}] 高性能已连接：{} × {}，码率上限 {} kbps，{}，用时 {} 毫秒",
             reply.width,
@@ -396,9 +419,17 @@ impl StreamManager {
 
     async fn close_session(&self, session: Arc<dyn Active>) {
         let _stopping = self.0.stopping.lock().await;
-        self.state().sessions.remove(session.id());
+        // 已经不在表里：自己结束了，或者应用正在退出、那边在断开它
+        if self.state().sessions.remove(session.id()).is_none() {
+            return;
+        }
+        // 先说一声再关控制通道
+        let host_locked = match self.0.host.remote(session.id()) {
+            Some(r) => r.leave().await,
+            None => false,
+        };
         self.0.host.detach_remote(session.id());
-        session.close().await;
+        session.close(host_locked).await;
     }
 
     /// 窗口没了：关掉它的会话、取消它正在进行的连接，放掉它的视图和屏幕通知
@@ -426,7 +457,7 @@ impl StreamManager {
         drop(watches);
     }
 
-    /// 应用退出：不等收尾，只发断开（需要时先发 Win+L）
+    /// 应用退出：不等收尾，只发断开（需要时先请被控端锁屏，它没接手的发 Win+L）
     pub fn shutdown(&self) {
         let sessions: Vec<Arc<dyn Active>> = {
             let mut st = self.state();
@@ -437,9 +468,35 @@ impl StreamManager {
         };
         for s in sessions {
             log::info!("[{}] 应用退出，断开高性能会话", s.id());
-            s.abandon();
+            let host_locked = self.0.host.remote(s.id()).and_then(|r| block_aside(async move { r.leave().await })).unwrap_or(false);
+            s.abandon(host_locked);
         }
+        // 窗口销毁时开始的收尾已经把会话从表里拿走了：等它把该说的说完，不然进程一退就断在半路
+        let stopping = self.0.stopping.clone();
+        block_aside(async move { drop(tokio::time::timeout(EXIT_WAIT, stopping.lock()).await) });
     }
+
+    /// 测试里直接放一路假会话进来
+    #[cfg(test)]
+    pub fn insert(&self, session: Arc<dyn Active>) {
+        self.state().sessions.insert(session.id().to_string(), session);
+    }
+}
+
+/// 连上以后经控制通道要说、要问的：对方能不能粘贴本机复制的文件（告诉界面）；断开时要不要锁屏（不锁也要说，
+/// 重连时被控端会沿用断线前的设置）
+pub async fn introduce(remote: Arc<host::remote::RemoteControl>, core: Arc<Core>, lock_on_disconnect: bool) {
+    if let Some(supported) = remote.clipboard_files().await {
+        log::info!("[{}] 剪贴板：远程计算机的组件{}粘贴本机复制的文件", core.tag(), if supported { "支持" } else { "不支持" });
+        core.emit(Event::ClipboardFiles(supported));
+    }
+    remote.set_lock_on_disconnect(lock_on_disconnect).await;
+}
+
+/// 同步的地方等一个异步的结果：另起一个线程等。当前线程可能就是 tokio 的线程，在那里直接 block_on 会崩溃
+fn block_aside<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    let thread = std::thread::Builder::new().spawn(move || tauri::async_runtime::block_on(f)).ok()?;
+    thread.join().ok()
 }
 
 /// lib.rs 的窗口销毁事件里调
@@ -508,7 +565,62 @@ pub fn stream_apply_settings(
 #[tauri::command]
 pub fn stream_set_clipboard(window: WebviewWindow, manager: State<'_, StreamManager>, id: String, text: String) -> Result<(), String> {
     let text = Zeroizing::new(text);
-    manager.session(&id, window.label())?.set_clipboard(text.to_string())
+    let result = manager.session(&id, window.label()).and_then(|s| s.set_clipboard(text.to_string()));
+    match &result {
+        Ok(()) => log::info!("[{id}] 剪贴板：本机复制的文字已交给高性能连接发往远程"),
+        Err(e) => log::warn!("[{id}] 剪贴板：本机复制的文字没有发往远程：{e}"),
+    }
+    result
+}
+
+/// 本机复制了图片，交给远程：`token` 是界面从 clipboard_read 拿到的凭据（变更计数），图片从后台的缓存里取，不经网页。
+/// 剪贴板已经又变了（凭据过时）时报错，界面下次读到新内容再发。防止来回同步的判断在界面
+#[tauri::command]
+pub fn stream_set_clipboard_image(window: WebviewWindow, manager: State<'_, StreamManager>, id: String, token: i64) -> Result<(), String> {
+    let result = manager.session(&id, window.label()).and_then(|s| {
+        let (png, width, height) = crate::clipboard::cached_image(token).ok_or_else(|| "本机剪贴板的内容已变化".to_string())?;
+        s.set_clipboard_image(png, width, height)
+    });
+    if let Err(e) = &result {
+        log::warn!("[{id}] 剪贴板：本机复制的图片没有发往远程：{e}");
+    }
+    result
+}
+
+/// 本机复制了文件，公告给远程：`token` 同上，路径从后台的缓存里取，不经网页。只发名称、大小、修改时间，远程粘贴时才来取内容
+#[tauri::command]
+pub async fn stream_set_clipboard_files(window: WebviewWindow, manager: State<'_, StreamManager>, id: String, token: i64) -> Result<(), String> {
+    let result = async {
+        let session = manager.session(&id, window.label())?;
+        let paths = crate::clipboard::cached_files(token).ok_or_else(|| "本机剪贴板的内容已变化".to_string())?;
+        session.set_clipboard_files(paths).await
+    }
+    .await;
+    if let Err(e) = &result {
+        log::warn!("[{id}] 剪贴板：本机复制的文件没有公告给远程：{e}");
+    }
+    result
+}
+
+/// 本机剪贴板不再是公告过的那些文件：不再给远程读
+#[tauri::command]
+pub fn stream_clear_clipboard_files(window: WebviewWindow, manager: State<'_, StreamManager>, id: String) -> Result<(), String> {
+    manager.session(&id, window.label())?.clear_clipboard_files();
+    Ok(())
+}
+
+/// 会话的标签显示着没有：显示着才把远程复制的图片写进本机剪贴板（文字由界面写，它自己判断）
+#[tauri::command]
+pub fn stream_receive_clipboard_images(window: WebviewWindow, manager: State<'_, StreamManager>, id: String, on: bool) -> Result<(), String> {
+    manager.session(&id, window.label())?.receive_clipboard_images(on);
+    Ok(())
+}
+
+/// 使用者关掉了「与本机共享剪贴板」：这一路马上停止同步，撤销公告过的文件
+#[tauri::command]
+pub fn stream_stop_clipboard(window: WebviewWindow, manager: State<'_, StreamManager>, id: String) -> Result<(), String> {
+    manager.session(&id, window.label())?.stop_clipboard();
+    Ok(())
 }
 
 #[tauri::command]

@@ -214,6 +214,25 @@ fn json_field_names_match_the_frontend() {
         assert_eq!(serde_json::to_value(Event::Pointer(p)).unwrap(), json!({ "pointer": v }));
     }
     assert_eq!(serde_json::to_value(Event::Clipboard("好".into())).unwrap(), json!({"clipboard":"好"}));
+    assert_eq!(
+        serde_json::to_value(Event::ClipboardImage { width: 3, height: 4 }).unwrap(),
+        json!({"clipboardImage":{"width":3,"height":4}})
+    );
+    for (reason, text) in [
+        (FileErrorReason::NotFound, "notFound"),
+        (FileErrorReason::Denied, "denied"),
+        (FileErrorReason::Changed, "changed"),
+        (FileErrorReason::Io, "io"),
+        (FileErrorReason::TooLarge, "tooLarge"),
+        (FileErrorReason::Expired, "expired"),
+        (FileErrorReason::Other, "other"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(Event::ClipboardFileError { name: "a.txt".into(), reason }).unwrap(),
+            json!({"clipboardFileError":{"name":"a.txt","reason":text}})
+        );
+    }
+    assert_eq!(serde_json::to_value(Event::ClipboardFiles(true)).unwrap(), json!({"clipboardFiles":true}));
     assert_eq!(serde_json::to_value(Event::Waiting(Waiting::FirstFrame)).unwrap(), json!({"waiting":"firstFrame"}));
     assert_eq!(
         serde_json::to_value(StatsReply { bytes: 1, frames: 2, latency_ms: None }).unwrap(),

@@ -787,7 +787,10 @@ fn encode(event: Event) -> InvokeResponseBody {
             "pointer": { "kind": "bitmap", "w": w, "h": h, "hotX": hot_x, "hotY": hot_y, "rgba": STANDARD.encode(rgba) }
         })),
         // 远程的文字 rdp-core 已去掉控制字符、限长；界面只当纯文本写进剪贴板
-        Event::Clipboard(text) => json_body(json!({ "clipboard": text })),
+        Event::Clipboard(text) => {
+            log::info!("剪贴板：收到远程复制的文字，交给界面");
+            json_body(json!({ "clipboard": text }))
+        }
         Event::TypeTextError(e) => json_body(json!({ "typeTextError": e })),
         // 不会走到：会话任务已把虚拟盘的事分给 drive_update。真走到了也只推一个界面会忽略的空对象，不带进度内容
         Event::Drive(_) | Event::Probe { .. } => json_body(json!({})),
@@ -906,7 +909,12 @@ pub fn rdp_clipboard(
     id: String,
     text: String,
 ) -> Result<(), String> {
-    outlets.as_owner(&id, window.label(), || state.clipboard(&id, text))
+    let result = outlets.as_owner(&id, window.label(), || state.clipboard(&id, text));
+    match &result {
+        Ok(()) => log::info!("[{id}] 剪贴板：本机复制的文字已交给远程桌面连接发往远程"),
+        Err(e) => log::warn!("[{id}] 剪贴板：本机复制的文字没有发往远程：{e}"),
+    }
+    result
 }
 
 /// 回执画完的画面字节数，不和输入排队（画面积压时 rdp-core 正等着它）。不核对窗口：都是真实画完的字节

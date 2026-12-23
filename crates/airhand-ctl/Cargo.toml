@@ -23,6 +23,10 @@ sha2 = { version = "0.11", default-features = false }
 tokio = { workspace = true, features = ["rt", "sync", "time", "net", "io-util", "macros"] }
 thiserror = { workspace = true }
 log = { workspace = true }
+# 剪贴板图片（src/clip_image.rs、src/clipboard.rs）：远程来的 PNG 自己解码、重新编码，不交给系统的图片解析器；
+# 图片数据在 airhand 里是 Bytes。两个包本来就在依赖树里（png 0.18 是 Tauri 的 muda 用的那一版，bytes 是 airhand-link 用的）
+png = "0.18"
+bytes = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }

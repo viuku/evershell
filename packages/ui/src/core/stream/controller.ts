@@ -4,6 +4,8 @@ import {
   type SecretStore,
   type StreamErrorReason,
   type StreamExit,
+  type ClipboardReadReason,
+  type LocalClip,
   type StreamHandlers,
   type StreamInputEvent,
   type StreamPlatform,
@@ -20,6 +22,8 @@ import { secretKeys } from '../connect';
 import { DEFAULT_STREAM, getServer, hostsStore, normalizeRdp, normalizeStream, RDP_SCALES, updateStreamSettings, type RdpOptions, type StreamOptions } from '../hosts-store';
 import type { SessionInfo } from '../session-manager';
 import { ClipboardSync } from '../rdp/clipboard-sync';
+import { FileClipboardSync } from './clipboard-files';
+import { ImageClipboardSync } from './clipboard-image';
 import { RdpKeyboard, isAppShortcut } from '../rdp/keys';
 import type { RdpKeyEvent } from '../rdp/controller';
 import { RDP_STATS_INTERVAL_MS, type RdpRates } from '../rdp/stats';
@@ -32,10 +36,14 @@ import { isEnrolledCredential, StreamEnroll } from './enroll';
 // 标签有两种模式：标准（远程桌面）和高性能。两种不能同时用：切到高性能时先断开远程桌面，切回标准时重新连远程桌面。
 // 工具栏上的切换只影响这一次；连接设置里勾了「默认启用」时，打开连接直接进高性能，不连远程桌面，没有凭据时按标准打开。
 // 单击「高性能」：有凭据就直接连；没有凭据时探测那台电脑上的高性能组件、用 Windows 账户验证（enroll.ts），验证好了再连。
+// 从连着的远程桌面切过来时，先请那台电脑把会话接到它的屏幕上（交接，docs/specs/stream-handover.md），接成了进去就是原来的桌面、
+// 不用再输密码；没接成照旧。交接期间界面就是「正在连接」，成败都不提示。
 // 进不去时停在失败，画面中间的卡片给「重试」「使用标准模式」（授权失效、版本不一致另有按钮），不自动换。
 // 高性能模式下标签的 SessionInfo.status 由这里写：正在连接、恢复画面时为 connecting，有画面时为 connected。
 // 视频由后端画在网页下面的原生图层上，界面只报位置（setView）、转交键盘鼠标；远程指针由本机画（pointer），
-// 文字剪贴板双向同步（同标准模式，防止来回同步用 core/rdp/clipboard-sync.ts）。
+// 文字剪贴板双向同步（同标准模式，防止来回同步用 core/rdp/clipboard-sync.ts）；平台能读图片时图片也双向同步
+// （docs/specs/stream-clipboard.md，图片不经界面，要不要发用 clipboard-image.ts 判断）；本机复制的文件公告给远程，
+// 对方粘贴时才传（clipboard-files.ts）。
 // 会话能改那台显示器时（StreamSession.setRemoteDisplay），「画面」菜单的缩放一组可用。
 
 export type StreamMode = 'standard' | 'performance';
@@ -104,6 +112,11 @@ export interface StreamTabState {
   /** 本机显示器的刷新率（「跟随本机显示器（120 帧/秒）」用）；还没量到时为 null */
   refreshRate: number | null;
   display: StreamDisplayMode;
+  /**
+   * 正在和远程共享剪贴板。没连着时跟连接设置里的「与本机共享剪贴板」；连着时使用者关掉马上变成 false，
+   * 再打开要等下一次连接
+   */
+  clipboardShared: boolean;
   settings: StreamOptions;
 }
 
@@ -144,11 +157,13 @@ function sentence(text: string): string {
 export interface StreamRdpLink {
   /** 远程桌面连着时那条会话在后端的编号（经远程桌面安装高性能组件用）；没连着、平台不给时为 null */
   ref(): string | null;
+  /** 开始交接：远程桌面先留着，之后断开了也不提示、不重连。之后不管成败都要调 standby */
+  beginHandOver(): void;
   /** 断开远程桌面，不改标签状态（由高性能模式接管） */
   standby(): void;
   /** 重新连接远程桌面 */
   resume(): void;
-  /** 远程桌面的设置（声音等） */
+  /** 连接设置里现在保存的远程桌面设置（声音、剪贴板等），每次调都现取 */
   settings(): RdpOptions;
   /** 暂停、恢复把本机键盘鼠标转给远程桌面（安装高性能组件时打开「运行」窗口输入命令的那几秒） */
   pauseInput(on: boolean): void;
@@ -178,7 +193,7 @@ export function streamSettingsFor(serverId: string | null): StreamOptions {
   return rdp ? normalizeRdp(rdp).stream : { ...DEFAULT_STREAM };
 }
 
-function initialState(settings: StreamOptions): StreamTabState {
+function initialState(settings: StreamOptions, clipboardShared: boolean): StreamTabState {
   return {
     mode: 'standard',
     remoteControl: false,
@@ -196,6 +211,7 @@ function initialState(settings: StreamOptions): StreamTabState {
     fps: null,
     refreshRate: null,
     display: 'fit',
+    clipboardShared,
     settings,
   };
 }
@@ -209,11 +225,20 @@ export class StreamController {
   /** 探测、登记、安装高性能组件（enroll.ts）。状态在 enroll.state，调试用 enroll.snapshot() */
   readonly enroll: StreamEnroll;
   /** 文字剪贴板：基准是视图第一次读到的本机剪贴板，跨重连保留（同标准模式） */
-  private readonly clip = new ClipboardSync();
+  private clip = new ClipboardSync();
+  /** 图片剪贴板：同文字，基准是视图第一次读到的，跨重连保留 */
+  private images = new ImageClipboardSync();
+  /** 文件剪贴板（只有本机 → 远程）：基准同上 */
+  private files = new FileClipboardSync();
+  /** 这一次连接的对方说过能粘贴本机复制的文件；每次连接重新确认 */
+  private filesSupported = false;
+  private tip: ((text: string) => void) | null = null;
   private writeClipboard: StreamClipboardWriter | null = null;
   private session: StreamSession | null = null;
   private attempt = 0;
   private connecting: AbortController | null = null;
+  /** 正在交接（远程桌面还连着，还没开始连高性能）；中止它就不再接着连 */
+  private handing: AbortController | null = null;
   /** 恢复已经累计等了多久、上一次计时在什么时候 */
   private recoverElapsed = 0;
   private recoverMark = 0;
@@ -224,14 +249,16 @@ export class StreamController {
   private readonly keyboard: RdpKeyboard;
   private disposed = false;
   private unwatchDisplay: (() => void) | null = null;
+  private unwatchSettings: (() => void) | null = null;
 
   constructor(
     private readonly serverId: string,
     private readonly deps: StreamControllerDeps,
   ) {
     const settings = streamSettingsFor(serverId);
-    this.state = new Store(initialState(settings));
-    this.keyboard = new RdpKeyboard(deps.rdp.settings().cmdAsCtrl, deps.mac);
+    const rdp = deps.rdp.settings();
+    this.state = new Store(initialState(settings, rdp.clipboard));
+    this.keyboard = new RdpKeyboard(rdp.cmdAsCtrl, deps.mac);
     this.enroll = new StreamEnroll({
       platform: deps.platform,
       secrets: deps.secrets,
@@ -255,6 +282,7 @@ export class StreamController {
     // 屏幕换了、刷新率变了：记下新的刷新率，下次连接生效
     this.unwatchDisplay = deps.platform.onLocalDisplayChange(() => void this.measureDisplay());
     void this.measureDisplay();
+    this.unwatchSettings = hostsStore.subscribe(() => this.clipboardSettingChanged());
   }
 
   private get(): StreamTabState {
@@ -316,19 +344,45 @@ export class StreamController {
     await this.enroll.start();
   }
 
-  /** 切到高性能：断开远程桌面，开始连接。别的标签正占着时不切，兑现 false */
+  /**
+   * 切到高性能：断开远程桌面，开始连接。远程桌面正连着、平台会交接时先交接一次。别的标签正占着时不切，兑现 false
+   */
   enter(): boolean {
     if (this.disposed) return false;
+    if (this.handing) return true;
     const busy = this.deps.busy();
     if (busy) {
       this.showNotice(STREAM_TEXT.busyTitle, busyText(busy));
       return false;
     }
-    this.deps.rdp.standby();
+    // 在改标签状态之前看：远程桌面这时连着才有会话可交接
+    const ref = this.deps.platform.handOver && this.deps.info().status === 'connected' ? this.deps.rdp.ref() : null;
+    if (ref === null) this.deps.rdp.standby();
+    else this.deps.rdp.beginHandOver();
     this.set({ mode: 'performance', phase: 'connecting', waiting: null, failure: null });
     this.deps.update({ status: 'connecting', error: null, cancelled: false });
-    void this.connect();
+    if (ref === null) void this.connect();
+    else void this.handOver(ref);
     return true;
+  }
+
+  /**
+   * 请那台电脑把远程桌面的会话接到它的屏幕上，只试一次；成不成都断开远程桌面、连高性能（没接成时使用者看到登录界面）。
+   * 中途切回标准、断开、关标签时由 abandon 中止，这里不再往下走
+   */
+  private async handOver(ref: string): Promise<void> {
+    const abort = new AbortController();
+    this.handing = abort;
+    const credential = await this.credential();
+    if (this.handing !== abort) return;
+    if (credential !== null) {
+      // 原因在后端的运行记录里
+      await this.deps.platform.handOver!(this.deps.info().host, { kind: 'rdp', ref }, credential, abort.signal).catch(() => false);
+      if (this.handing !== abort) return;
+    }
+    this.handing = null;
+    this.deps.rdp.standby();
+    void this.connect();
   }
 
   /** 回到标准模式：断开高性能会话，重新连远程桌面 */
@@ -343,7 +397,8 @@ export class StreamController {
 
   /** 失败卡片、断开后的「重试」「重新连接」 */
   retry(): void {
-    if (this.disposed || !this.active) return;
+    // 交接中还没开始连：交接完自然会连，不打断它，也不再交接一次
+    if (this.disposed || !this.active || this.handing) return;
     const busy = this.deps.busy();
     if (busy) {
       this.showNotice(STREAM_TEXT.busyTitle, busyText(busy));
@@ -379,6 +434,8 @@ export class StreamController {
     this.enroll.dispose();
     this.unwatchDisplay?.();
     this.unwatchDisplay = null;
+    this.unwatchSettings?.();
+    this.unwatchSettings = null;
   }
 
   /** 远程桌面连上了（标准模式下）：等着经远程桌面安装、更新的接着做 */
@@ -476,14 +533,41 @@ export class StreamController {
     await this.session.typeText(text);
   }
 
-  /** 和远程同步文字剪贴板：远程桌面设置里开了「与本机共享文字」 */
+  /** 正在和远程共享剪贴板（StreamTabState.clipboardShared） */
   get clipboardShared(): boolean {
-    return this.deps.rdp.settings().clipboard;
+    return this.get().clipboardShared;
   }
 
-  /** 视图挂上、摘下时给、收回写本机剪贴板的办法 */
+  /** 连接设置变了：关掉「与本机共享剪贴板」马上生效；打开的话，已经连着、正在连的这一次不变 */
+  private clipboardSettingChanged(): void {
+    const on = this.deps.rdp.settings().clipboard;
+    if (on === this.clipboardShared) return;
+    if (on) {
+      if (!this.session && !this.connecting) this.set({ clipboardShared: true });
+      return;
+    }
+    this.set({ clipboardShared: false });
+    // 关着的时候复制的内容，再打开以后也不该发出去：重新取基准
+    this.clip = new ClipboardSync();
+    this.images = new ImageClipboardSync();
+    this.files = new FileClipboardSync();
+    this.session?.stopClipboard?.();
+  }
+
+  /** 读本机剪贴板时要不要认文件：这一次连接的对方说过能粘贴文件（StreamHandlers.onClipboardFiles）。没连上、还没说时不认 */
+  get acceptsFiles(): boolean {
+    return this.filesSupported && !!this.session?.sendClipboardFiles;
+  }
+
+  /** 视图挂上、摘下时给、收回写本机剪贴板的办法。图片由后端直接写，同样只在视图挂着时要 */
   setClipboardWriter(write: StreamClipboardWriter | null): void {
     this.writeClipboard = write;
+    this.session?.receiveClipboardImages?.(write !== null);
+  }
+
+  /** 视图挂上、摘下时给、收回在画面上短暂提示一句话的办法；视图没挂着时不提示 */
+  setTip(show: ((text: string) => void) | null): void {
+    this.tip = show;
   }
 
   /**
@@ -499,6 +583,62 @@ export class StreamController {
     }
     const push = this.clip.localChanged(text);
     if (push !== null) session.setClipboard(push);
+  }
+
+  /**
+   * 视图读到了本机剪贴板（平台能分辨文字、图片和文件时，ClipboardPlatform.read）；读不到传 null。reason：在哪个时机读到的。
+   * 文字同 localClipboard；图片按凭据判断要不要发（clipboard-image.ts），由后端把它缓存的那张发给远程；
+   * 文件同图片，但要看时机，换成别的内容时撤销（clipboard-files.ts）；对方不能粘贴文件（acceptsFiles）时不管文件。
+   * 返回 'imageTooLarge' 时视图提示一次「图片过大」
+   */
+  localClip(clip: LocalClip | null, reason?: ClipboardReadReason): 'imageTooLarge' | null {
+    if (!this.clipboardShared || clip === null) return null;
+    const session = this.session;
+    const connected = !!session?.sendClipboardImage;
+    if (clip.kind === 'files') {
+      // 读的时候对方还能粘贴文件，读完时连接已经断了：不算数，下次按不认文件重新读
+      if (!this.acceptsFiles) return null;
+      this.images.notImage(connected);
+      if (connected || !this.clip.hasBaseline) this.clip.localOther();
+      const action = this.files.observe(clip.files, reason);
+      if (action === 'withdraw') session?.clearClipboardFiles?.();
+      else if (action && session?.sendClipboardFiles) {
+        // 失败时不提示，同图片
+        session.sendClipboardFiles(action.offer).then(
+          () => this.clip.remoteOther(),
+          () => {},
+        );
+      }
+      return null;
+    }
+    // 换成了别的内容：先撤销公告过的文件，再处理新的内容
+    const token = clip.kind === 'image' ? clip.image.token : clip.token;
+    if (this.files.handled(token)) return null;
+    if (this.files.notFiles(token, this.acceptsFiles)) session?.clearClipboardFiles?.();
+    if (clip.kind === 'text') {
+      this.images.notImage(connected);
+      this.localClipboard(clip.text);
+      return null;
+    }
+    if (clip.kind === 'none') {
+      this.images.notImage(connected);
+      // 剪贴板里什么都没有也是一次确实的读取：还没有基准时它就是基准，之后复制的第一段文字照常推
+      //（以前空的不算，连接时剪贴板为空的话，第一次复制的文字会被当成基准、不推，2026-12-20 改）
+      if (connected || !this.clip.hasBaseline) this.clip.localOther();
+      return null;
+    }
+    // 本机剪贴板现在是图片：之后再复制和以前一样的文字也要推（没连上且文字已有基准时同 localClipboard，不记）
+    if (connected || !this.clip.hasBaseline) this.clip.localOther();
+    const action = this.images.observe(clip.image, connected);
+    if (action === 'tooLarge') return 'imageTooLarge';
+    if (action && session?.sendClipboardImage) {
+      // 剪贴板又变了（凭据过时）、连接断了：不提示，下次读到新内容再发
+      session.sendClipboardImage(action.send).then(
+        () => this.clip.remoteOther(),
+        () => {},
+      );
+    }
+    return null;
   }
 
   // ---------- 内部 ----------
@@ -583,14 +723,14 @@ export class StreamController {
       this.fail({ reason: 'credential', title: STREAM_TEXT.failTitle, message: STREAM_TEXT.noCredential });
       return;
     }
-    // 设置、刷新率每次连接时现取：换了屏幕、改了设置，下次连接生效
+    // 设置（画质，以及剪贴板、声音、⌘ 当作 Ctrl）、刷新率每次连接时现取：换了屏幕、改了设置，下次连接生效
     const settings = streamSettingsFor(this.serverId);
     const refreshRate = await this.measureDisplay();
     if (!current()) return;
     const fps = streamFps(settings, refreshRate);
     const rdp = this.deps.rdp.settings();
     this.keyboard.setCmdAsCtrl(rdp.cmdAsCtrl);
-    this.set({ settings, fps });
+    this.set({ settings, fps, clipboardShared: rdp.clipboard });
     try {
       const session = await this.deps.platform.connect(
         {
@@ -622,6 +762,9 @@ export class StreamController {
     this.stopRecover();
     this.keyboard.releaseAll();
     if (this.view) session.setView(this.view);
+    // 连接途中关掉了共享：后端是按开着连的
+    if (!this.clipboardShared) session.stopClipboard?.();
+    else session.receiveClipboardImages?.(this.writeClipboard !== null);
     this.enroll.settled();
     this.set({
       phase: 'live',
@@ -705,6 +848,8 @@ export class StreamController {
     const current = () => !this.disposed && this.attempt === attempt;
     // 新的一次连接：指针等新会话报（剪贴板的记录和标准模式一样跨重连保留，基准由视图给）
     this.pointer.set(null);
+    this.files.newSession();
+    this.filesSupported = false;
     return {
       onResized: (width, height) => {
         if (current()) this.set({ width, height, ...this.remoteDisplayPatch(width, height) });
@@ -714,6 +859,21 @@ export class StreamController {
       },
       onClipboard: (text) => {
         if (current()) this.remoteClipboard(text);
+      },
+      onClipboardImage: () => {
+        // 后端已把远程的图片写进本机剪贴板：两边现在都不是文字（之后读到它时平台会说是远程来的，不发回去）
+        if (current() && this.clipboardShared) {
+          this.clip.localOther();
+          this.clip.remoteOther();
+        }
+      },
+      onClipboardFileError: ({ name, reason }) => {
+        if (!current() || !this.clipboardShared) return;
+        const text = this.files.failed(name, reason);
+        if (text) this.tip?.(text);
+      },
+      onClipboardFiles: (supported) => {
+        if (current()) this.filesSupported = supported;
       },
       onExit: (exit) => {
         if (current()) this.onExit(exit);
@@ -726,6 +886,7 @@ export class StreamController {
 
   private onExit(exit: StreamExit): void {
     this.session = null;
+    this.filesSupported = false;
     this.set({ waiting: null, remoteControl: false, remote: null });
     this.pointer.set(null);
     this.syncStats();
@@ -780,12 +941,18 @@ export class StreamController {
     this.recoverTimer = null;
   }
 
-  /** 不要这次会话了：作废回调、放弃正在进行的连接、关掉会话、不再等恢复 */
+  /** 不要这次会话了：作废回调、中止交接、放弃正在进行的连接、关掉会话、不再等恢复 */
   private abandon(): void {
     this.attempt++;
     this.stopRecover();
     this.connecting?.abort();
     this.connecting = null;
+    if (this.handing) {
+      // 中止交接（后端随即把口令从虚拟盘上拿掉），远程桌面照样断开：要用时重新连，会话已经接过去了也能接回来
+      this.handing.abort();
+      this.handing = null;
+      this.deps.rdp.standby();
+    }
     const session = this.session;
     this.session = null;
     const st = this.get();

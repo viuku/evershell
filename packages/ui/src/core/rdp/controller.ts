@@ -57,7 +57,7 @@ export interface RdpTabState {
   nla: boolean;
   /** 等待自动重连：第几次重试、什么时候重连（毫秒时间戳，倒计时用 reconnect.ts 的 secondsLeft）。没在等时为 null，正在重连时也是 null */
   reconnect: { attempt: number; at: number } | null;
-  /** 连着、并且开着「与本机共享文字」 */
+  /** 连着、并且开着「与本机共享剪贴板」 */
   clipboardShared: boolean;
   /** 工具栏「画面」里选的缩放（百分比）和画质，同连接设置 */
   scale: number;
@@ -252,6 +252,8 @@ export class RdpController {
   private disposed = false;
   /** 高性能模式接管了这个标签（core/stream/controller.ts）：不连远程桌面，标签状态由那边写 */
   private standing = false;
+  /** 交接中（beginHandOver）：远程桌面还连着，正请那台电脑把会话接到它的屏幕上，接下来的断开是预期的 */
+  private handing = false;
   /** 「仅本次接受」的证书行：自动重连时沿用，手动重连时清掉（同 SSH） */
   private trustOnce = '';
   /** 画面区域换算出来的远程分辨率（分辨率按窗口大小、跟随窗口大小时用） */
@@ -326,6 +328,11 @@ export class RdpController {
     return this.settings;
   }
 
+  /** 连接清单里现在保存的设置（高性能模式每次连接按它取，不用上面那份标准模式连接时的） */
+  get savedSettings(): RdpOptions {
+    return rdpSettingsFor(this.options.serverId, this.options.rdp);
+  }
+
   get connected(): boolean {
     return this.session !== null;
   }
@@ -341,6 +348,16 @@ export class RdpController {
   }
 
   /**
+   * 切到高性能模式之前的「交接中」（docs/specs/stream-handover.md）：连接先留着，标签状态由高性能模式写。这期间断开了
+   * （接成时那台电脑会断开它）不显示、不自动重连。没有取消交接的办法：不管成败都接着调 standby
+   */
+  beginHandOver(): void {
+    if (this.disposed || this.standing || !this.session) return;
+    this.releaseAll();
+    this.handing = true;
+  }
+
+  /**
    * 切到高性能模式：断开远程桌面（连着的关掉、正在连的放弃、不再自动重连），之后不再连，标签状态不改。
    * 视图挂上时（start）也只记下大小
    */
@@ -349,6 +366,7 @@ export class RdpController {
     this.releaseAll();
     this.abandon();
     this.standing = true;
+    this.handing = false;
     this.started = false;
     this.state = { ...this.state, reconnect: null, clipboardShared: false };
     this.deps.update({ rdp: this.state });
@@ -656,6 +674,16 @@ export class RdpController {
    * 视图读到了本机剪贴板（挂上时读一次，之后窗口、画面得到焦点时读）；读不到传 null。
    * 第一次读到的当作连接时的内容，不推；之后变了才推给 Windows。没连上时读到的不算数
    */
+  /**
+   * 视图确实读到了本机剪贴板、里面没有文字（空的，或是图片、文件；读取失败不算，不调这个）。
+   * 还没有基准时它就是基准：连接时剪贴板里没有文字的话，之后复制的第一段文字要照常推（以前会被当成基准、不推，
+   * 2026-12-20 改）。连着的时候记下「本机现在不是文字」，之后再复制和以前一样的文字也算新复制的
+   */
+  localNotText(): void {
+    if (!this.settings.clipboard) return;
+    if (this.live || !this.clip.hasBaseline) this.clip.localOther();
+  }
+
   localClipboard(text: string | null): void {
     if (!this.settings.clipboard || text === null) return;
     const session = this.live;
@@ -990,6 +1018,11 @@ export class RdpController {
     this.session = null;
     this.syncStats();
     this.keyboard.releaseAll();
+    if (this.handing) {
+      // 交接中的断开：标签状态归高性能模式，不动；不重连
+      this.setState({ clipboardShared: false });
+      return;
+    }
     if (shouldRetry(exit)) {
       this.retry = { attempt: 0, since: this.deps.now(), message: exit.message ?? EXIT_TEXT.network, timer: null };
       this.scheduleRetry();

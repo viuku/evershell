@@ -28,6 +28,7 @@
 - 应用的版本号以 `apps/desktop/src-tauri/tauri.conf.json` 的 `version` 为准，现在是 0.1.0。各个 `package.json` 和 Rust crate 的版本号是内部用的，不用跟着改。界面里要显示版本号时用 `core/app-version.ts` 的 `APP_VERSION`，由两端的 `vite.config.ts` 从这个文件读出来注入（2026-12-10 起，完整备份里记下导出它的版本）。
 - **只用纯数字的 X.Y.Z**，不加 `-beta` 这类后缀：Windows 的 MSI 安装包和 App Store 都不接受。以后测试版和正式版靠更新渠道区分，同一个包先发测试渠道，没问题再推到正式渠道（附录 B 8.1）。
 - 1.0 之前用 0.y.z。自用阶段交付不升版本号；第一次给别人装时再定升版规则。
+- **高性能组件的版本号**跟工作区的版本号走（根 `Cargo.toml` 的 `[workspace.package] version`，被控端报的版本和安装包旁边的 `host-version.txt` 都取它）。EverShell 拿它和已安装组件报的版本比，不一致就提示更新，所以被控端有改动、出了新安装包时要升它；应用自己的版本号不受影响。2026-12-23 升到 0.2.0。
 
 ## 更新日志
 

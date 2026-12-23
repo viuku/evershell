@@ -15,6 +15,10 @@ pub struct AgentStats {
     pub sessions: u32,
     /// 正在控制本机的主控端公钥（确认了握手的）
     pub active: Vec<String>,
+    /// 有主控端连着，或者刚断线、在等它回来（见 hp-host 的 `EndLock::attended`）
+    pub attended: bool,
+    /// 会话进程起来以后，有没有主控端说过断开时锁不锁（`EndLock::settled`）
+    pub settled: bool,
     pub encoder: Option<String>,
     pub capture: Option<String>,
     pub last_error: Option<String>,
@@ -47,12 +51,14 @@ impl Visit for Fields {
     }
 }
 
+/// 最多 240 个字；换行之类的控制字符换成空格（`status` 一行一项，不让里面的内容冒充另一行）
 fn clip(s: String) -> String {
-    if s.chars().count() <= 240 {
-        s
-    } else {
-        s.chars().take(240).collect::<String>() + "…"
+    let mut chars = s.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut out: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
+    out
 }
 
 impl<S: Subscriber> Layer<S> for StatsLayer {
@@ -83,4 +89,20 @@ fn time_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     format!("[unix {secs}]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 状态里的文字只有一行、不会很长
+    #[test]
+    fn status_text_is_one_short_line() {
+        assert_eq!(clip("正常的一句".into()), "正常的一句");
+        assert_eq!(clip("a\r\nb\u{1b}[31m\tc".into()), "a  b [31m c");
+        let long = clip("长".repeat(241));
+        assert_eq!(long.chars().count(), 241);
+        assert!(long.ends_with('…'));
+        assert!(!clip("长".repeat(240)).ends_with('…'));
+    }
 }

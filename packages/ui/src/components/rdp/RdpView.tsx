@@ -10,6 +10,7 @@ import { FocusState, lockSync, PointerButtons, WheelAccumulator } from './input'
 import { canvasLayout, deviceSize, toRemotePoint, type Size } from './layout';
 import { pointerCss } from './pointer-css';
 import { readLocalClipboard, writeLocalClipboard } from './local-clipboard';
+import { useClipboardWatch } from './use-clipboard-watch';
 import { RdpOverlay } from './RdpOverlay';
 import { RdpToolbar } from './RdpToolbar';
 import { rdpDimmed } from './rdp-text';
@@ -44,6 +45,10 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
   const ctl = manager.rdp(session.id);
   /** 平台的剪贴板接口（桌面端直接读写系统剪贴板）；没有时为 null，local-clipboard.ts 改用浏览器接口 */
   const clipboard = manager.clipboard;
+  // 本机复制的文字：挂上、回到画面、在画面上操作时去看，读到的交给控制器（第一次读到的当作连接时的内容、不推，之后变了才推给 Windows）
+  const kickClipboard = useClipboardWatch(!!ctl && ctl.rdpSettings.clipboard, clipboard, (text, empty) =>
+    empty ? ctl?.localNotText() : ctl?.localClipboard(text),
+  );
   const viewRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [remote, setRemote] = useState<Size>({ width: 0, height: 0 });
@@ -110,8 +115,6 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
       },
     };
     ctl.setView(api);
-    // 连接时本机剪贴板里的内容当作基准，不推过去
-    if (ctl.rdpSettings.clipboard) void readLocalClipboard(clipboard).then((t) => ctl.localClipboard(t));
     // 同终端：密码框这类模态窗开着时不抢焦点，模态窗关掉后由 focusActive 还回来
     if (!hasOpenModal()) canvas.focus({ preventScroll: true });
     return () => {
@@ -192,6 +195,7 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
   const onKey = (e: KeyboardEvent<HTMLCanvasElement>) => {
     if (!ctl) return;
     const n = e.nativeEvent;
+    if (n.type === 'keydown' && !n.repeat) kickClipboard('input');
     syncLocks(n);
     const sent = ctl.key({
       code: n.code,
@@ -214,6 +218,7 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
     // 不选中文字、中键不出自动滚动；焦点自己给
     e.preventDefault();
     e.currentTarget.focus({ preventScroll: true });
+    kickClipboard('input');
     // 浏览器要求先有用户操作才能出声：第一次单击画面时开始播放
     if (ctl) rdpAudioFor(session.id).unlock(ctl.rdpSettings.audio === 'local');
     if (!ctl?.connected) return;
@@ -280,8 +285,7 @@ export function RdpView({ manager, session, fullscreen, onToggleFullscreen, onRe
           aria-label={`远程桌面 ${session.name}`}
           onFocus={() => {
             input.focus.gain();
-            // 本机复制的文字：回到画面时读一次，变了才推给 Windows（控制器判断）
-            if (ctl.rdpSettings.clipboard) void readLocalClipboard(clipboard).then((t) => ctl.localClipboard(t));
+            kickClipboard('focus');
           }}
           onBlur={releaseAll}
           onKeyDown={onKey}

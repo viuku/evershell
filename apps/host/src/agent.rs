@@ -4,6 +4,10 @@
 //! 然后连本机回环上的内嵌中继（`127.0.0.1:端口`）跑会话循环；之后服务推来的列表变化和撤销马上生效，撤销时
 //! 立刻结束那把公钥正在进行的会话。标准输入读到结束（服务停了或者崩溃了）就退出，不会留下没人管的会话进程。
 //! 运行状态每秒看一次，有变化就报给服务。
+//!
+//! **同时只有一个**靠服务保证：它只起一个，换会话时先停旧的再起新的。没有服务给的管道就直接退出（手动运行 `--agent`）。不用
+//! 命名的互斥体：`Global\` 下的名字普通用户也能建，占住了会话进程就永远起不来，接到屏幕上的桌面也就没有人锁
+//! （2026-12-23 安全评审）。
 
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
@@ -11,7 +15,7 @@ use std::time::Duration;
 
 use airhand_link::secure::{Identity, unhex32};
 use airhand_proto::signal::Reclaim;
-use hp_host::{PairedEntry, PairedGate, PairedStore, Sessions, StoreError};
+use hp_host::{EndLock, PairedEntry, PairedGate, PairedStore, Sessions, StoreError};
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
@@ -58,6 +62,10 @@ fn keys(list: &[String]) -> HashSet<[u8; 32]> {
 }
 
 pub fn main() -> i32 {
+    if !crate::pipesec::std_pipes() {
+        eprintln!("--agent 只能由 EverShell 的服务启动");
+        return 2;
+    }
     let dir = match crate::secure::state_dir() {
         Ok(d) => d,
         Err(_) => return 1,
@@ -66,10 +74,8 @@ pub fn main() -> i32 {
     if crate::logging::init(&dir.join("logs"), "agent.log", false, Some(StatsLayer(stats.clone()))).is_err() {
         return 1;
     }
-    let Some(_single) = common::single_instance("Global\\EverShellHost.Agent") else {
-        error!("已经有一个会话进程在运行");
-        return 1;
-    };
+    // 上游代码据此把剪贴板里的文件交给图标程序读写（见 shim/winsvc.rs）。要在被控端代码开始干活之前
+    crate::winsvc::mark_agent();
     let session = current_session();
     info!(version = hp_host::PROGRAM_VERSION, session, "会话进程启动");
     // 标准输出是给服务回报状态的管道：拿到手以后把进程的标准输出换成空的，别处（例如上游代码里的 println!）
@@ -100,6 +106,7 @@ pub fn main() -> i32 {
         identity,
         paired,
         device_actions,
+        unattended,
     } = hello
     else {
         error!("服务给的第一条消息不对");
@@ -132,7 +139,13 @@ pub fn main() -> i32 {
     let gate = Arc::new(PairedGate::new(Identity::from_private(*private), list.clone() as Arc<dyn PairedStore>));
     drop(private);
     let sessions = Arc::new(Sessions::default());
-    let desktop = DesktopGate::new(gate.clone(), sessions.clone());
+    // 断开时锁屏：设置由主控端经控制通道给，只在内存里；`config.json` 不放行锁屏时不接受
+    let ending = Arc::new(EndLock::new(
+        crate::shim::config::device_action_allowed("lock"),
+        Box::new(crate::lockscreen::lock),
+    ));
+    ending.unattended(unattended);
+    let desktop = DesktopGate::new(gate.clone(), sessions.clone(), ending.clone());
     // 显示设置的临时修改（控制通道），上次没还原的这里补还原（要在输入桌面上做）
     crate::host::desktop::follow();
     let displays = Arc::new(crate::display::Displays::open(dir.join("display-restore.json")));
@@ -151,6 +164,10 @@ pub fn main() -> i32 {
         })
         .ok();
 
+    // 剪贴板文件的管道：等本会话里的图标程序连上来（见 clippipe）
+    rt.spawn(crate::clippipe::agent::serve());
+
+    let at_end = ending.clone();
     let code = rt.block_on(async move {
         let link = match common::link_config(port, &fingerprint) {
             Ok(l) => l,
@@ -204,7 +221,29 @@ pub fn main() -> i32 {
                         let n = sessions.kick_all();
                         warn!(sessions = n, "电脑前的人要求断开，结束所有会话");
                     }
-                    Some(ToAgent::Display { id, key, request }) => {
+                    Some(ToAgent::NobodyCame) => {
+                        if !ending.nobody_came() {
+                            info!("接管后无人连上：有主控端连着，或者已经有了着落，不锁");
+                        }
+                    }
+                    Some(ToAgent::StopWaiting) => ending.unattended(false),
+                    Some(ToAgent::Display { id, key, conn, request }) => {
+                        // 「要走了」要等到锁屏有结果才回答，放到能阻塞的线程上；锁不锁的设置马上能答
+                        if let (Some(k), hp_control::Request::Leaving) = (unhex32(&key), &request) {
+                            let (ending, tx) = (ending.clone(), reply_tx.clone());
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(resp) = ending.request(&k, conn, &request) {
+                                    let _ = tx.send((id, resp));
+                                }
+                            });
+                            continue;
+                        }
+                        if let Some(resp) = unhex32(&key)
+                            .and_then(|k| ending.request(&k, conn, &request))
+                        {
+                            let _ = reply_tx.send((id, resp));
+                            continue;
+                        }
                         let (displays, sessions, tx) = (displays.clone(), sessions.clone(), reply_tx.clone());
                         tokio::task::spawn_blocking(move || {
                             let resp = display_request(&displays, &sessions, &key, request);
@@ -220,6 +259,8 @@ pub fn main() -> i32 {
                     }
                 }
                 _ = tick.tick() => {
+                    // 异常断开的主控端等满了还没回来：锁屏
+                    ending.tick(std::time::Instant::now());
                     // 最后一个会话结束几秒后，把临时改过的显示设置还原
                     if sessions.is_empty() && displays.has_changes() {
                         let since = *idle_since.get_or_insert_with(std::time::Instant::now);
@@ -235,6 +276,8 @@ pub fn main() -> i32 {
                         idle_since = None;
                     }
                     let mut now = stats.lock().map(|s| s.clone()).unwrap_or_default();
+                    now.attended = ending.attended();
+                    now.settled = ending.settled();
                     now.sessions = sessions.len() as u32;
                     now.active = sessions.active_keys().iter().map(|k| airhand_link::secure::hex(k)).collect();
                     if sent.as_ref() != Some(&now) {
@@ -248,6 +291,8 @@ pub fn main() -> i32 {
             }
         }
     });
+    // 服务停了：还连着的、在等重连的、桌面接过来还没有着落的，之后没有人替它们锁屏了，现在就锁
+    at_end.stopping();
     rt.shutdown_timeout(Duration::from_secs(3));
     code
 }
@@ -307,7 +352,7 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn current_session() -> u32 {
+pub fn current_session() -> u32 {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     let mut s = u32::MAX;

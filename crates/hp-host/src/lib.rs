@@ -16,11 +16,17 @@
 //! 会话进程那一侧（`airhand_link::host::run`）不在这里跑：生产上它在另一个进程里，用
 //! [`HostCore::credential`] 和 [`HostCore::gate`] 同样的数据（经本机通道转过去）。
 
+pub mod ending;
 pub mod gate;
+pub mod guard;
+pub mod handover;
 pub mod paired;
+pub mod pending;
 pub mod sessions;
+pub mod unattended;
 
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -30,9 +36,12 @@ use hp_enroll::{Authenticator, HostRecord, LimitConfig, RateLimiter, ServerConfi
 use hp_relay::{CertStore, EmbeddedRelay, HostCredential, Limits, Protocol, ServerKey, quinn};
 use tokio::sync::broadcast;
 
+pub use ending::{EndLock, Why};
 pub use gate::{HostKeyStore, MemoryHostKeyStore, PairedGate, load_or_create_identity};
+pub use guard::Guard;
 pub use paired::{FilePairedStore, MemoryPairedStore, PairedEntry, PairedStore, StoreError};
 pub use sessions::{Revoked, Sessions};
+pub use unattended::Unattended;
 
 /// 内嵌中继的固定控制码。主控端不需要写死它：登记时被控端把它交给主控端
 pub const FIXED_CODE: u32 = 271_828;
@@ -59,10 +68,19 @@ pub fn log_directives(base: &str) -> String {
 /// 每条登记连接新建一个验证器（Windows 上是系统 SSPI 的 NTLM，测试里是 hp-enroll 的 `test_auth`）
 pub type AuthenticatorFactory = Arc<dyn Fn() -> Box<dyn Authenticator> + Send + Sync>;
 
-/// 控制通道（hp-control）的请求交给谁：参数是已经鉴权的主控端公钥和请求
+/// 控制通道的请求是谁发来的
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller {
+    /// 已经鉴权的主控端公钥
+    pub key: hp_control::PublicKey,
+    /// 哪一条控制连接（同一把公钥可能有几条）。只在这次运行里不重复
+    pub conn: u64,
+}
+
+/// 控制通道（hp-control）的请求交给谁
 pub type ControlHandler = Arc<
     dyn Fn(
-            hp_control::PublicKey,
+            Caller,
             hp_control::Request,
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = hp_control::Response> + Send>>
@@ -317,6 +335,11 @@ async fn handle_control(ctx: &ControlCtx, conn: quinn::Connection) {
                 return;
             }
         };
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let caller = Caller {
+        key,
+        conn: NEXT.fetch_add(1, Ordering::Relaxed),
+    };
     log::info!("控制通道：已授权的主控端连上了");
     loop {
         let req: hp_control::Request = match hp_control::read_frame(&mut stream).await {
@@ -326,7 +349,17 @@ async fn handle_control(ctx: &ControlCtx, conn: quinn::Connection) {
         if !store.contains(&key) {
             break;
         }
-        let resp = (ctx.handler)(key, req).await;
+        let resp = if matches!(req, hp_control::Request::HandOver { .. }) {
+            // 要做很久、做成了会把桌面亮在屏幕上：主控端中途走了就丢掉处理函数，它据此不再接管；已经接了的缩短兜底的时间。
+            // 先看连接：同时发生的话当作走了，回答反正送不到
+            tokio::select! {
+                biased;
+                _ = conn.closed() => break,
+                resp = (ctx.handler)(caller, req) => resp,
+            }
+        } else {
+            (ctx.handler)(caller, req).await
+        };
         if hp_control::write_frame(&mut stream, &resp).await.is_err() {
             break;
         }

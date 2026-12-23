@@ -555,6 +555,7 @@ function controllerSetup(host: string, o: { credential?: string } = {}) {
   const info = { id: 't1', serverId: srv.id, name: 'office-pc', host, port: 3389, user: MOCK_RDP_USER, status: 'connected' } as unknown as SessionInfo;
   const rdp: StreamRdpLink = {
     ref: () => null,
+    beginHandOver: () => {},
     standby: () => {},
     resume: () => {},
     settings: () => ({ ...DEFAULT_RDP, domain: 'PC' }),

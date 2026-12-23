@@ -11,6 +11,7 @@
 //! 藏起视频，并且只在连上以后发一次 `exit` 给界面。连接途中失败或取消不发 `exit`（界面拿到的是报错），由调用方 [`Core::shutdown`]。
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -50,7 +51,7 @@ pub struct ConnectOpts {
     pub bitrate_kbps: Option<u32>,
     pub audio: bool,
     pub lock_on_disconnect: bool,
-    /// 与本机共享文字（远程桌面的同名设置）
+    /// 与本机共享剪贴板（远程桌面的同名设置）
     #[serde(default)]
     pub clipboard: bool,
 }
@@ -139,7 +140,7 @@ pub struct Exit {
 }
 
 /// 推给界面的事件（Channel 上一条一个 JSON）：`{"resized":{…}}`、`{"exit":{…}}`、`{"pointer":{…}}`、`{"clipboard":"…"}`、
-/// `{"waiting":"firstFrame"}`
+/// `{"clipboardFileError":{…}}`、`{"clipboardFiles":true}`、`{"waiting":"firstFrame"}`
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Event {
@@ -149,9 +150,31 @@ pub enum Event {
     Pointer(Pointer),
     /// 远程复制了文字（已清掉控制字符、限长），界面写进本机剪贴板
     Clipboard(String),
+    /// 远程复制的图片已由后台写进本机剪贴板（`{"clipboardImage":{"width":…,"height":…}}`）。界面据此知道两边的剪贴板
+    /// 现在都不是文字了（core/rdp/clipboard-sync.ts），图片本身不经界面
+    ClipboardImage { width: u32, height: u32 },
+    /// 剪贴板里的一个文件传不了（`{"clipboardFileError":{"name":"…","reason":"changed"}}`）。`name` 可能是远程请求里写的，
+    /// 不可信（airhand-ctl 清洗过），界面只当纯文本显示
+    ClipboardFileError { name: String, reason: FileErrorReason },
+    /// 被控端能不能粘贴本机公告的文件（`{"clipboardFiles":true}`）：连上以后问过控制通道才知道，比连接兑现晚一点。
+    /// 问不到时不发，界面在收到 true 之前一律当作不能
+    ClipboardFiles(bool),
     /// 连接还没完成、在等什么（界面的 `StreamWaiting`）：`{"waiting":"firstFrame"}` 是已连上高性能组件、在等第一帧。
     /// 连接兑现之前就发（界面不等会话建好就处理这一种）。以后高性能组件能说清在等什么（唤醒屏幕……）时在这里加
     Waiting(Waiting),
+}
+
+/// 界面的 `StreamFileErrorReason`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileErrorReason {
+    NotFound,
+    Denied,
+    Changed,
+    Io,
+    TooLarge,
+    Expired,
+    Other,
 }
 
 /// 界面的 `StreamWaiting`
@@ -563,14 +586,24 @@ pub trait Active: Send + Sync {
     fn type_text(&self, text: &str) -> Result<(), String>;
     /// 本机复制了文字，交给远程。没开共享文字时报错
     fn set_clipboard(&self, text: String) -> Result<(), String>;
+    /// 本机复制了图片（`crate::clipboard` 缓存里的、已是被控端认的 PNG），交给远程。没开共享文字、过大时报错
+    fn set_clipboard_image(&self, png: airhand_ctl::Bytes, width: u32, height: u32) -> Result<(), String>;
+    /// 本机复制了文件（`crate::clipboard` 核对过的路径），公告给远程，对方粘贴时才来取内容。没开共享文字、文件都不在了时报错
+    fn set_clipboard_files(&self, paths: Vec<PathBuf>) -> BoxFut<'_, Result<(), String>>;
+    /// 本机剪贴板不再是公告过的那些文件：不再给远程读
+    fn clear_clipboard_files(&self);
+    /// 远程复制的图片要不要写进本机剪贴板：界面在标签显示、不显示时说。没说过时不写
+    fn receive_clipboard_images(&self, on: bool);
+    /// 使用者关掉了「与本机共享剪贴板」：马上停止两个方向的同步，撤销公告过的文件。这一路会话里不能再打开
+    fn stop_clipboard(&self);
     fn set_view(&self, rect: ViewRect);
     /// 连着改画质（帧率、码率、分辨率），不重连；返回定下的码率（kbps）
     fn apply_settings(&self, settings: serde_json::Value) -> Result<u32, String>;
     fn stats(&self) -> StatsReply;
-    /// 自己断开，等收尾。重复调用只做一次
-    fn close(&self) -> BoxFut<'_, ()>;
-    /// 应用退出：不等收尾
-    fn abandon(&self);
+    /// 自己断开，等收尾。重复调用只做一次。`host_locked`：被控端已经答应自己锁屏，不用再发 Win+L
+    fn close(&self, host_locked: bool) -> BoxFut<'_, ()>;
+    /// 应用退出：不等收尾。`host_locked` 同上
+    fn abandon(&self, host_locked: bool);
     fn is_done(&self) -> bool;
 }
 
